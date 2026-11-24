@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
+import sys
 import webbrowser
 from dataclasses import dataclass
-from tkinter import TclError
+from tkinter import TclError, filedialog
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from proxy import __version__, coerce_domain_list
@@ -89,6 +90,7 @@ class TrayConfigFormWidgets:
     helper_fields: Optional[Any] = None
     helper_busy_var: Optional[Any] = None
     select_page: Optional[Any] = None
+    telegram_client_path_var: Optional[Any] = None
 
 
 def install_tray_config_form(
@@ -150,6 +152,10 @@ def install_tray_config_form(
     host_var, port_var, secret_var = _create_connection(
         ctk, pages["connection"], theme, cfg, default_config,
     )
+    telegram_client_path_var = (
+        _create_telegram_client(ctk, pages["connection"], theme, cfg)
+        if sys.platform == "win32" else None
+    )
     helper = HelperForm(ctk, pages["routes"], theme, cfg)
     dc_textbox = _create_dc(ctk, pages["routes"], theme, cfg, default_config)
     cfproxy_var, h2_var, cf_custom_cb_var, cfproxy_user_domain_var = _create_cfproxy(
@@ -201,6 +207,7 @@ def install_tray_config_form(
         helper_mode_var=helper.mode, helper_fields=helper.fields,
         helper_busy_var=helper.busy_var,
         select_page=navigate,
+        telegram_client_path_var=telegram_client_path_var,
     )
 
 
@@ -350,6 +357,39 @@ def _create_connection(ctk, frame, theme, cfg, default_config):
     reveal_button.pack(side="right")
     attach_tooltip_to_widgets([secret_label, secret_entry], t("tip.secret"))
     return host_var, port_var, secret_var
+
+
+def _create_telegram_client(ctk, frame, theme, cfg):
+    section = create_config_section(ctk, frame, theme, t("section.telegram_client"))
+    create_label(ctk, section, theme, t("label.telegram_client_path")).pack(anchor="w", pady=(0, 6))
+    row = ctk.CTkFrame(section, fg_color="transparent")
+    row.pack(fill="x")
+    path_var = ctk.StringVar(master=frame, value=cfg.get("telegram_client_path", ""))
+    create_entry(ctk, row, theme, var=path_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+    def choose_client():
+        selected = filedialog.askopenfilename(
+            parent=frame.winfo_toplevel(), title=t("settings.telegram_client_choose"),
+            filetypes=[(t("settings.executable_files"), "*.exe")],
+        )
+        if selected:
+            path_var.set(selected)
+
+    for index, (text, width, command) in enumerate((
+        (t("button.browse"), 96, choose_client),
+        (t("button.clear"), 86, lambda: path_var.set("")),
+    )):
+        ctk.CTkButton(
+            row, text=text, width=width, height=42, corner_radius=10,
+            font=(theme.ui_font_family, 12), fg_color=theme.field_bg,
+            hover_color=theme.field_border, text_color=theme.text_primary,
+            border_width=1, border_color=theme.field_border, command=command,
+        ).pack(side="left", padx=(0, 8) if index == 0 else 0)
+    create_label(
+        ctk, section, theme, t("settings.telegram_client_hint"),
+        size=11, justify="left", wraplength=_INNER_W,
+    ).pack(fill="x", pady=(8, 0))
+    return path_var
 
 
 def _create_dc(ctk, frame, theme, cfg, default_config):
@@ -745,6 +785,9 @@ def validate_config_form(
         "dc_ip": widgets.dc_textbox.get("1.0", "end"),
         "verbose": bool(widgets.verbose_var.get()),
     }
+    client_path_var = getattr(widgets, "telegram_client_path_var", None)
+    if client_path_var is not None:
+        values["telegram_client_path"] = client_path_var.get()
     for key, var in widgets.advanced_vars.items():
         values[key] = var.get()
     for key in (

@@ -252,13 +252,17 @@ def _build_crypto_ctx(client_dec_prekey_iv, secret, relay_init):
     return CryptoCtx(clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor)
 
 
-async def _handle_client(reader, writer, secret: bytes):
+async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
     stats.connections_total += 1
     stats.connections_active += 1
     peer = writer.get_extra_info('peername')
     label = f"{peer[0]}:{peer[1]}" if peer else "?"
 
     try:
+        if client_allowed is not None and not await client_allowed(peer, writer.get_extra_info('sockname')):
+            stats.connections_bad += 1
+            log.debug("Local client is not the selected application")
+            return
         set_sock_opts(writer.transport, proxy_config.buffer_size)
         init = await _read_client_init(
             reader, writer, secret, label, proxy_config.fake_tls_domain)
@@ -410,7 +414,7 @@ _server_stop_event = None
 _client_tasks: Set[asyncio.Task] = set()
 
 
-async def _run(stop_event: Optional[asyncio.Event] = None):
+async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None):
     global _server_instance, _server_stop_event, cf_h2_pool
     install_self_pipe_guard(asyncio.get_running_loop())
     _server_stop_event = stop_event
@@ -429,6 +433,13 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
     secret_bytes = bytes.fromhex(proxy_config.secret)
     stopping = False
     connections_per_ip = {}
+    owner_slots = asyncio.Semaphore(4)
+
+    async def check_client_owner(peer, listener):
+        async with owner_slots:
+            return await asyncio.to_thread(client_owner, peer, listener)
+
+    client_allowed = check_client_owner if client_owner is not None else None
 
     def client_cb(r, w):
         peer = w.get_extra_info('peername')
@@ -439,7 +450,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
             w.close()
             return
         connections_per_ip[ip] = connections_per_ip.get(ip, 0) + 1
-        task = asyncio.create_task(_handle_client(r, w, secret_bytes))
+        task = asyncio.create_task(_handle_client(r, w, secret_bytes, client_allowed=client_allowed))
         _client_tasks.add(task)
 
         def release_client(done):
@@ -484,6 +495,8 @@ async def _run(stop_event: Optional[asyncio.Event] = None):
     log.info("=" * 60)
     log.info("  Telegram MTProto WS Bridge Proxy")
     log.info("  Listening on   %s:%d", proxy_config.host, proxy_config.port)
+    if client_allowed is not None:
+        log.info("  Local client application restriction enabled")
     log.info("  Secret:        %s", proxy_config.secret,
              extra={"connection_info": True})
     if ftls:

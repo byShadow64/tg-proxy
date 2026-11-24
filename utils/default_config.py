@@ -1,6 +1,6 @@
 """
 Общие значения по умолчанию для tray-приложений (Windows / Linux / macOS).
-Единственное отличие по платформе — ключ autostart только на Windows.
+Автозапуск и ограничение по приложению настраиваются только в Windows.
 """
 from __future__ import annotations
 
@@ -50,5 +50,6 @@ def default_tray_config() -> Dict[str, Any]:
 
     if sys.platform == "win32":
         cfg["autostart"] = False
+        cfg["telegram_client_path"] = ""
 
     return cfg

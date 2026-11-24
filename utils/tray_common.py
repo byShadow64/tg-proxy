@@ -514,7 +514,8 @@ PROXY_STOP_TIMEOUT = 5.0
 
 
 def _run_proxy_thread(show_error: Callable[[str], None],
-                      stop_requested: Optional[threading.Event] = None) -> None:
+                      stop_requested: Optional[threading.Event] = None,
+                      client_owner: Optional[Callable] = None) -> None:
     global _async_stop
 
     loop = asyncio.new_event_loop()
@@ -525,7 +526,8 @@ def _run_proxy_thread(show_error: Callable[[str], None],
     try:
         # Stop may arrive before this thread has published its asyncio event.
         if stop_requested is None or not stop_requested.is_set():
-            loop.run_until_complete(_run(stop_event=stop_ev))
+            options = {"client_owner": client_owner} if client_owner is not None else {}
+            loop.run_until_complete(_run(stop_event=stop_ev, **options))
     except Exception as exc:
         log.error("Proxy thread crashed: %s", repr(exc))
         msg, diagnose_called = diagnose_listen_error(exc)
@@ -624,6 +626,22 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
             log.info("Proxy already running")
             return False
 
+        client_owner = None
+        client_path = cfg.get("telegram_client_path", "")
+        if sys.platform == "win32" and client_path != "":
+            from ui.i18n import t
+            from utils.windows_tcp_owner import WindowsTcpOwner, validate_loopback_host
+            try:
+                validate_loopback_host(cfg.get("host", DEFAULT_CONFIG["host"]))
+            except ValueError:
+                on_error(t("validation.telegram_client_host"))
+                return False
+            try:
+                client_owner = WindowsTcpOwner(client_path).allows
+            except ValueError:
+                on_error(t("validation.telegram_client_path"))
+                return False
+
         if not apply_proxy_config(cfg):
             from ui.i18n import t
             on_error(t("error.runtime_config"))
@@ -633,7 +651,7 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
         log.info("Starting proxy on %s:%d ...", pc.host, pc.port)
         _proxy_stop_requested = threading.Event()
         _proxy_thread = threading.Thread(
-            target=_run_proxy_thread, args=(on_error, _proxy_stop_requested),
+            target=_run_proxy_thread, args=(on_error, _proxy_stop_requested, client_owner),
             daemon=True, name="proxy",
         )
         try:

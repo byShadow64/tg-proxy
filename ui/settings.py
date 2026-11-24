@@ -45,6 +45,23 @@ def validate_settings(values: dict, defaults: dict) -> Union[dict, str]:
         socket.inet_aton(host)
     except OSError:
         return t("validation.bad_host")
+
+    if "telegram_client_path" in values:
+        client_path = values["telegram_client_path"]
+        if not isinstance(client_path, str):
+            return t("validation.telegram_client_path")
+        client_path = client_path.strip()
+        if client_path:
+            from utils.windows_tcp_owner import validate_client_path, validate_loopback_host
+            try:
+                validate_loopback_host(host)
+            except ValueError:
+                return t("validation.telegram_client_host")
+            try:
+                client_path = validate_client_path(client_path)
+            except ValueError:
+                return t("validation.telegram_client_path")
+        config["telegram_client_path"] = client_path
     
     try:
         port = int(values["port"].strip())
