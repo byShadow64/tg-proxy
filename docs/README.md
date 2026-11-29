@@ -2,7 +2,7 @@
 
 ## Начало работы
 
-- [Быстрый старт](../README.md)
+- [Быстрый старт](../README.md#быстрый-старт)
 - [Windows](RU/README.windows.md)
 - [Android](../android/README.md)
 - [Helper](RU/Helper.md) и [установка сервера через SSH](SSH_SETUP.md)
