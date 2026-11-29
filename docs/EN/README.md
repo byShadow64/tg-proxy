@@ -1,76 +1,59 @@
 <div align="center">
 
-<img src="../../ui/assets/byshadow64.png" width="104" height="104" alt="">
+<img src="../../ui/assets/byshadow64.png" width="96" height="96" alt="TG Proxy logo">
 
 # TG Proxy
 
-[Русский](../../README.md) · [Documentation](../README.md) · [Changelog](../../CHANGELOG.md)
-
 **A local MTProto proxy for Telegram on Windows and Android.**
 
-It runs on your device, opens Telegram with a connection link and supports an optional Helper server.<br>
-You do not need your own server to get started.
+[Windows](README.windows.md) · [Android (Russian)](../../android/README.md) · [Documentation (Russian)](../README.md) · [Русский](../../README.md)
 
 </div>
 
----
-
-- **Windows 10/11 x64:** dashboard, system tray, startup at login and portable mode.
-- **Android 8.0+:** a local proxy, background operation and a notification Stop action.
-  The Android client is in development.
-- Russian and English, light and dark themes, logs and route checks.
-
 ## Quick start
 
-1. Start TG Proxy. On Android, tap **Start proxy**.
-2. Tap **Open in Telegram**, choose your app and confirm the connection.
-   **Copy link** lets you open the link yourself.
-3. Keep TG Proxy running while Telegram uses this connection.
+1. Open **Releases** in this repository and choose your platform. Run the EXE on
+   Windows. On Android, install the APK and tap **Start proxy**.
+2. Select **Connect Telegram** on Windows or **Open in Telegram** on Android.
+   Confirm the connection in Telegram.
+3. Keep TG Proxy running while Telegram uses the proxy.
 
-> The address `127.0.0.1` belongs to this device. Another phone or computer needs
-> its own running copy. Open the current link again after changing the port.
-> Disable this proxy in Telegram before stopping TG Proxy.
+The proxy runs on the same device as Telegram. The address `127.0.0.1` refers
+to that computer or phone. Open the new connection link after changing the port.
+Disable the proxy in Telegram before exiting TG Proxy.
 
-**[Windows guide](README.windows.md)** · **[Android guide](../../android/README.md)**
+## Platforms
 
-## Helper
+- **Windows 10/11 x64.** System tray, connection log, startup at login and
+  portable mode. You can restrict local proxy connections to a selected
+  `Telegram.exe`.
+- **Android 8.0+ · dev.** Background operation, a Stop action in the
+  notification, a log and in-app help. [Guide and screenshots (Russian)](../../android/README.md#интерфейс).
 
-A Helper provides another route through your server. Leave it disabled if
-Telegram works without it.
+Both clients support Russian and English, light and dark themes.
 
-On Windows, open **Settings → Routes**, enter the IP and select **Connect server**.
-On Android, open **Routes**, enter the IP and tap **Connect by IP**. If the server
-is not configured, the app offers SSH setup. You need the VPS owner's access
-and must confirm the server's SSH host key.
+## Routes and Helper
 
-> IP-only connection requires the owner to enable access for registered clients.
-> Entering an address does not make an existing private Helper public.
+TG Proxy accepts a local MTProto connection from Telegram and finds a route
+to its servers, including WebSocket routes. Configure the proxy in Telegram
+to use it for that connection.
 
-**[Helper guide](../RU/Helper.md)** · **[SSH setup](../SSH_SETUP.md)**
+A VPS is optional. Run a Helper on your own server to add another route.
+Connecting to an existing Helper by IP requires its owner to allow registered
+clients to connect.
 
-## How it works
+[Helper guide (Russian)](../RU/Helper.md) · [SSH setup (Russian)](../SSH_SETUP.md)
 
-Telegram connects to a local MTProto proxy. TG Proxy selects an available route
-to Telegram, including WebSocket routes; a Helper provides another option.
-TG Proxy is not a system-wide VPN.
+## Development
 
-If connection fails, check that the proxy is running and Telegram uses the
-current link. On Android, see **Help** for background restrictions. A failed
-route candidate does not necessarily mean that the whole connection has failed.
+[Build the desktop app](BuildFromSource.md) · [Build Android](../../android/BUILDING.md) ·
+[Contributing](CONTRIBUTING.md)
 
-## Build and contribute
-
-The desktop source requires Python 3.11+. Android is built separately with
-Gradle. The packaged Windows EXE does not require Python.
-
-**[Build Windows](BuildFromSource.md)** ·
-**[Build Android](../../android/BUILDING.md)** ·
-**[Contributing](CONTRIBUTING.md)**
+[Desktop changelog](../../CHANGELOG.md) · [Android changelog](../../android/CHANGELOG.md)
 
 ## Credits and license
 
+Maintained by [byShadow64](https://github.com/byShadow64).
 Based on [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy).
-Android implementation research also included
-[amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android).
-Project development: [byShadow64](https://github.com/byShadow64).
+Development of the Android client also took [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android) as a reference.
 [MIT license](../../LICENSE).

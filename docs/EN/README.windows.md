@@ -6,7 +6,7 @@ Windows 10/11 x64 are supported. A packaged
 ## Connect Telegram
 
 1. Start TG Proxy and open its dashboard from the system tray.
-2. Choose **Open in Telegram** and confirm the connection. You can also copy
+2. Choose **Connect Telegram** and confirm the connection. You can also copy
    the current connection link and open it in Telegram.
 3. Keep TG Proxy running while Telegram uses this connection.
 
