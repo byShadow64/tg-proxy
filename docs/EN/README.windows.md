@@ -21,6 +21,12 @@ and English, light/dark themes, startup and tray operation are supported. Settin
 open in front of the dashboard. Closing the panel keeps the tray process running;
 use the application Exit action to stop it completely.
 
+In **Settings → Connection → App restriction**, you can choose the installed
+Telegram executable. This restriction requires a loopback IPv4 address, such as
+`127.0.0.1`, and accepts connections only from the selected application. Save and
+restart the proxy to apply it. **Clear** disables the restriction. The Windows
+process path is checked; the publisher's digital signature is not verified.
+
 For manual Telegram setup, select MTProto with `127.0.0.1` and the current port
 and secret from TG Proxy. An enrolled Helper can be connected by IP after server
 verification. See [Helper](../RU/Helper.md) and [SSH setup](../SSH_SETUP.md).
