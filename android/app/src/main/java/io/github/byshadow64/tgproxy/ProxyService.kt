@@ -22,7 +22,7 @@ class ProxyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operations = Mutex()
     private val generation = AtomicInteger()
-    private val engine = AtomicReference<ProxyEngine?>(null)
+    private val engine = AtomicReference<ProxyEngineController?>(null)
     private var ticker: Job? = null
     // onStartCommand and completion below run on Main. Ignored/duplicate commands
     // still advance Android's startId and must not keep an already stopped service alive.
@@ -32,7 +32,7 @@ class ProxyService : Service() {
     private var wakeRenewedAt = 0L
     // At most one newer transition waits behind an in-progress engine operation.
     // Each request belongs to the engine/run that observed it, never a later start.
-    private val networkChanges = Channel<Pair<Int, ProxyEngine>>(Channel.CONFLATED)
+    private val networkChanges = Channel<Pair<Int, ProxyEngineController>>(Channel.CONFLATED)
     private val networkMonitor by lazy { ServiceNetworkMonitor(this) {
         engine.get()?.let { networkChanges.trySend(generation.get() to it) }
     } }

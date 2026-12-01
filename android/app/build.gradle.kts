@@ -14,6 +14,13 @@ android {
     buildToolsVersion = "35.0.0"
     testBuildType = providers.gradleProperty("tgproxy.testBuildType").getOrElse("debug")
 
+    providers.gradleProperty("tgproxy.rustProbeJniDir").orNull?.let { supplied ->
+        check(testBuildType == "debug") { "The Rust probe can only be packaged in the debug test APK" }
+        val libraries = file(supplied)
+        check(libraries.isDirectory) { "Expected a directory containing Rust probe JNI libraries" }
+        sourceSets.getByName("androidTest").jniLibs.srcDir(libraries)
+    }
+
     defaultConfig {
         applicationId = "io.github.byshadow64.tgproxy"
         minSdk = 26
