@@ -242,12 +242,13 @@ class BackupCheckTest(unittest.TestCase):
         return signed_release(version, DIGEST, len(PAYLOAD))
 
     def test_healthy_github_release_is_preferred_after_matching_signed_authorization(self):
-        self.primary.return_value = self.release()
+        self.primary.return_value = {**self.release(), 'body': 'GitHub notes'}
         self.backup.return_value = self.fallback()
         update_check.run_check('1.13.0')
         self.backup.assert_called_once()
         status = update_check.get_status()
         self.assertEqual(status['source'], 'github')
+        self.assertEqual(status['notes'], self.backup.return_value['notes'])
         self.assertTrue(status['has_update'])
         asset = update_check.find_asset('TgWsProxy_windows.exe')
         self.assertEqual((asset['version'], asset['size'], asset['source']), ('1.14.0', len(PAYLOAD), 'github'))
@@ -287,12 +288,34 @@ class BackupCheckTest(unittest.TestCase):
         self.assertIsNone(update_check.find_asset('TgWsProxy_windows.exe'))
 
     def test_older_backup_does_not_replace_a_newer_uninstallable_github_release(self):
-        self.primary.return_value = self.release('1.15.0', digest='')
+        self.primary.return_value = {**self.release('1.15.0', digest=''), 'body': 'Changes in 1.15.0'}
         self.backup.return_value = self.fallback('1.14.0')
         update_check.run_check('1.13.0')
         status = update_check.get_status()
         self.assertEqual((status['source'], status['latest']), ('github', '1.15.0'))
+        self.assertEqual(status['notes'], 'Changes in 1.15.0')
         self.assertIsNone(update_check.find_asset('TgWsProxy_windows.exe'))
+
+    def test_primary_release_notes_are_bounded_and_invalid_values_are_ignored(self):
+        body = 'a' * 40_000
+        for value, expected in ((body, body[:32_768]), (None, ''), ({'text': 'invalid'}, '')):
+            with self.subTest(value_type=type(value)):
+                self.primary.return_value = {**self.release(), 'body': value}
+                update_check.run_check('1.13.0', server_url='')
+                self.assertEqual(update_check.get_status()['notes'], expected)
+        self.backup.assert_not_called()
+
+    def test_asset_selection_can_use_the_same_snapshot_as_release_notes(self):
+        self.primary.return_value = self.release('1.14.0')
+        self.backup.return_value = self.fallback('1.14.0')
+        update_check.run_check('1.13.0')
+        shown = update_check.get_status()
+        self.primary.return_value = self.release('1.15.0')
+        self.backup.return_value = self.fallback('1.15.0')
+        update_check.run_check('1.13.0')
+        name = 'TgWsProxy_windows.exe'
+        self.assertEqual(update_check.find_asset(name)['version'], '1.15.0')
+        self.assertEqual(update_check.find_asset(name, status=shown)['version'], '1.14.0')
 
     def test_404_offline_or_invalid_github_can_fall_back(self):
         for error in (HTTPError('https://github.com', 404, 'missing', {}, None), URLError('offline'), ValueError('invalid')):
@@ -302,6 +325,7 @@ class BackupCheckTest(unittest.TestCase):
                 update_check.run_check('1.13.0')
                 status = update_check.get_status()
                 self.assertEqual(status['source'], 'backup')
+                self.assertEqual(status['notes'], self.backup.return_value['notes'])
                 self.assertTrue(status['has_update'])
                 self.assertIsNone(status['http_status'])
 

@@ -72,6 +72,19 @@ class ReleasePreparationTest(PreparedBundleMixin, unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 preparer.create_bundle(self.executable, target)
 
+    def test_release_notes_heading_cannot_describe_an_older_version(self):
+        (self.checkout / "docs/RELEASE_NOTES.md").write_text("# TG Proxy 1.0.0\n\nOld notes.\n", encoding="utf-8")
+        target = self.folder / "stale-notes"
+        def git(args, **kwargs):
+            return {"branch": "main\n", "status": b"", "rev-parse": "a" * 40 + "\n",
+                    "ls-files": "\0".join(self.sources).encode()}[args[1]]
+
+        with patch.object(preparer.subprocess, "check_output", side_effect=git), \
+                patch("proxy.__version__", self.manifest["version"]):
+            with self.assertRaisesRegex(ValueError, "Release notes heading"):
+                preparer.create_bundle(self.executable, target)
+        self.assertFalse(target.exists())
+
     def test_new_diagnostics_bundle_is_prepared_as_complete_unsigned_data(self):
         self.prepare_fixture(version="1.15.0")
         self.sources.update({

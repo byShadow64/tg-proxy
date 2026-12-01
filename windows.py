@@ -58,7 +58,7 @@ from utils.tray_common import (
     proxy_running, proxy_listener_ready, quit_ctk, release_lock, restart_proxy,
     save_config, start_proxy, stop_proxy, tg_proxy_url,
 )
-from utils.update_check import find_asset, get_status, RELEASES_PAGE_URL
+from utils.update_check import find_asset, get_status
 from utils.windows_update import apply_update, asset_name
 from utils.windows_activation import InstanceActivation, request_activation
 from ui.ctk_tray_ui import (
@@ -73,7 +73,6 @@ from ui.ctk_theme import (
 from ui.i18n import t
 from ui.settings_dialog import SettingsDialog
 from ui.dashboard import build_dashboard
-from ui.external_links import open_release_page
 
 _tray_icon: Optional[object] = None
 _config: dict = {}
@@ -148,9 +147,7 @@ _u32.MessageBoxW.restype = ctypes.c_int
 _MB_OK_ERR = 0x10
 _MB_OK_INFO = 0x40
 _MB_YESNO_Q = 0x24
-_MB_YESNOCANCEL_Q = 0x23
 _IDYES = 6
-_IDNO = 7
 
 
 def _show_error(text: str, title: Optional[str] = None) -> None:
@@ -165,102 +162,140 @@ def _ask_yes_no(text: str, title: Optional[str] = None) -> bool:
     return _u32.MessageBoxW(None, text, title or t("app.name"), _MB_YESNO_Q) == _IDYES
 
 
+def _format_update_notes(notes: str) -> str:
+    if not isinstance(notes, str):
+        return ""
+    text = notes[:32768].replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    for line in text.split("\n"):
+        line = "".join(char for char in line if char == "\t" or char.isprintable()).rstrip()
+        prefix, separator, label = line.partition(" ")
+        if separator and prefix and not prefix.strip("#"):
+            line = label
+        elif line.startswith(("- ", "* ", "+ ")):
+            line = "• " + line[2:]
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def update_ctk_form(
     text: str, title: Optional[str] = None, asset: Optional[dict] = None,
-    release_url: Optional[str] = None,
-) -> str:
+    *, notes: str = "",
+) -> None:
     title = title or t("app.name")
+    notes = _format_update_notes(notes)
     if ctk is None or not ensure_ctk_thread(ctk, _config.get("appearance", "auto")):
-        if not asset:
-            return "open" if _ask_yes_no(t("update.ask_open", version=get_status()["latest"]), title) else "close"
-        result = _u32.MessageBoxW(None, text, title, _MB_YESNOCANCEL_Q)
-        if result == _IDYES:
-            _perform_update(asset)
-        if result == _IDNO:
-            return "open"
-        return "close"
-
-    result = {"value": "close"}
+        preview = "\n".join(notes[:760].split("\n")[:9]).rstrip()
+        if len(preview) < len(notes):
+            preview += "…"
+        message = f'{text}\n\n{t("update.notes_title")}\n{preview or t("update.notes_empty")}'
+        if asset:
+            if _ask_yes_no(message + "\n\n" + t("update.confirm_install"), title):
+                _perform_update(asset)
+        else:
+            _show_info(message + "\n\n" + t("update.install_unavailable"), title)
+        return
 
     def _build(done: threading.Event) -> None:
         theme = ctk_theme_for_platform()
         root = create_ctk_toplevel(
             ctk,
             title=title,
-            width=310 if asset else 210,
-            height=130 if asset else 100,
+            width=520 if notes else 410,
+            height=365 if notes else 178,
             theme=theme,
             topmost=True,
+            resizable=bool(notes),
         )
-        frame = main_content_frame(ctk, root, theme, padx=16, pady=14)
+        if notes:
+            root.minsize(380, 280)
+        frame = main_content_frame(ctk, root, theme, padx=20, pady=16)
 
         ctk.CTkLabel(
             frame,
             text=text,
             justify="left",
             anchor="w",
-            wraplength=270,
-            font=(theme.ui_font_family, 12),
+            wraplength=355,
+            font=(theme.ui_font_family, 15, "bold"),
             text_color=theme.text_primary,
         ).pack(fill="x", pady=(0, 10))
 
-        row = ctk.CTkFrame(frame, fg_color="transparent")
-        row.pack(fill="x")
+        ctk.CTkLabel(
+            frame, text=t("update.notes_title"), anchor="w",
+            font=(theme.ui_font_family, 12, "bold"), text_color=theme.text_primary,
+        ).pack(fill="x", pady=(0, 3))
+        if notes:
+            details = ctk.CTkTextbox(
+                frame, height=150, wrap="word", border_width=1, corner_radius=8,
+                fg_color=theme.field_bg, border_color=theme.field_border,
+                text_color=theme.text_primary, font=(theme.ui_font_family, 13),
+            )
+            details.insert("1.0", notes)
+            details.configure(state="disabled")
+            details.pack(fill="both", expand=True)
+        else:
+            ctk.CTkLabel(
+                frame, text=t("update.notes_empty"), anchor="w",
+                font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
+            ).pack(fill="x")
 
         status_label = ctk.CTkLabel(
-            frame, text="", justify="left", anchor="w", wraplength=270,
+            frame, text="" if asset else t("update.install_unavailable"),
+            justify="left", anchor="w", wraplength=355,
+            height=22,
             font=(theme.ui_font_family, 11), text_color=theme.text_secondary,
         )
-        status_label.pack(fill="x", pady=(6, 0))
+        status_label.pack(fill="x", pady=(5, 6))
+
+        row = ctk.CTkFrame(frame, fg_color="transparent")
+        row.pack(fill="x")
 
         btns: list = []
 
         def _set_status(msg: str) -> None:
             root.after(0, lambda: status_label.configure(text=msg))
 
-        def _close_with(value: str) -> None:
-            result["value"] = value
+        def _close() -> None:
             root.destroy()
             done.set()
+
+        def _resume_controls():
+            for button in btns:
+                button.configure(state="normal")
+            root.protocol("WM_DELETE_WINDOW", _close)
 
         def _on_update() -> None:
             for b in btns:
                 b.configure(state="disabled")
             root.protocol("WM_DELETE_WINDOW", lambda: None)
             def _run():
-                _perform_update(asset, set_status=_set_status)
-                root.after(0, lambda: [b.configure(state="normal") for b in btns])
-                root.after(0, lambda: root.protocol("WM_DELETE_WINDOW", lambda: _close_with("close")))
+                try:
+                    _perform_update(asset, set_status=_set_status)
+                finally:
+                    root.after(0, _resume_controls)
             threading.Thread(target=_run, daemon=True).start()
 
-        if asset:
-            btn_upd = ctk.CTkButton(
-                row, text=t("button.update"), width=88, height=34,
-                font=(theme.ui_font_family, 13), command=_on_update,
-            )
-            btn_upd.pack(side="left", padx=(0, 6))
-            btns.append(btn_upd)
-        btn_pg = ctk.CTkButton(
-            row, text=t("button.page"), width=88, height=34,
-            font=(theme.ui_font_family, 13), command=lambda: open_release_page(
-                release_url or RELEASES_PAGE_URL, parent=root),
-        )
-        btn_pg.pack(side="left", padx=(0, 6))
-        btns.append(btn_pg)
         btn_cl = ctk.CTkButton(
-            row, text=t("button.close"), width=88, height=34,
+            row, text=t("button.close"), width=96, height=34,
             font=(theme.ui_font_family, 13),
             fg_color=theme.field_bg, hover_color=theme.field_border,
             text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
-            command=lambda: _close_with("close"),
+            command=_close,
         )
-        btn_cl.pack(side="left")
+        btn_cl.pack(side="right")
         btns.append(btn_cl)
+        if asset:
+            btn_upd = ctk.CTkButton(
+                row, text=t("button.update"), width=96, height=34,
+                font=(theme.ui_font_family, 13), command=_on_update,
+            )
+            btn_upd.pack(side="right", padx=(0, 8))
+            btns.append(btn_upd)
 
-        root.protocol("WM_DELETE_WINDOW", lambda: _close_with("close"))
+        root.protocol("WM_DELETE_WINDOW", _close)
 
     ctk_run_dialog(_build)
-    return result["value"]
 
 
 def _perform_update(asset: dict, set_status=None) -> None:
@@ -317,9 +352,8 @@ def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:
                 return
             if _tray_icon is not None:
                 _tray_icon.menu = _build_menu()
-            url = (st.get("html_url") or "").strip() or RELEASES_PAGE_URL
             ver = st.get("latest") or "?"
-            asset = find_asset(asset_name()) if IS_FROZEN else None
+            asset = find_asset(asset_name(), status=st) if IS_FROZEN else None
 
             if automatic:
                 if asset is not None:
@@ -328,13 +362,11 @@ def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:
                     log.warning("Automatic update has no verified asset for this build")
                 return
 
-            choice = update_ctk_form(
+            update_ctk_form(
                 t("update.available", version=ver),
                 asset=asset,
-                release_url=url,
+                notes=st.get("notes", ""),
             )
-            if choice == "open":
-                open_release_page(url, parent=None)
         except Exception as exc:
             log.warning("Update flow failed: %s", repr(exc))
         finally:

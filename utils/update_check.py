@@ -36,11 +36,13 @@ log = logging.getLogger("tg-updater")
 
 _SHA256 = re.compile(r"sha256:([0-9a-f]{64})", re.IGNORECASE)
 _GITHUB_VERSION = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){1,2}(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
+_MAX_NOTES_CHARS = 32_768
 _state: Dict[str, Any] = {
     "checked": False,
     "has_update": False,
     "ahead_of_release": False,
     "latest": None,
+    "notes": "",
     "html_url": RELEASES_PAGE_URL,
     "error": None,
     "http_status": None,
@@ -291,7 +293,7 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
     global _state
     state = {
         "checked": True, "has_update": False, "ahead_of_release": False,
-        "latest": None, "html_url": RELEASES_PAGE_URL, "error": None,
+        "latest": None, "notes": "", "html_url": RELEASES_PAGE_URL, "error": None,
         "http_status": None, "assets": [], "source": None,
         "github_result": None,
     }
@@ -306,11 +308,13 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
         latest = data["tag_name"].strip().lstrip("vV")
         if len(latest) > 128 or not _GITHUB_VERSION.fullmatch(latest):
             raise ValueError("Invalid release version from GitHub")
+        notes = data.get("body")
         primary = dict(
             latest=latest,
             has_update=_version_gt(latest, current_version),
             ahead_of_release=_version_gt(current_version, latest),
             html_url=data.get("html_url") or RELEASES_PAGE_URL,
+            notes=notes[:_MAX_NOTES_CHARS] if isinstance(notes, str) else "",
             assets=_extract_assets(data), source="github",
         )
         validate_https_url(primary["html_url"])
@@ -354,6 +358,8 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
             backup.update(has_update=_version_gt(latest, current_version),
                           ahead_of_release=_version_gt(current_version, latest))
             if primary is not None:
+                if latest == primary["latest"] and backup.get("notes"):
+                    primary["notes"] = backup["notes"]
                 for asset in primary["assets"]:
                     try:
                         signed = _matching_signed_asset(asset, backup)
@@ -518,9 +524,10 @@ def download_release_asset(
         raise ValueError("The backup has no compatible release asset") from None
 
 
-def find_asset(name: str) -> Optional[Dict[str, Any]]:
-    """Find an asset suitable for automatic installation."""
-    for asset in _state["assets"]:
+def find_asset(name: str, *, status: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Find an installable asset in the supplied release snapshot or current state."""
+    snapshot = _state if status is None else status
+    for asset in snapshot["assets"]:
         if asset.get("name") == name and _valid_asset(asset):
             if name.startswith("TgWsProxy_windows") and not has_signed_authorization(asset):
                 return None
