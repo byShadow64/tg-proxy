@@ -30,6 +30,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.UpdatePhase
 import io.github.byshadow64.tgproxy.UpdateUiState
+import io.github.byshadow64.tgproxy.installationFailed
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -50,8 +51,8 @@ class UpdateCardFeedbackTest {
 
     private fun failedInstallRemainsRetryable(locale: String, dark: Boolean) {
         var installs = 0
-        render(UpdateUiState(phase = UpdatePhase.READY, version = "0.1.8-dev",
-            errorRes = R.string.update_install_error), locale, dark,
+        render(UpdateUiState(phase = UpdatePhase.INSTALLING, version = "0.1.13-dev")
+            .installationFailed(hasVerifiedApk = true), locale, dark,
             TgProxyActions(onInstallUpdate = { installs++ }))
         compose.onNodeWithTag("update_status").assertTextEquals(text(R.string.update_ready, locale))
         compose.onNodeWithTag("update_error").assertIsDisplayed()

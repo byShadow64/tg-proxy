@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="link_handoff_warning">Выбранное приложение получит адрес и секрет прокси. Выберите клиент Telegram, которому доверяете.</string>
+    <string name="link_handoff_choose">Выбрать приложение</string>
+    <string name="link_handoff_changed">Локальное подключение изменилось. Откройте ссылку заново.</string>
     <string name="help_tab">Помощь</string>
     <string name="nav_routes">Связь</string>
     <string name="routes_simple_subtitle">Helper и локальное подключение</string>

@@ -249,6 +249,27 @@ class SSHSetupTest(unittest.TestCase):
         self.assertEqual(self.sftp.removed_dirs, [STAGE + "/proxy", STAGE])
         self.assertFalse(self.sftp.files)
 
+    def test_incomplete_remote_install_keeps_its_inputs_for_rollback(self):
+        original = self.run_command
+
+        def command(transport, text, **kwargs):
+            if "--result-file" in text:
+                self.assertIn("systemd-run --quiet --wait --collect", text)
+                self.assertIn("--property=RuntimeMaxSec=300s", text)
+                self.assertIn("--property=TimeoutStopSec=600s --property=KillMode=mixed", text)
+                self.assertGreater(kwargs["timeout"], 900)
+                return 125, b""
+            return original(transport, text, **kwargs)
+
+        self.command.side_effect = command
+        with self.assertRaises(ssh_setup.SSHSetupError) as caught:
+            self.deploy()
+        self.assertEqual(caught.exception.code, "timeout")
+        self.assertIn(STAGE, self.sftp.dirs)
+        self.assertTrue(self.sftp.files)
+        self.assertEqual(self.sftp.removed, [])
+        self.assertEqual(self.sftp.removed_dirs, [])
+
     def test_malformed_result_never_becomes_a_successful_client_configuration(self):
         for change in ({"token": "short"}, {"fingerprint": "invalid"}, {"port": 8443}):
             with self.subTest(change=change):
@@ -549,6 +570,31 @@ class CommandDrainTest(unittest.TestCase):
                 ssh_setup._run_command(Mock(open_session=Mock(return_value=channel)), "fixed", timeout=1, stage="install")
         self.assertEqual(caught.exception.code, "timeout")
         channel.close.assert_called_once()
+
+
+    def test_unanswered_exec_and_subsystem_requests_obey_deadline(self):
+        for request in ("exec_command", "invoke_subsystem"):
+            with self.subTest(request=request):
+                retired = threading.Event()
+                channel = self.channel()
+                transport = Mock(open_session=Mock(return_value=channel), sock=None)
+                transport.close.side_effect = retired.set
+
+                def unanswered(*_):
+                    if not retired.wait(0.75):
+                        self.fail("SSH transport was not retired on its deadline")
+                    raise paramiko.SSHException("synthetic sensitive response")
+
+                getattr(channel, request).side_effect = unanswered
+                with self.assertRaises(ssh_setup.SSHSetupError) as caught:
+                    if request == "exec_command":
+                        ssh_setup._run_command(transport, "fixed", timeout=0.03, stage="verify")
+                    else:
+                        ssh_setup._open_sftp(transport, 0.03)
+                self.assertEqual(caught.exception.code, "timeout")
+                self.assertNotIn("sensitive", str(caught.exception))
+                transport.close.assert_called_once()
+                channel.close.assert_called_once()
 
 
 if __name__ == "__main__":

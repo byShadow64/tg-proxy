@@ -62,6 +62,19 @@ def _detect_portable() -> Optional[Path]:
     if exe_dir is None:
         return None
     portable_dir = exe_dir / PORTABLE_DIR_NAME
+    if sys.platform == "win32":
+        # An existing portable profile stays usable. An empty profile starts
+        # independently; never copy standard credentials during module import.
+        try:
+            info = portable_dir.lstat()
+        except FileNotFoundError:
+            if "--portable" not in sys.argv:
+                return None
+        else:
+            if stat.S_ISREG(info.st_mode) and "--portable" not in sys.argv:
+                return None
+        _validate_windows_portable_dir(portable_dir)
+        return portable_dir
     if "--portable" in sys.argv:
         try:
             portable_dir.mkdir(parents=True, exist_ok=True)
@@ -72,6 +85,25 @@ def _detect_portable() -> Optional[Path]:
         _migrate_into_portable(portable_dir)
         return portable_dir
     return None
+
+
+def _validate_windows_portable_dir(path: Path) -> None:
+    import ctypes
+
+    if not path.is_absolute() or not path.drive.endswith(":"):
+        raise OSError("Portable profiles need a local drive")
+    drive_type = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(path.anchor))
+    if drive_type not in (2, 3, 6):  # removable, fixed, RAM disk
+        raise OSError("Portable profiles need a local drive")
+    for folder in (path, *path.parents):
+        try:
+            info = folder.lstat()
+        except FileNotFoundError:
+            if folder == path:
+                continue  # First run creates the directory during runtime initialization.
+            raise
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError("Portable profile directories must be ordinary directories")
 
 
 def _migrate_into_portable(portable_dir: Path) -> None:
@@ -113,6 +145,8 @@ IS_FROZEN = bool(getattr(sys, "frozen", False))
 
 
 def ensure_dirs() -> None:
+    if sys.platform == "win32" and APP_DIR.name == PORTABLE_DIR_NAME:
+        _validate_windows_portable_dir(APP_DIR)
     APP_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -250,13 +284,31 @@ def _apply_ui_language(cfg: dict) -> None:
 def _backup_once(path: Path, suffix: str) -> Optional[Path]:
     """Keep a byte-for-byte copy before any config migration or repair."""
     backup = path.with_name(path.name + suffix)
-    if backup.exists():
-        return backup
+    created = None
     try:
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, backup)
-        return backup
+        data = path.read_bytes()
+        try:
+            file = backup.open("xb")
+            created = backup
+        except FileExistsError:
+            info = backup.lstat()
+            if (stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
+                    and backup.read_bytes() == data):
+                return backup
+            fd, name = tempfile.mkstemp(prefix=backup.name + ".", dir=backup.parent)
+            created = Path(name)
+            file = os.fdopen(fd, "wb")
+        with file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        return created
     except OSError as exc:
+        if created is not None:
+            try:
+                created.unlink(missing_ok=True)
+            except OSError:
+                pass
         log.warning("Could not back up config %s (%s)", path, type(exc).__name__)
         return None
 
@@ -268,7 +320,7 @@ def _read_json_object(path: Path) -> Optional[dict]:
         if not isinstance(value, dict):
             raise ValueError("configuration root must be an object")
         return value
-    except Exception as exc:
+    except (ValueError, RecursionError) as exc:
         log.warning("Could not read config %s (%s)", path, type(exc).__name__)
         return None
 
@@ -277,7 +329,11 @@ def _migrate_legacy_config(data: dict, legacy_path: Path) -> bool:
     """Import fields from the retired ~/.tg-proxy schema without overwrites."""
     if not legacy_path.is_file():
         return False
-    old = _read_json_object(legacy_path)
+    try:
+        old = _read_json_object(legacy_path)
+    except OSError as exc:
+        log.warning("Could not read legacy config (%s)", type(exc).__name__)
+        return False
     _backup_once(legacy_path, ".pre-upstream.bak")
     if old is None:
         return False
@@ -325,15 +381,22 @@ def _migrate_legacy_config(data: dict, legacy_path: Path) -> bool:
 def load_config() -> dict:
     ensure_dirs()
     data: dict = {}
-    if CONFIG_FILE.exists():
+    try:
         loaded = _read_json_object(CONFIG_FILE)
+    except FileNotFoundError:
+        missing = True
+    else:
+        missing = False
         if loaded is None:
-            _backup_once(CONFIG_FILE, ".corrupt.bak")
+            if _backup_once(CONFIG_FILE, ".corrupt.bak") is None:
+                raise OSError("Could not preserve damaged configuration")
         else:
             data = loaded
 
-    legacy_path = Path.home() / ".tg-proxy" / "config.json"
-    migrated = _migrate_legacy_config(data, legacy_path)
+    migrated = False
+    if sys.platform != "win32" or APP_DIR.name != PORTABLE_DIR_NAME:
+        legacy_path = Path.home() / ".tg-proxy" / "config.json"
+        migrated = _migrate_legacy_config(data, legacy_path)
     if "helper_enabled" not in data:
         # Resolve the old mode before default False is merged, preserving
         # existing TLS/legacy users and an explicit switch saved by new clients.
@@ -353,13 +416,13 @@ def load_config() -> dict:
         try:
             cfg[key] = resource_value(key, cfg[key])
         except (ValueError, KeyError):
-            if CONFIG_FILE.is_file():
-                _backup_once(CONFIG_FILE, ".invalid-resources.bak")
+            if not missing and _backup_once(CONFIG_FILE, ".invalid-resources.bak") is None:
+                raise OSError("Could not preserve configuration before repair")
             cfg[key] = DEFAULT_CONFIG[key]
             migrated = True
             log.warning("Invalid saved resource setting %s; using its default", key)
     _apply_ui_language(cfg)
-    if migrated or not CONFIG_FILE.exists() or not data:
+    if migrated or missing or not data:
         save_config(cfg)
     return cfg
 
@@ -655,7 +718,7 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
             try:
                 selected = WindowsTcpOwner(client_path)
                 client_owner = selected.allows
-                client_executable = client_path.strip()
+                client_executable = selected.client_path
             except ValueError:
                 on_error(t("validation.telegram_client_path"))
                 return False
@@ -773,6 +836,15 @@ def diagnostics_snapshot(config: dict):
         deepcopy(config), running=running, generation=generation,
         active=active if running else None,
     )
+
+
+def connection_config(cfg: dict) -> dict:
+    """Use applied endpoint settings while a running worker owns them."""
+    _, active = _proxy_diagnostics_state
+    if active is not None and proxy_running():
+        return dict(cfg, host=active.host, port=active.port, secret=active.secret,
+                    helper_enabled=active.helper_mode != "direct", helper_mode=active.helper_mode)
+    return cfg
 
 
 def tg_proxy_url(cfg: dict) -> str:

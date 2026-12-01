@@ -368,6 +368,24 @@ class UpdateFlowTest(unittest.TestCase):
         unlock.assert_not_called()
         exit_process.assert_not_called()
 
+    def test_shutdown_timeout_keeps_ownership_and_aborts_the_update(self):
+        app = self.windows
+
+        def prepare(asset, stop_for_update):
+            stop_for_update()
+
+        with mock.patch.object(app, 'apply_update', side_effect=prepare), \
+                mock.patch.object(app, 'stop_proxy', return_value=False), \
+                mock.patch.object(app, 'release_lock') as unlock, \
+                mock.patch.object(app, '_release_win_mutex') as mutex, \
+                mock.patch.object(app, '_show_error') as report, \
+                mock.patch.object(app.os, '_exit') as exit_process:
+            app._perform_update({})
+        unlock.assert_not_called()
+        mutex.assert_not_called()
+        exit_process.assert_not_called()
+        report.assert_called_once()
+
     def test_automatic_flow_installs_verified_asset_without_prompt_or_browser(self):
         app = self.windows
         asset = {'url': 'https://example.invalid/new.exe', 'digest': 'sha256:' + '0' * 64}

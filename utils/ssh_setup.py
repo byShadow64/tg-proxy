@@ -23,6 +23,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -34,6 +35,7 @@ _PAYLOAD_FILES = frozenset(HELPER_PAYLOAD_FILES)
 _MAX_PAYLOAD = 8 * 1024 * 1024
 _MAX_OUTPUT = 1024 * 1024
 _MAX_RESULT = 4 * 1024
+_ROLLBACK_GRACE = 600
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 _SUPPORTED_SYSTEM = """set -eu
 test "$(uname -s)" = Linux
@@ -41,6 +43,7 @@ test -r /etc/os-release
 . /etc/os-release
 case "$ID" in debian|ubuntu) ;; *) exit 1;; esac
 command -v systemctl >/dev/null
+command -v systemd-run >/dev/null
 command -v timeout >/dev/null
 test -d /run/systemd/system
 """
@@ -255,53 +258,114 @@ def _unpack_payload(payload: bytes):
         raise SSHSetupError("payload", "upload") from None
 
 
+@contextmanager
+def _ssh_deadline(transport, timeout, stage):
+    """Interrupt Paramiko request ACKs, which ignore Channel.settimeout()."""
+    deadline = time.monotonic() + timeout
+    lock = threading.Lock()
+    done = expired = False
+
+    def interrupt():
+        nonlocal expired
+        with lock:
+            if done:
+                return
+            expired = True
+        # Wake the transport reader first. Closing just a Channel can itself
+        # wait for rekeying; a dedicated install transport can be retired.
+        sock = getattr(transport, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        _close_quietly(transport)
+
+    timer = threading.Timer(timeout, interrupt)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield deadline
+    except Exception:
+        with lock:
+            if expired:
+                raise SSHSetupError("timeout", stage) from None
+        raise
+    else:
+        with lock:
+            if expired or time.monotonic() >= deadline:
+                raise SSHSetupError("timeout", stage)
+    finally:
+        with lock:
+            done = True
+        timer.cancel()
+
+
 def _run_command(transport, command: str, *, timeout: float, stage: str,
                  capture=False):
     """Drain both SSH streams before reading status; return only bounded output."""
     channel = None
     output, count = bytearray(), 0
-    deadline = time.monotonic() + timeout
-    try:
-        channel = transport.open_session(timeout=min(timeout, 15))
-        channel.settimeout(min(timeout, 15))
-        channel.exec_command(command)
-        while True:
-            if time.monotonic() >= deadline:
-                raise SSHSetupError("timeout", stage)
-            received = False
-            for ready, receive, stdout in (
-                (channel.recv_ready, channel.recv, True),
-                (channel.recv_stderr_ready, channel.recv_stderr, False),
-            ):
-                while ready():
-                    if time.monotonic() >= deadline:
-                        raise SSHSetupError("timeout", stage)
-                    chunk = receive(32768)
-                    if not chunk:
-                        break
-                    received = True
-                    count += len(chunk)
-                    if count > _MAX_OUTPUT:
-                        raise SSHSetupError("output_limit", stage)
-                    if capture and stdout:
-                        output.extend(chunk)
-            if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
-                return channel.recv_exit_status(), bytes(output)
-            if not received:
-                time.sleep(0.01)
-    finally:
-        _close_quietly(channel)
+    with _ssh_deadline(transport, timeout, stage) as deadline:
+        try:
+            channel = transport.open_session(timeout=min(timeout, 15))
+            channel.settimeout(min(timeout, 15))
+            channel.exec_command(command)
+            while True:
+                if time.monotonic() >= deadline:
+                    raise SSHSetupError("timeout", stage)
+                received = False
+                for ready, receive, stdout in (
+                    (channel.recv_ready, channel.recv, True),
+                    (channel.recv_stderr_ready, channel.recv_stderr, False),
+                ):
+                    while ready():
+                        if time.monotonic() >= deadline:
+                            raise SSHSetupError("timeout", stage)
+                        chunk = receive(32768)
+                        if not chunk:
+                            break
+                        received = True
+                        count += len(chunk)
+                        if count > _MAX_OUTPUT:
+                            raise SSHSetupError("output_limit", stage)
+                        if capture and stdout:
+                            output.extend(chunk)
+                if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
+                    return channel.recv_exit_status(), bytes(output)
+                if not received:
+                    time.sleep(0.01)
+        finally:
+            _close_quietly(channel)
 
 
 def _open_sftp(transport, timeout):
-    channel = transport.open_session(timeout=timeout)
+    channel = None
     try:
-        channel.settimeout(timeout)
-        channel.invoke_subsystem("sftp")
-        return paramiko.SFTPClient(channel)
+        with _ssh_deadline(transport, timeout, "upload"):
+            channel = transport.open_session(timeout=timeout)
+            channel.settimeout(timeout)
+            channel.invoke_subsystem("sftp")
+            return paramiko.SFTPClient(channel)
     except Exception:
         _close_quietly(channel)
         raise
+
+
+def _installer_command(stage, runtime, registry_arguments):
+    unit = "tg-helper-install-" + stage.rsplit("-", 1)[1] + ".service"
+    # systemd owns rollback if the SSH channel drops. It signals the installer
+    # first and keeps its rollback subprocesses alive until the grace expires.
+    return (
+        f"status=0; systemd-run --quiet --wait --collect --unit={shlex.quote(unit)} "
+        f"--property=Type=exec --property=RuntimeMaxSec={runtime}s "
+        f"--property=TimeoutStopSec={_ROLLBACK_GRACE}s --property=KillMode=mixed "
+        f"/bin/bash {shlex.quote(stage + '/deploy_helper.sh')} "
+        f"--result-file {shlex.quote(stage + '/result.json')}{registry_arguments} || status=$?; "
+        "if [ \"$status\" -ne 0 ]; then "
+        f"state=$(systemctl show -p ActiveState --value {shlex.quote(unit)}) || exit 125; "
+        "case \"$state\" in inactive|failed) ;; *) exit 125 ;; esac; fi; exit \"$status\""
+    )
 
 
 def _upload(sftp, stage, files, timeout):
@@ -433,7 +497,8 @@ def deploy_helper(options: SSHOptions, expected_host_key: SSHHostKey, payload: b
             url = registry_options["url"]
             parsed = urllib.parse.urlsplit(url)
             if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-                    or parsed.query or parsed.fragment or len(url) > 512):
+                    or parsed.query or parsed.fragment
+                    or not re.fullmatch(r"https://[A-Za-z0-9.:/_\[\]-]{1,504}", url)):
                 raise ValueError()
             parsed.port
             decode_public_key(registry_options["public_key"])
@@ -453,6 +518,7 @@ def deploy_helper(options: SSHOptions, expected_host_key: SSHHostKey, payload: b
     transport = sock = sftp = None
     stage = "/root/.tg-proxy-setup-" + secrets.token_hex(12)
     stage_created = False
+    installer_started = installer_finished = False
     current = "connect"
 
     def report(value):
@@ -486,14 +552,13 @@ def deploy_helper(options: SSHOptions, expected_host_key: SSHHostKey, payload: b
         sftp.chmod(stage, 0o700)
         _upload(sftp, stage, files, timeout=min(90, options.command_timeout))
         report("install")
-        command = (
-            f"timeout --signal=TERM --kill-after=45s {max(1, int(options.command_timeout))}s "
-            f"bash {shlex.quote(stage + '/deploy_helper.sh')} "
-            f"--result-file {shlex.quote(stage + '/result.json')}" + registry_arguments
-        )
-        status, _ = _run_command(transport, command, timeout=options.command_timeout + 60, stage=current)
+        runtime = math.ceil(options.command_timeout)
+        command = _installer_command(stage, runtime, registry_arguments)
+        installer_started = True
+        status, _ = _run_command(transport, command, timeout=runtime + _ROLLBACK_GRACE + 30, stage=current)
+        installer_finished = status not in (-1, 125)
         if status != 0:
-            raise SSHSetupError("timeout" if status in (124, 137) else "install", current)
+            raise SSHSetupError("timeout" if status in (-1, 124, 125, 137) else "install", current)
         report("verify_result")
         status, _ = _run_command(transport, "systemctl is-active --quiet tg-helper.service",
                                  timeout=options.connect_timeout, stage=current)
@@ -513,7 +578,7 @@ def deploy_helper(options: SSHOptions, expected_host_key: SSHHostKey, payload: b
         raise SSHSetupError("connection" if current == "connect" else current, current) from None
     finally:
         if sftp is not None:
-            if stage_created:
+            if stage_created and (not installer_started or installer_finished):
                 try:
                     _cleanup(sftp, stage)
                 except Exception:

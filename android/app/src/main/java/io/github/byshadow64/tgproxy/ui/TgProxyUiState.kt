@@ -100,6 +100,7 @@ data class TgProxyUiState(
     val registrySetupRequired: Boolean = false,
     val sshSetup: SshSetupUiState = SshSetupUiState(),
     val incomingHelperLink: HelperIpLink? = null,
+    val proxyLinkHandoffPending: Boolean = false,
     val update: io.github.byshadow64.tgproxy.UpdateUiState = io.github.byshadow64.tgproxy.UpdateUiState(),
 )
 
@@ -115,6 +116,8 @@ data class TgProxyActions(
     val onStop: () -> Unit = {},
     val onOpenTelegram: () -> Unit = {},
     val onCopyTelegramLink: () -> Unit = {},
+    val onConfirmProxyLinkHandoff: () -> Unit = {},
+    val onCancelProxyLinkHandoff: () -> Unit = {},
     val onSaveSettings: (ProxySettingsUi) -> Unit = {},
     val onRestartWithSettings: (ProxySettingsUi) -> Unit = {},
     val onClearJournal: () -> Unit = {},

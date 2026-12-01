@@ -153,6 +153,23 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                 onHelperConfirmed = { selectedTab = 1 },
             )
         }
+        if (state.proxyLinkHandoffPending) {
+            AlertDialog(
+                onDismissRequest = actions.onCancelProxyLinkHandoff,
+                title = { Text(stringResource(R.string.ui_open_telegram)) },
+                text = { Text(stringResource(R.string.link_handoff_warning)) },
+                confirmButton = {
+                    TextButton(onClick = actions.onConfirmProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_confirm")) {
+                        Text(stringResource(R.string.link_handoff_choose))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = actions.onCancelProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_cancel")) {
+                        Text(stringResource(R.string.ui_cancel))
+                    }
+                },
+            )
+        }
 
         Scaffold(
             modifier = Modifier.fillMaxSize().testTag("app_root"),

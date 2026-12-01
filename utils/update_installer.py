@@ -403,10 +403,12 @@ def run_update(path, token, *, launch=launch_executable, old_timeout=60, health_
                    error=type(exc).__name__)
     finally:
         release_install_lock(plan)
-        # A third, short-lived invocation can delete the helper after it exits.
-        # It bypasses the normal application and its single-instance lock.
+        # A failed verification can leave the target outside the set of
+        # executables authorized by this transaction. Preserve it for recovery
+        # without running it just to remove the helper.
         with suppress(OSError, ValueError):
-            launch(target, ["--cleanup-update", str(stage / "plan.json"), token])
+            if file_digest(target) in (plan["old_digest"], plan["new_digest"]):
+                launch(target, ["--cleanup-update", str(stage / "plan.json"), token])
     return result
 
 

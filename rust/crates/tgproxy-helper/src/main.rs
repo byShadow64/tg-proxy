@@ -10,16 +10,17 @@ use std::{
 };
 
 use tgproxy_helper::{
-    HelperListeners, HelperTlsAcceptor, ListenerKind, PairingStore, PrivateToken, RegisteredAccess,
-    RegisteredLimits, TelegramUpstream,
+    DEFAULT_RELAY_MEMORY_MIB, HelperListeners, HelperTlsAcceptor, ListenerKind, PairingStore,
+    PrivateToken, RegisteredAccess, RegisteredLimits, TelegramUpstream,
 };
 
-const HELP: &str = "+TG Proxy Helper (Rust)
+const HELP: &str = "TG Proxy Helper (Rust)
 Usage: tgproxy-helper --run --tls-cert FILE --tls-key FILE --token-file FILE
   --bind IP                 Bind address (repeatable, defaults to 127.0.0.1)
   --secure-port PORT        TLS v2 port (defaults to 8444)
   --allow-legacy            Enable the unauthenticated v1 listener explicitly
   --legacy-port PORT        v1 port (defaults to 8443 when enabled)
+  --relay-memory-mib N      Shared relay frame budget (96–2048 MiB, default 512)
   --pairing-store FILE      Use an existing owner-code SQLite database
   --registry-config FILE    Read the current signed Helper configuration
   --registry-public-key FILE
@@ -40,6 +41,7 @@ struct Options {
     pairing: Option<PathBuf>,
     registry: Option<(PathBuf, PathBuf)>,
     limits: RegisteredLimits,
+    relay_memory_mib: usize,
 }
 
 impl Options {
@@ -57,6 +59,7 @@ impl Options {
         let mut config = None;
         let mut trust = None;
         let mut limits = RegisteredLimits::default();
+        let mut relay_memory_mib = DEFAULT_RELAY_MEMORY_MIB;
         while let Some(flag) = args.next() {
             match flag.to_str() {
                 Some("--help" | "-h") => return Ok(None),
@@ -65,6 +68,7 @@ impl Options {
                 Some("--bind") => addresses.push(parse_value(&mut args)?),
                 Some("--secure-port") => secure_port = parse_value(&mut args)?,
                 Some("--legacy-port") => legacy_port = parse_value(&mut args)?,
+                Some("--relay-memory-mib") => relay_memory_mib = parse_value(&mut args)?,
                 Some("--tls-cert") => certificate = Some(path_value(&mut args)?),
                 Some("--tls-key") => key = Some(path_value(&mut args)?),
                 Some("--token-file") => token = Some(path_value(&mut args)?),
@@ -97,6 +101,7 @@ impl Options {
             pairing,
             registry: config.zip(trust),
             limits,
+            relay_memory_mib,
         }))
     }
 
@@ -110,7 +115,8 @@ impl Options {
             tls = tls.with_registered_devices(RegisteredAccess::open(trust, config, self.limits)?);
         }
         let upstream = TelegramUpstream::with_platform_trust()?;
-        let listeners = HelperListeners::bind(&self.addresses, self.secure_port, self.legacy_port)?;
+        let listeners = HelperListeners::bind(&self.addresses, self.secure_port, self.legacy_port)?
+            .with_relay_memory_mib(self.relay_memory_mib)?;
         for (address, kind) in listeners.addresses()? {
             match kind {
                 ListenerKind::TlsV2 => println!("TLS v2 listening on {address}"),

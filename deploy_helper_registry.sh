@@ -19,6 +19,8 @@ HELPER_SERVICE_TOUCHED=false
 REGISTRY_UFW_APP_DIR=/etc/ufw/applications.d
 REGISTRY_UFW_COMMENT=
 REGISTRY_UFW_ADDED_PORTS=()
+DATA_UFW_COMMENT=
+DATA_UFW_ATTEMPTS=()
 REGISTRY_UNITS=(tg-helper-enroll.service tg-helper-registry-agent.service tg-helper-registry-agent.timer
     tg-helper-certbot-renew.service tg-helper-certbot-renew.timer)
 REGISTRY_CREDENTIALS=(registry-agent.env registry-public.pem enrollment.crt enrollment.key)
@@ -103,9 +105,10 @@ registry_preflight() {
 # change policy, reorder a deny, or restore an owner's whole firewall snapshot.
 registry_ufw_inspect() {
     local port=$1 mode=${2:-coverage} rules
-    rules="$(LC_ALL=C timeout 10s ufw status verbose)" || return 1
     if [[ "$mode" == owned ]]; then
         rules="$(LC_ALL=C timeout 10s ufw status numbered)" || return 1
+    else
+        rules="$(LC_ALL=C timeout 10s ufw status verbose)" || return 1
     fi
     python3 - "$PUBLIC_IP" "$port" "$mode" "$REGISTRY_UFW_APP_DIR" "$REGISTRY_UFW_COMMENT" "$rules" <<'PY'
 import configparser, ipaddress, pathlib, re, socket, sys
@@ -248,6 +251,55 @@ registry_restore_firewall() {
         LC_ALL=C timeout 15s ufw --force delete allow in proto tcp from "$source" to any port "$port" comment "$REGISTRY_UFW_COMMENT" || return 1
     done
     REGISTRY_UFW_ADDED_PORTS=()
+}
+
+data_prepare_firewall() {
+    [[ "$SETUP_FIREWALL" == true ]] && command -v ufw >/dev/null || return 0
+    local port ip state
+    local -a addresses=(0.0.0.0) ports=("$SECURE_PORT")
+    [[ "$ALLOW_LEGACY" != true ]] || ports+=("$LEGACY_PORT")
+    if [[ "$REGISTRY_MODE" == true && "$PUBLIC_IP" == *:* ]]; then
+        # A registered IPv6 Helper binds both families for existing clients.
+        addresses+=("$PUBLIC_IP")
+    fi
+    DATA_UFW_COMMENT="TG Helper data ${WORK_DIR##*.} $$"
+    for ip in "${addresses[@]}"; do
+        for port in "${ports[@]}"; do
+            state="$(PUBLIC_IP=$ip registry_ufw_inspect "$port")" || return 1
+            case "$state" in
+                inactive|open) continue ;;
+                missing) ;;
+                *) die "Existing UFW rules block Helper TCP/$port"; return 1 ;;
+            esac
+            local source=0.0.0.0/0
+            [[ "$ip" != *:* ]] || source=::/0
+            # Retain exact ownership even if UFW fails after creating the rule.
+            printf '%s %s %s\n' "$ip" "$port" "$DATA_UFW_COMMENT" >> "$BACKUP_DIR/data-firewall-attempt" || return 1
+            DATA_UFW_ATTEMPTS+=("$ip $port")
+            LC_ALL=C timeout 15s ufw allow in proto tcp from "$source" to any port "$port" comment "$DATA_UFW_COMMENT" || return 1
+            [[ "$(PUBLIC_IP=$ip REGISTRY_UFW_COMMENT=$DATA_UFW_COMMENT registry_ufw_inspect "$port" owned)" =~ ^[1-9][0-9]*$ ]] \
+                || { die "UFW did not confirm the new Helper data port rule"; return 1; }
+        done
+    done
+}
+
+data_restore_firewall() {
+    local attempt ip port source number restored=true
+    for attempt in "${DATA_UFW_ATTEMPTS[@]}"; do
+        read -r ip port <<< "$attempt"
+        source=0.0.0.0/0
+        [[ "$ip" != *:* ]] || source=::/0
+        if ! number="$(PUBLIC_IP=$ip REGISTRY_UFW_COMMENT=$DATA_UFW_COMMENT registry_ufw_inspect "$port" owned)"; then
+            restored=false
+            continue
+        fi
+        [[ -n "$number" ]] || continue
+        if [[ ! "$number" =~ ^[1-9][0-9]*$ ]] \
+                || ! LC_ALL=C timeout 15s ufw --force delete allow in proto tcp from "$source" to any port "$port" comment "$DATA_UFW_COMMENT"; then
+            restored=false
+        fi
+    done
+    [[ "$restored" == true ]]
 }
 
 registry_prepare_candidate() {
@@ -487,9 +539,9 @@ registry_restore_activation() {
     local ok=true
     for name in "${REGISTRY_UNITS[@]}"; do
         if [[ "${REGISTRY_WAS_ENABLED[$name]:-false}" == true ]]; then
-            systemctl enable "$name" >/dev/null 2>&1 || ok=false
+            timeout 10s systemctl enable "$name" >/dev/null 2>&1 || ok=false
         else
-            systemctl disable "$name" >/dev/null 2>&1 || true
+            timeout 10s systemctl disable "$name" >/dev/null 2>&1 || true
         fi
         if [[ "${REGISTRY_WAS_ACTIVE[$name]:-false}" == true ]]; then
             timeout 20s systemctl start "$name" || ok=false

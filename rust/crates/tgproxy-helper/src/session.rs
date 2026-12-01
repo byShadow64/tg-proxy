@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Admission, FramePhase, HelperProtocol, HelperTlsAcceptor, ROUTE_PATH, RegisteredAccess, Route,
-    frame::{CHUNK_LIMIT, DATA_FRAME_LIMIT, REGISTERED_FRAME_LIMIT, TOKEN_LIMIT},
+    frame::{CHUNK_LIMIT, DATA_FRAME_LIMIT, REGISTERED_FRAME_LIMIT, TOKEN_LIMIT, read_relay_data},
     pairing_server::PairingEndpoint,
     quota::{MIN_MESSAGE_COST, RegisteredConnection, quota_denied},
     read_frame, write_frame,
@@ -43,6 +43,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_FRAME_ALLOWANCE: usize = 3;
+const UPLOAD_BUFFER_ALLOWANCE: usize = 3;
+const BASE_UPLOAD_RESERVATION: usize = UPLOAD_BUFFER_ALLOWANCE * CHUNK_LIMIT;
 
 /// Existing Helper token. The type intentionally has no `Debug` implementation.
 pub struct PrivateToken(Zeroizing<Vec<u8>>);
@@ -153,6 +156,7 @@ where
     let permit = admission.try_acquire(peer.ip()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::ConnectionRefused, "Helper admission limit")
     })?;
+    let admission = admission.clone();
     Ok(async move {
         let _permit = permit;
         let mut stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket))
@@ -169,6 +173,7 @@ where
             pairing,
             registered,
             &mut lease,
+            &admission,
             connect,
         )
         .await;
@@ -184,6 +189,7 @@ async fn authenticate_and_relay<C, F, S, T>(
     pairing: Option<(&Arc<PairingEndpoint>, IpAddr, u16)>,
     registered: Option<(&Arc<RegisteredAccess>, [u8; 32], u16)>,
     lease: &mut Option<RegisteredConnection>,
+    admission: &Admission,
     connect: C,
 ) -> io::Result<()>
 where
@@ -213,7 +219,7 @@ where
     let Some(route) = Route::parse(&supplied, HelperProtocol::TlsV2) else {
         return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
     };
-    relay_to_upstream(stream, route, lease.as_ref(), true, connect).await
+    relay_to_upstream(stream, route, lease.as_ref(), true, admission, connect).await
 }
 
 #[cfg(feature = "server")]
@@ -233,13 +239,14 @@ where
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::ConnectionRefused, "Helper admission limit")
         })?;
+    let admission = admission.clone();
     Ok(async move {
         let _permit = permit;
         let supplied = read_frame(&mut socket, FramePhase::Route, HANDSHAKE_TIMEOUT).await?;
         let Some(route) = Route::parse(&supplied, HelperProtocol::LegacyV1) else {
             return Ok(());
         };
-        relay_to_upstream(&mut socket, route, None, false, connect).await
+        relay_to_upstream(&mut socket, route, None, false, &admission, connect).await
     })
 }
 
@@ -248,6 +255,7 @@ async fn relay_to_upstream<C, F, S, T>(
     route: Route,
     lease: Option<&RegisteredConnection>,
     require_ack: bool,
+    admission: &Admission,
     connect: C,
 ) -> io::Result<()>
 where
@@ -261,6 +269,9 @@ where
     } else {
         DATA_FRAME_LIMIT
     };
+    // Reserve capacity for WebSocket receive / assembly before it can read.
+    let _websocket =
+        admission.reserve_relay(WS_FRAME_ALLOWANCE * frame_limit + BASE_UPLOAD_RESERVATION)?;
     let (mut upstream, response) = timeout(HANDSHAKE_TIMEOUT, async {
         let transport = connect(route).await?;
         let mut request = format!("wss://{}{ROUTE_PATH}", route.domain())
@@ -297,7 +308,7 @@ where
     if require_ack {
         write_frame(stream, b"OK", HANDSHAKE_TIMEOUT).await?;
     }
-    let result = relay(stream, &mut upstream, lease).await;
+    let result = relay(stream, &mut upstream, lease, admission).await;
     let _ = timeout(CLOSE_TIMEOUT, upstream.close(None)).await;
     result
 }
@@ -306,6 +317,7 @@ async fn relay<S, T>(
     client: &mut T,
     upstream: &mut WebSocketStream<S>,
     lease: Option<&RegisteredConnection>,
+    admission: &Admission,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -324,19 +336,26 @@ where
                 } else {
                     FramePhase::Data
                 };
-                let data = read_frame(&mut client_read, phase, FRAME_TIMEOUT).await?;
+                let (data, reservation) =
+                    read_relay_data(&mut client_read, phase, FRAME_TIMEOUT, |size| {
+                        admission.reserve_relay(
+                            (UPLOAD_BUFFER_ALLOWANCE * size)
+                                .saturating_sub(BASE_UPLOAD_RESERVATION),
+                        )
+                    })
+                    .await?;
                 if let Some(lease) = lease {
                     if data.is_empty() {
                         return Err(quota_denied());
                     }
                     lease.charge_message(data.len()).await?;
                 }
-                Ok::<_, io::Error>(data)
+                Ok::<_, io::Error>((data, reservation))
             };
             tokio::pin!(frame);
             // Ping may become due mid-frame. Keep the read future in place so
             // its already consumed header or body bytes remain accounted for.
-            let payload = loop {
+            let (payload, _buffered) = loop {
                 tokio::select! {
                     payload = &mut frame => break payload?,
                     _ = sleep_until(next_ping) => {
@@ -438,7 +457,8 @@ mod tests {
         let mut ws = WebSocketStream::from_raw_socket(ws_side, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server_side, Role::Server, None).await;
 
-        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None), async {
+        let admission = Admission::default();
+        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None, &admission), async {
             client.write_all(&[0, 0]).await.unwrap();
             let Some(Ok(Message::Ping(ping))) = server.next().await else {
                 panic!("expected periodic ping");
@@ -462,7 +482,8 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server_side, Role::Server, None).await;
 
         let started = Instant::now();
-        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None), async {
+        let admission = Admission::default();
+        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None, &admission), async {
             assert!(matches!(server.next().await, Some(Ok(Message::Ping(_)))));
             // Return a different payload and stop polling the WS stream. Its
             // automatically queued Pong is replaced by this explicit Pong.

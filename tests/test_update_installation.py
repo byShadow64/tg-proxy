@@ -88,6 +88,16 @@ class UpdateInstallationTest(unittest.TestCase):
         self.assertEqual((self.stage / 'original.exe').read_bytes(), b'old executable')
         self.assertDataIntact()
 
+    def test_failed_target_verification_does_not_start_target_for_cleanup(self):
+        digest = installer.file_digest
+        with mock.patch.object(installer, "file_digest", side_effect=lambda path:
+                               "0" * 64 if path == self.exe else digest(path)):
+            self.assertEqual(self.run_install(), 1)
+        self.launch.assert_not_called()
+        self.assertEqual(self.state()["stage"], "failed")
+        self.assertTrue(self.path.exists())
+        self.assertDataIntact()
+
     def test_success_replaces_same_filename_requires_ack_and_removes_only_owned_files(self):
         def acknowledged(plan, attempt, process, timeout):
             self.assertEqual(self.exe.read_bytes(), b'new executable')

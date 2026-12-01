@@ -56,12 +56,26 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         .await
         .map_err(timed_out)?;
     }
+    read_relay_data(reader, phase, deadline, |_| Ok(()))
+        .await
+        .map(|(body, ())| body)
+}
 
+pub(crate) async fn read_relay_data<R: AsyncRead + Unpin, T>(
+    reader: &mut R,
+    phase: FramePhase,
+    deadline: Duration,
+    reserve: impl FnOnce(usize) -> io::Result<T>,
+) -> io::Result<(Vec<u8>, T)> {
+    let (limit, allow_idle) = phase.limits();
+    debug_assert!(allow_idle);
+    let mut header = [0; 4];
     reader.read_exact(&mut header[..1]).await?;
     timeout(deadline, reader.read_exact(&mut header[1..]))
         .await
         .map_err(timed_out)??;
     let size = checked_size(header, limit)?;
+    let reservation = reserve(size)?;
     let mut body = Vec::new();
     let mut scratch = vec![0; size.min(CHUNK_LIMIT)];
     while body.len() < size {
@@ -75,7 +89,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         body.try_reserve(got).map_err(io::Error::other)?;
         body.extend_from_slice(&scratch[..got]);
     }
-    Ok(body)
+    Ok((body, reservation))
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(
@@ -198,5 +212,33 @@ mod tests {
         let (mut writer, _reader) = duplex(4);
         let error = write_frame(&mut writer, &[1, 2], WAIT).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_memory_is_reserved_before_body_and_released_on_stall() {
+        use crate::Admission;
+
+        let admission = Admission::with_relay_memory_mib(96).unwrap();
+        let (mut client, mut relay) = duplex(16);
+        client.write_all(&16_u32.to_be_bytes()).await.unwrap();
+        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |size| {
+            assert_eq!(size, 16);
+            Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+
+        let (mut client, mut relay) = duplex(16);
+        client.write_all(&16_u32.to_be_bytes()).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |_| {
+            admission.reserve_relay(96 * 1024 * 1024)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), WAIT);
+        assert!(admission.reserve_relay(96 * 1024 * 1024).is_ok());
     }
 }

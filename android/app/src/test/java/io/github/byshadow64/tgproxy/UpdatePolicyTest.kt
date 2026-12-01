@@ -47,4 +47,17 @@ class UpdatePolicyTest {
         assertTrue(UpdatePolicy.acceptsVersion(8, different, 7, original))
         assertFalse(UpdatePolicy.acceptsVersion(8, different, -1, null))
     }
+
+    @Test fun installerFailureRetainsAnOfflineRetryOnlyForAStillVerifiedApk() {
+        val installing = UpdateUiState(
+            phase = UpdatePhase.INSTALLING, version = "0.1.13-dev",
+            notes = "Verified test offer", bytes = 4096, total = 4096,
+        )
+        val retained = installing.installationFailed(hasVerifiedApk = true)
+        assertEquals(installing.copy(phase = UpdatePhase.READY, errorRes = R.string.update_install_error), retained)
+        assertFalse(retained.busy)
+        val invalidated = installing.installationFailed(hasVerifiedApk = false)
+        assertEquals(UpdatePhase.ERROR, invalidated.phase)
+        assertEquals(R.string.update_install_error, invalidated.errorRes)
+    }
 }

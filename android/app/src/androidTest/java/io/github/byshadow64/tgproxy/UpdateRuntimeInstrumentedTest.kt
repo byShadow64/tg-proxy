@@ -128,8 +128,7 @@ class UpdateRuntimeInstrumentedTest {
         UpdateManager.initialize(context)
         val folder = context.getExternalFilesDir("update-test")!!
         val previous = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes())
-        assertEquals(13L, previous.versionCode)
-        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertEquals(BuildConfig.VERSION_CODE.toLong() - 1, previous.versionCode)
         assertThrows(IllegalArgumentException::class.java) {
             UpdateManager.validateApk(File(folder, "app.apk"), previous)
         }

@@ -7,12 +7,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Build
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.InetAddress
@@ -23,6 +28,8 @@ import java.util.concurrent.atomic.AtomicReference
 /** Exercises real Activity actions without dispatching credentials to another app or a browser. */
 @RunWith(AndroidJUnit4::class)
 class ConnectionLinkActionsInstrumentedTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
     private fun waitUntil(label: String, condition: () -> Boolean) {
         val end = System.nanoTime() + 15_000_000_000L
         while (System.nanoTime() < end) {
@@ -126,6 +133,11 @@ class ConnectionLinkActionsInstrumentedTest {
                     assertTrue("LINK_NATIVE_CHANGED_AFTER_DRAFT", AppRuntime.telegramUri() == initialTg)
                     activity.openTelegram()
                 }
+                assertEquals("LINK_DISPATCHED_BEFORE_CONSENT", 0, chooserCalls.get())
+                compose.onNodeWithTag("proxy_handoff_cancel").assertIsDisplayed().performClick()
+                assertEquals("LINK_DISPATCHED_AFTER_DISMISSAL", 0, chooserCalls.get())
+                scenario.onActivity { it.openTelegram() }
+                compose.onNodeWithTag("proxy_handoff_confirm").assertIsDisplayed().performClick()
                 assertTrue("LINK_CHOOSER_NOT_OPENED_ONCE", chooserCalls.get() == 1)
                 val chooser = capturedChooser.get()
                 assertTrue("LINK_CHOOSER_ACTION", chooser?.action == Intent.ACTION_CHOOSER)
@@ -137,8 +149,13 @@ class ConnectionLinkActionsInstrumentedTest {
                 assertTrue("LINK_CHOOSER_FORCED_CLIENT", target.`package` == null && target.component == null)
                 assertTrue("LINK_COPY_NOT_IN_JOURNAL", !AppRuntime.journalReport().contains(originalSettings!!.secretHex))
 
-                scenario.onActivity { it.startService(Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_STOP)) }
+                scenario.onActivity {
+                    it.openTelegram()
+                    it.startService(Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_STOP))
+                }
                 waitUntil("LINK_PROXY_DID_NOT_STOP") { AppRuntime.state.value.status == ProxyStatus.STOPPED }
+                compose.onNodeWithTag("proxy_handoff_confirm").assertIsDisplayed().performClick()
+                assertEquals("LINK_PENDING_CONSENT_SENT_STALE_SECRET", 1, chooserCalls.get())
                 scenario.onActivity { activity ->
                     clipboard.setPrimaryClip(ClipData.newPlainText("TG Proxy test", "connection-link-stopped-sentinel"))
                     activity.copyTelegramLink()

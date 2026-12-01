@@ -17,10 +17,71 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from helper_server import (
     MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP, MAX_FRAME_SIZE, MAX_TOKEN_SIZE,
-    MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer,
+    MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer, RelayMemory,
     create_listener_servers, read_frame, route_catalog,
 )
 from proxy.helper_conn import HelperConnection
+
+
+class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_declared_frame_is_admitted_before_any_body_read(self):
+        memory = RelayMemory(16)
+        reader = AsyncMock(spec=asyncio.StreamReader)
+        reader.readexactly.side_effect = [b"\x00", b"\x00\x00\x10"]
+        with memory.reservation() as active:
+            active.reserve(1)
+            with memory.reservation() as pending:
+                with self.assertRaisesRegex(ValueError, "relay_memory_limit"):
+                    await read_frame(reader, allow_idle=True, reserve=pending.reserve)
+                reader.read.assert_not_awaited()
+            self.assertEqual(memory.used, 1)
+        self.assertEqual(memory.used, 0)
+
+    async def test_stalled_websocket_upload_aborts_and_releases_budget(self):
+        helper = HelperServer("a" * 64)
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"\x00\x00\x00\x02ok")
+        upstream = AsyncMock()
+        upstream.subprotocol = "binary"
+        upstream.transport = Mock()
+        blocked = asyncio.Event()
+
+        async def send(_):
+            await blocked.wait()
+
+        async def receive():
+            await blocked.wait()
+            yield b""
+
+        upstream.send.side_effect = send
+        upstream.__aiter__.side_effect = receive
+        context = AsyncMock()
+        context.__aenter__.return_value = upstream
+        with patch("helper_server._telegram_connect", return_value=context), patch("helper_server.FRAME_TIMEOUT", 0.02):
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(helper._relay(reader, Mock(), "kws2.web.telegram.org"), 1)
+        upstream.send.assert_awaited_once_with(b"ok")
+        upstream.transport.abort.assert_called_once_with()
+        self.assertEqual(helper._relay_memory.used, 0)
+
+    async def test_registered_mode_preserves_websocket_message_type(self):
+        helper = HelperServer("a" * 64, registry_authorizer=AsyncMock())
+        upstream = AsyncMock()
+        upstream.subprotocol = "binary"
+
+        async def receive(*, decode=True):
+            return "text" if decode else b"text"
+
+        upstream.recv.side_effect = receive
+        context = AsyncMock()
+        context.__aenter__.return_value = upstream
+        writer = Mock()
+        with patch("helper_server._telegram_connect", return_value=context):
+            with self.assertRaisesRegex(ValueError, "unexpected_text_frame"):
+                await asyncio.wait_for(helper._relay(asyncio.StreamReader(), writer,
+                    "kws2.web.telegram.org", registry_device="synthetic-device"), 1)
+        writer.write.assert_not_called()
+        self.assertEqual(helper._relay_memory.used, 0)
 
 
 def _make_certificate(directory: Path, common_name="helper-test"):

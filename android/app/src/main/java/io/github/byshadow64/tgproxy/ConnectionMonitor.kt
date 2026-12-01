@@ -2,19 +2,36 @@ package io.github.byshadow64.tgproxy
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.RouteInfo
+import android.os.Build
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.InetAddress
 import java.util.IdentityHashMap
 
 /** Default-network presence only. AVAILABLE does not claim that Telegram or the internet is reachable. */
 enum class ConnectionAvailability { UNKNOWN, AVAILABLE, OFFLINE }
 
+internal data class DefaultNetworkPath(
+    val interfaceName: String?,
+    val addresses: Set<Pair<InetAddress, Int>>,
+    val dnsServers: List<InetAddress>,
+    val privateDnsActive: Boolean,
+    val privateDnsServer: String?,
+    val routes: Set<RouteInfo>,
+)
+
 /** The source has no network probes; tokens identify successive platform default networks. */
 internal interface DefaultNetworkSource {
     interface Listener {
+        val observesPath: Boolean get() = false
         fun onAvailable(network: Any)
         fun onLost(network: Any)
+        fun onPathChanged(network: Any, path: DefaultNetworkPath) {}
+        fun onTransportsChanged(network: Any, transports: Set<Int>) {}
     }
     fun current(): Any?
     fun register(listener: Listener)
@@ -97,6 +114,23 @@ internal class AndroidDefaultNetworkSource(private val manager: ConnectivityMana
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) = listener.onAvailable(network)
             override fun onLost(network: Network) = listener.onLost(network)
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                if (!listener.observesPath) return
+                val privateDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    properties.isPrivateDnsActive to properties.privateDnsServerName
+                } else false to null
+                listener.onPathChanged(network, DefaultNetworkPath(
+                    properties.interfaceName,
+                    properties.linkAddresses.map { it.address to it.prefixLength }.toSet(),
+                    properties.dnsServers.toList(),
+                    privateDns.first, privateDns.second,
+                    properties.routes.toSet(),
+                ))
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (listener.observesPath) listener.onTransportsChanged(network, routingTransports.filter(capabilities::hasTransport).toSet())
+            }
         }
         callbacks[listener] = callback
         try { manager.registerDefaultNetworkCallback(callback) }
@@ -110,5 +144,13 @@ internal class AndroidDefaultNetworkSource(private val manager: ConnectivityMana
     @Synchronized override fun unregister(listener: DefaultNetworkSource.Listener) {
         val callback = callbacks.remove(listener) ?: return
         manager.unregisterNetworkCallback(callback)
+    }
+
+    private companion object {
+        val routingTransports = listOf(
+            NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_WIFI,
+            NetworkCapabilities.TRANSPORT_CELLULAR, NetworkCapabilities.TRANSPORT_ETHERNET,
+            NetworkCapabilities.TRANSPORT_BLUETOOTH,
+        )
     }
 }

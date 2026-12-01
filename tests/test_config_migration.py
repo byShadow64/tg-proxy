@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,6 +87,59 @@ class ConfigMigrationTest(unittest.TestCase):
         self.assertEqual(len(cfg["secret"]), 32)
         self.assertTrue(tray_common.CONFIG_FILE.with_name("config.json.corrupt.bak").exists())
         self.assertEqual(tray_common.CONFIG_FILE.read_text(encoding="utf-8").lstrip()[0], "{")
+
+    def test_temporary_read_error_does_not_replace_the_saved_profile(self):
+        self.app_dir.mkdir()
+        original = b'{"port":17324}'
+        tray_common.CONFIG_FILE.write_bytes(original)
+        with mock.patch.object(tray_common, "_read_json_object", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                tray_common.load_config()
+        self.assertEqual(tray_common.CONFIG_FILE.read_bytes(), original)
+        self.assertEqual(list(self.app_dir.iterdir()), [tray_common.CONFIG_FILE])
+
+    def test_repair_leaves_profile_unchanged_when_backup_fails(self):
+        self.app_dir.mkdir()
+        original = b'{"synthetic invalid JSON":'
+        tray_common.CONFIG_FILE.write_bytes(original)
+        with mock.patch.object(tray_common, "_backup_once", return_value=None):
+            with self.assertRaises(OSError):
+                tray_common.load_config()
+        self.assertEqual(tray_common.CONFIG_FILE.read_bytes(), original)
+
+    def test_repair_preserves_new_damage_even_with_a_previous_backup(self):
+        self.app_dir.mkdir()
+        previous = tray_common.CONFIG_FILE.with_name("config.json.corrupt.bak")
+        previous.write_bytes(b"earlier damage")
+        tray_common.CONFIG_FILE.write_bytes(b"current damage")
+        tray_common.load_config()
+        self.assertEqual(previous.read_bytes(), b"earlier damage")
+        (newest,) = self.app_dir.glob("config.json.corrupt.bak.*")
+        self.assertEqual(newest.read_bytes(), b"current damage")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows portable profiles")
+    def test_detecting_portable_profile_does_not_copy_or_create_a_profile(self):
+        root = self.root.resolve()
+        portable = root / tray_common.PORTABLE_DIR_NAME
+        with mock.patch.object(tray_common, "_exe_dir", return_value=root), \
+                mock.patch.object(tray_common, "_standard_app_dir") as standard, \
+                mock.patch.object(sys, "argv", ["proxy", "--portable"]):
+            self.assertEqual(tray_common._detect_portable(), portable)
+            self.assertFalse(portable.exists())
+            portable.mkdir()
+            self.assertEqual(tray_common._detect_portable(), portable)
+            self.assertEqual(list(portable.iterdir()), [])
+        standard.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows portable profiles")
+    def test_new_portable_profile_does_not_import_retired_standard_settings(self):
+        self._write_legacy({"port": 17432, "secret": "d" * 32})
+        portable = self.root.resolve() / tray_common.PORTABLE_DIR_NAME
+        with mock.patch.object(tray_common, "APP_DIR", portable), \
+                mock.patch.object(tray_common, "CONFIG_FILE", portable / "config.json"):
+            config = tray_common.load_config()
+        self.assertEqual(config["port"], tray_common.DEFAULT_CONFIG["port"])
+        self.assertFalse(self.legacy_file.with_name("config.json.pre-upstream.bak").exists())
 
     def test_existing_helper_modes_are_inferred_before_defaults_and_persisted(self):
         self.app_dir.mkdir()

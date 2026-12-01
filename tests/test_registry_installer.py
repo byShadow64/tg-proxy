@@ -303,6 +303,32 @@ registry_restore_files
         self.assertEqual(original, state["rules"])
         self.assertEqual([["allow", "80"], ["allow", "443"], ["delete", "80/tcp"], ["delete", "443/tcp"]], state["mutations"])
 
+    def test_data_firewall_rollback_reverts_only_installer_owned_ports(self):
+        ssh = self.rule("22/tcp", comment="owner SSH")
+        secure = self.rule("8444/tcp", comment="pre-existing data rule")
+        self.firewall_state([ssh, secure])
+        self.execute(r"""
+ALLOW_LEGACY=true
+data_prepare_firewall
+grep -q '0.0.0.0 8443 TG Helper data ' "$BACKUP_DIR/data-firewall-attempt"
+MUTATING=true
+if finish_install 1; then exit 6; fi
+""")
+        self.assertEqual(self.current_firewall()["rules"], [ssh, secure])
+        self.assertEqual(self.current_firewall()["mutations"],
+                         [["allow", "8443"], ["delete", "8443/tcp"]])
+
+    def test_failed_data_firewall_addition_is_rolled_back_even_if_the_rule_exists(self):
+        ssh = self.rule("22/tcp", comment="owner SSH")
+        self.firewall_state([ssh], fail_after_add="8444")
+        self.execute(r"""
+if data_prepare_firewall; then exit 6; fi
+data_restore_firewall
+""")
+        self.assertEqual(self.current_firewall()["rules"], [ssh])
+        self.assertEqual(self.current_firewall()["mutations"],
+                         [["allow", "8444"], ["delete", "8444/tcp"]])
+
     def test_existing_exact_rule_comment_is_preserved_and_successful_rules_reused(self):
         original = [self.rule("80/tcp", comment="existing HTTP owner comment")]
         self.firewall_state(original)
