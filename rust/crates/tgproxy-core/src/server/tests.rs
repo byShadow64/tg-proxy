@@ -78,6 +78,8 @@ async fn relays_encrypted_traffic_both_ways_and_closes_on_stop() {
                 bytes_down: response.len() as u64,
                 tcp_connections: 1,
                 websocket_connections: 0,
+                relay_connections: 0,
+                worker_connections: 0,
                 helper_connections: 0,
             }
         );

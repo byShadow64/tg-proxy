@@ -2,11 +2,38 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::DataCenter;
 #[cfg(feature = "websocket")]
-use crate::websocket::Destination;
+use crate::websocket::{Destination, WebSocketKind};
+
+#[cfg(feature = "websocket")]
+const WEB_ENDPOINT: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+    Ipv4Addr::new(149, 154, 167, 220),
+    443,
+));
+#[cfg(feature = "websocket")]
+const ANDROID_RELAY_DOMAINS: [&str; 4] = [
+    "cakeisalie.co.uk",
+    "offshor.co.uk",
+    "pclead.co.uk",
+    "sorokdva.co.uk",
+];
+
+#[cfg(feature = "websocket")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteProfile {
+    Disabled,
+    Desktop,
+    Android,
+}
 
 pub(crate) struct DirectRoutes {
     #[cfg(test)]
     pub(crate) local_fixture: Option<SocketAddr>,
+    #[cfg(feature = "websocket")]
+    profile: RouteProfile,
+    #[cfg(feature = "websocket")]
+    relay_domains: Vec<String>,
+    #[cfg(feature = "websocket")]
+    worker_domains: Vec<String>,
 }
 
 impl DirectRoutes {
@@ -15,25 +42,19 @@ impl DirectRoutes {
         if dc.test {
             return None;
         }
-        match (dc.id, dc.media) {
-            (1, false) => Some("kws1.web.telegram.org"),
-            (1, true) => Some("kws1-1.web.telegram.org"),
-            (2 | 203, false) => Some("kws2.web.telegram.org"),
-            (2 | 203, true) => Some("kws2-1.web.telegram.org"),
-            (3, false) => Some("kws3.web.telegram.org"),
-            (3, true) => Some("kws3-1.web.telegram.org"),
-            (4, false) => Some("kws4.web.telegram.org"),
-            (4, true) => Some("kws4-1.web.telegram.org"),
-            (5, false) => Some("kws5.web.telegram.org"),
-            (5, true) => Some("kws5-1.web.telegram.org"),
-            _ => None,
-        }
+        official_domains(dc.id, dc.media).first().copied()
     }
 
     pub(crate) fn telegram() -> Self {
         Self {
             #[cfg(test)]
             local_fixture: None,
+            #[cfg(feature = "websocket")]
+            profile: RouteProfile::Disabled,
+            #[cfg(feature = "websocket")]
+            relay_domains: Vec::new(),
+            #[cfg(feature = "websocket")]
+            worker_domains: Vec::new(),
         }
     }
 
@@ -61,22 +82,254 @@ impl DirectRoutes {
     }
 
     #[cfg(feature = "websocket")]
-    pub(crate) fn websocket_destinations(&self, dc: DataCenter) -> Vec<Destination> {
-        let domains: &[&str] = match (dc.id, dc.media) {
-            (2, false) => &["kws2.web.telegram.org"],
-            (2, true) => &["kws2-1.web.telegram.org", "kws2.web.telegram.org"],
-            (4, false) => &["kws4.web.telegram.org"],
-            (4, true) => &["kws4-1.web.telegram.org", "kws4.web.telegram.org"],
-            _ => return Vec::new(),
-        };
+    pub(crate) fn enable_desktop(&mut self) {
+        self.profile = RouteProfile::Desktop;
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn enable_android(&mut self) {
+        self.profile = RouteProfile::Android;
+        self.relay_domains = ANDROID_RELAY_DOMAINS.map(str::to_owned).into();
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn allows_direct_tcp(&self) -> bool {
+        self.profile != RouteProfile::Android
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn set_workers(&mut self, domains: &[String]) -> std::io::Result<()> {
+        self.worker_domains = checked_hostnames(domains, 0)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn set_relays(&mut self, domains: &[String]) -> std::io::Result<()> {
+        self.relay_domains = checked_hostnames(domains, 7)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn websocket_groups(
+        &self,
+        dc: DataCenter,
+        rotation: usize,
+    ) -> Vec<Vec<Destination>> {
         let path = if dc.test { "/apiws_test" } else { "/apiws" };
-        domains
-            .iter()
-            .map(|domain| Destination {
-                address: (Ipv4Addr::new(149, 154, 167, 220), 443).into(),
-                domain,
-                path,
-            })
-            .collect()
+        let domains = official_domains(dc.id, dc.media);
+        let mut direct = Vec::new();
+        match self.profile {
+            RouteProfile::Disabled => {}
+            RouteProfile::Desktop if matches!(dc.id, 2 | 4) => {
+                for &domain in domains {
+                    direct.push(Destination::fixed(domain, path, WEB_ENDPOINT, None));
+                    direct.push(Destination::fixed(
+                        domain,
+                        path,
+                        WEB_ENDPOINT,
+                        Some("sprinthost.ru"),
+                    ));
+                }
+            }
+            RouteProfile::Desktop => {}
+            RouteProfile::Android => {
+                if let Some(&domain) = domains.first() {
+                    let fixed = Destination::fixed(domain, path, WEB_ENDPOINT, None);
+                    if !dc.media && matches!(dc.id, 2 | 4) {
+                        direct.push(fixed);
+                    } else {
+                        direct.push(Destination::dns(
+                            domain.to_owned(),
+                            path.to_owned(),
+                            WebSocketKind::Direct,
+                        ));
+                    }
+                    direct.push(Destination::fixed(
+                        domain,
+                        path,
+                        WEB_ENDPOINT,
+                        if dc.media {
+                            None
+                        } else {
+                            Some("sprinthost.ru")
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut relays = Vec::new();
+        if !dc.test && !domains.is_empty() {
+            relays = rotated(&self.relay_domains, rotation)
+                .map(|host| {
+                    Destination::dns(
+                        format!("kws{}.{host}", dc.id),
+                        "/apiws".to_owned(),
+                        WebSocketKind::Relay,
+                    )
+                })
+                .collect();
+        }
+        let workers = self.endpoint(dc).map_or_else(Vec::new, |target| {
+            let path = format!("/apiws?dst={}&dc={}", target.ip(), dc.id);
+            rotated(&self.worker_domains, rotation)
+                .map(|host| Destination::dns(host.to_owned(), path.clone(), WebSocketKind::Worker))
+                .collect()
+        });
+
+        if self.profile == RouteProfile::Android {
+            direct.extend(relays);
+            [direct, workers]
+                .into_iter()
+                .filter(|group| !group.is_empty())
+                .collect()
+        } else {
+            [direct, workers, relays]
+                .into_iter()
+                .filter(|group| !group.is_empty())
+                .collect()
+        }
+    }
+}
+
+#[cfg(feature = "websocket")]
+pub(crate) fn valid_hostname(host: &str, added_prefix: usize) -> bool {
+    fn valid_label(label: &str) -> bool {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }
+    host.len() <= 253 - added_prefix
+        && host.contains('.')
+        && host.split('.').all(valid_label)
+        && host.rsplit_once('.').is_some_and(|(_, label)| {
+            label.len() >= 2 && label.bytes().any(|byte| byte.is_ascii_alphabetic())
+        })
+}
+
+#[cfg(feature = "websocket")]
+fn checked_hostnames(domains: &[String], added_prefix: usize) -> std::io::Result<Vec<String>> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid WebSocket relay hostname",
+        )
+    };
+    if domains.len() > 256 {
+        return Err(invalid());
+    }
+    let mut result = Vec::new();
+    for host in domains {
+        if !valid_hostname(host, added_prefix) {
+            return Err(invalid());
+        }
+        let host = host.to_ascii_lowercase();
+        if !result.contains(&host) {
+            result.push(host);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "websocket")]
+fn rotated(domains: &[String], rotation: usize) -> impl Iterator<Item = &str> {
+    let count = domains.len();
+    (0..count).map(move |index| domains[(index + rotation % count) % count].as_str())
+}
+
+#[cfg(any(feature = "helper", feature = "websocket"))]
+fn official_domains(dc: u16, media: bool) -> &'static [&'static str] {
+    match (dc, media) {
+        (1, false) => &["kws1.web.telegram.org"],
+        (1, true) => &["kws1-1.web.telegram.org", "kws1.web.telegram.org"],
+        (2 | 203, false) => &["kws2.web.telegram.org"],
+        (2 | 203, true) => &["kws2-1.web.telegram.org", "kws2.web.telegram.org"],
+        (3, false) => &["kws3.web.telegram.org"],
+        (3, true) => &["kws3-1.web.telegram.org", "kws3.web.telegram.org"],
+        (4, false) => &["kws4.web.telegram.org"],
+        (4, true) => &["kws4-1.web.telegram.org", "kws4.web.telegram.org"],
+        (5, false) => &["kws5.web.telegram.org"],
+        (5, true) => &["kws5-1.web.telegram.org", "kws5.web.telegram.org"],
+        _ => &[],
+    }
+}
+
+#[cfg(all(test, feature = "websocket"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_worker_query_can_only_target_bundled_telegram_addresses() {
+        let mut config = DirectRoutes::telegram();
+        config.enable_desktop();
+        config.set_workers(&["relay.example.org".into()]).unwrap();
+        config.set_relays(&["wss.example.org".into()]).unwrap();
+        let routes = config.websocket_groups(
+            DataCenter {
+                id: 2,
+                test: false,
+                media: false,
+            },
+            0,
+        );
+        assert!(
+            routes[0]
+                .iter()
+                .all(|route| route.kind == WebSocketKind::Direct)
+        );
+        assert_eq!(routes[1][0].kind, WebSocketKind::Worker);
+        assert_eq!(routes[1][0].path, "/apiws?dst=149.154.167.51&dc=2");
+        assert_eq!(routes[2][0].domain, "kws2.wss.example.org");
+        let routes = config.websocket_groups(
+            DataCenter {
+                id: 1,
+                test: true,
+                media: false,
+            },
+            0,
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0][0].path, "/apiws?dst=149.154.175.10&dc=1");
+    }
+
+    #[test]
+    fn android_uses_official_fronted_and_rotating_relay_catalogue() {
+        let mut config = DirectRoutes::telegram();
+        config.enable_android();
+        let routes = config.websocket_groups(
+            DataCenter {
+                id: 3,
+                test: false,
+                media: false,
+            },
+            1,
+        );
+        assert_eq!(routes[0][0].domain, "kws3.web.telegram.org");
+        assert!(routes[0][0].address.is_none());
+        assert_eq!(routes[0][1].alternate_sni, Some("sprinthost.ru"));
+        assert_eq!(routes[0][2].domain, "kws3.offshor.co.uk");
+    }
+
+    #[test]
+    fn accepts_only_plain_dns_names_for_user_configured_relays() {
+        for s in [
+            "https://relay.example",
+            "relay.example/a",
+            "relay.example:443",
+            "127.0.0.1",
+            "relay.example@evil.example",
+            "-relay.example",
+            "relay.example\r\nInjected:yes",
+        ] {
+            assert!(checked_hostnames(&[s.to_owned()], 7).is_err());
+        }
+        assert_eq!(
+            checked_hostnames(&["One.Example".into(), "one.example".into()], 7).unwrap(),
+            ["one.example"]
+        );
     }
 }

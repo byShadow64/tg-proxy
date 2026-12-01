@@ -6,11 +6,11 @@ use tokio::{
 };
 
 pub(crate) const DATA_FRAME_LIMIT: usize = 16 * 1024 * 1024;
-const REGISTERED_FRAME_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const REGISTERED_FRAME_LIMIT: usize = 2 * 1024 * 1024;
 pub(crate) const TOKEN_LIMIT: usize = 512;
 const ROUTE_LIMIT: usize = 253;
 const PAIR_REQUEST_LIMIT: usize = 1024;
-const CHUNK_LIMIT: usize = 64 * 1024;
+pub(crate) const CHUNK_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FramePhase {

@@ -319,7 +319,7 @@ private fun Help(
                 }
             }
         }
-        item(key = "help_updates") { UpdateCard(update, actions, settings = true) }
+        if (!BuildConfig.RUST_PROXY) item(key = "help_updates") { UpdateCard(update, actions, settings = true) }
         item(key = "help_connection") {
             HelpTopic(AppIcon.JOURNAL, stringResource(R.string.help_logs_title),
                 showConnectionHelp, { showConnectionHelp = !showConnectionHelp }, "help_connection_toggle") {
@@ -492,7 +492,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
             io.github.byshadow64.tgproxy.UpdatePhase.DOWNLOADING, io.github.byshadow64.tgproxy.UpdatePhase.VERIFYING,
             io.github.byshadow64.tgproxy.UpdatePhase.READY, io.github.byshadow64.tgproxy.UpdatePhase.INSTALLING,
             io.github.byshadow64.tgproxy.UpdatePhase.CONFIRM)) {
-            item(key = "overview_update") { UpdateCard(state.update, actions) }
+            if (!BuildConfig.RUST_PROXY) item(key = "overview_update") { UpdateCard(state.update, actions) }
         }
         item {
             Button(

@@ -1,7 +1,10 @@
 use std::fmt;
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
-use ring::{digest, hmac};
+use ring::{
+    digest, hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -182,6 +185,45 @@ impl PairingRequest {
         );
         bool::from(expected.as_ref().ct_eq(&self.proof))
     }
+
+    pub(crate) fn build_reply(
+        &self,
+        key: &[u8; 32],
+        certificate: &[u8; 32],
+        port: u16,
+        token: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, PairingError> {
+        let payload = python_json(&ReplyPayload {
+            v: 1,
+            port,
+            fingerprint: HEXLOWER.encode(certificate),
+            token,
+        })?;
+        if payload.len() > MAX_PAYLOAD {
+            return Err(PairingError::InvalidData);
+        }
+        let mut server_nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut server_nonce)
+            .map_err(|_| PairingError::Denied)?;
+        let proof = tag(
+            key,
+            SERVER_CONTEXT,
+            &self.identifier,
+            &[&self.nonce, &server_nonce, certificate, &payload],
+        );
+        let encoded_payload = Zeroizing::new(BASE64URL_NOPAD.encode(&payload));
+        let response = python_json(&ReplyOutput {
+            v: 1,
+            nonce: BASE64URL_NOPAD.encode(&server_nonce),
+            payload: &encoded_payload,
+            proof: BASE64URL_NOPAD.encode(proof.as_ref()),
+        })?;
+        if response.len() > MAX_RESPONSE {
+            return Err(PairingError::InvalidData);
+        }
+        Ok(response)
+    }
 }
 
 pub struct VerifiedPairingReply {
@@ -215,6 +257,41 @@ struct PayloadFields {
     port: u16,
     fingerprint: String,
     token: String,
+}
+
+#[derive(Serialize)]
+struct ReplyPayload<'a> {
+    v: u8,
+    port: u16,
+    fingerprint: String,
+    token: &'a str,
+}
+
+#[derive(Serialize)]
+struct ReplyOutput<'a> {
+    v: u8,
+    nonce: String,
+    payload: &'a str,
+    proof: String,
+}
+
+/// Keep the serialized payload byte representation compatible with Python's
+/// compact ensure_ascii JSON, including literal non-ASCII token characters.
+fn python_json(value: &impl Serialize) -> Result<Zeroizing<Vec<u8>>, PairingError> {
+    use std::io::Write;
+
+    let utf8 = Zeroizing::new(serde_json::to_string(value).map_err(|_| PairingError::InvalidData)?);
+    let mut ascii = Zeroizing::new(Vec::new());
+    for ch in utf8.chars() {
+        if ch.is_ascii() {
+            ascii.push(ch as u8);
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(&mut *ascii, "\\u{unit:04x}").map_err(|_| PairingError::InvalidData)?;
+            }
+        }
+    }
+    Ok(ascii)
 }
 
 fn canonical<const N: usize>(value: &str) -> Result<[u8; N], PairingError> {

@@ -52,7 +52,11 @@ pub struct RegistryKey([u8; 65]);
 impl RegistryKey {
     pub fn from_spki(value: &str) -> Result<Self, RegistryError> {
         let value = bounded_base64(value, 128).ok_or(RegistryError::InvalidKey)?;
-        let point: [u8; 65] = value
+        Self::from_der(&value)
+    }
+
+    pub(crate) fn from_der(bytes: &[u8]) -> Result<Self, RegistryError> {
+        let point: [u8; 65] = bytes
             .strip_prefix(P256_SPKI_PREFIX)
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or(RegistryError::InvalidKey)?;

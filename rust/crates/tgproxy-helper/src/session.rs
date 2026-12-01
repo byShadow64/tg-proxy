@@ -1,6 +1,7 @@
 use std::{
     future::Future,
     io,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,8 +32,10 @@ use tokio_tungstenite::{
 use zeroize::Zeroizing;
 
 use crate::{
-    Admission, FramePhase, HelperProtocol, ROUTE_PATH, Route,
-    frame::{DATA_FRAME_LIMIT, TOKEN_LIMIT},
+    Admission, FramePhase, HelperProtocol, HelperTlsAcceptor, ROUTE_PATH, RegisteredAccess, Route,
+    frame::{CHUNK_LIMIT, DATA_FRAME_LIMIT, REGISTERED_FRAME_LIMIT, TOKEN_LIMIT},
+    pairing_server::PairingEndpoint,
+    quota::{MIN_MESSAGE_COST, RegisteredConnection, quota_denied},
     read_frame, write_frame,
 };
 
@@ -56,18 +59,30 @@ impl PrivateToken {
     }
 
     pub(crate) fn from_pairing_payload(token: Zeroizing<String>) -> io::Result<Self> {
-        if token.trim() != token.as_str() || token.bytes().any(|b| b < 32 || b == 127) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid Helper pairing token",
-            ));
-        }
+        validate_pairing_token(&token)?;
         Self::new(&token)
+    }
+
+    pub(crate) fn pairing_payload(&self) -> io::Result<&str> {
+        let token = std::str::from_utf8(&self.0).map_err(|_| invalid_pairing_token())?;
+        validate_pairing_token(token)?;
+        Ok(token)
     }
 
     fn matches(&self, supplied: &[u8]) -> bool {
         self.0.ct_eq(supplied).into()
     }
+}
+
+fn validate_pairing_token(token: &str) -> io::Result<()> {
+    if token.trim() != token || token.bytes().any(|b| b < 32 || b == 127) {
+        return Err(invalid_pairing_token());
+    }
+    Ok(())
+}
+
+fn invalid_pairing_token() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "Invalid Helper pairing token")
 }
 
 /// Accepts one private-token Helper connection. A slot is reserved before the
@@ -89,7 +104,52 @@ where
     F: Future<Output = io::Result<S>>,
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    serve_tls_session(admission, socket, acceptor, token, None, None, connect)
+}
+
+/// Accept a TLS v2 connection with the explicitly configured authentication.
+/// Clones of the acceptor share quotas and pairing request limits.
+pub fn serve_configured_tls<C, F, S>(
+    admission: &Admission,
+    socket: TcpStream,
+    acceptor: HelperTlsAcceptor,
+    token: Arc<PrivateToken>,
+    connect: C,
+) -> io::Result<impl Future<Output = io::Result<()>> + use<C, F, S>>
+where
+    C: FnOnce(Route) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_tls_session(
+        admission,
+        socket,
+        acceptor.tls,
+        token,
+        acceptor.pairing,
+        acceptor
+            .registered
+            .map(|access| (access, acceptor.fingerprint)),
+        connect,
+    )
+}
+
+fn serve_tls_session<C, F, S>(
+    admission: &Admission,
+    socket: TcpStream,
+    acceptor: TlsAcceptor,
+    token: Arc<PrivateToken>,
+    pairing: Option<Arc<PairingEndpoint>>,
+    registered: Option<(Arc<RegisteredAccess>, [u8; 32])>,
+    connect: C,
+) -> io::Result<impl Future<Output = io::Result<()>> + use<C, F, S>>
+where
+    C: FnOnce(Route) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let peer = socket.peer_addr()?;
+    let port = socket.local_addr()?.port();
     let permit = admission.try_acquire(peer.ip()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::ConnectionRefused, "Helper admission limit")
     })?;
@@ -98,15 +158,32 @@ where
         let mut stream = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(socket))
             .await
             .map_err(timed_out)??;
-        let result = authenticate_and_relay(&mut stream, &token, connect).await;
+        let pairing = pairing.as_ref().map(|endpoint| (endpoint, peer.ip(), port));
+        let registered = registered
+            .as_ref()
+            .map(|(access, fingerprint)| (access, *fingerprint, port));
+        let mut lease = None;
+        let result = authenticate_and_relay(
+            &mut stream,
+            &token,
+            pairing,
+            registered,
+            &mut lease,
+            connect,
+        )
+        .await;
         let _ = timeout(CLOSE_TIMEOUT, stream.shutdown()).await;
+        drop(lease);
         result
     })
 }
 
 async fn authenticate_and_relay<C, F, S, T>(
     stream: &mut T,
-    token: &PrivateToken,
+    token: &Arc<PrivateToken>,
+    pairing: Option<(&Arc<PairingEndpoint>, IpAddr, u16)>,
+    registered: Option<(&Arc<RegisteredAccess>, [u8; 32], u16)>,
+    lease: &mut Option<RegisteredConnection>,
     connect: C,
 ) -> io::Result<()>
 where
@@ -117,14 +194,72 @@ where
 {
     let supplied = Zeroizing::new(read_frame(stream, FramePhase::Token, HANDSHAKE_TIMEOUT).await?);
     if supplied.as_slice() == b"TGPAIR1" {
+        if let Some((endpoint, peer, port)) = pairing {
+            return endpoint.serve(stream, token, peer, port).await;
+        }
         return write_frame(stream, b"PAIR_NO", HANDSHAKE_TIMEOUT).await;
     }
     if !token.matches(&supplied) {
-        return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
+        if let Some((access, fingerprint, port)) = registered
+            && supplied.starts_with(b"TGL1.")
+        {
+            *lease = access.admit(supplied, fingerprint, port).await;
+        }
+        if lease.is_none() {
+            return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
+        }
     }
     let supplied = read_frame(stream, FramePhase::Route, HANDSHAKE_TIMEOUT).await?;
     let Some(route) = Route::parse(&supplied, HelperProtocol::TlsV2) else {
         return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
+    };
+    relay_to_upstream(stream, route, lease.as_ref(), true, connect).await
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn serve_legacy_tcp<C, F, S>(
+    admission: &Admission,
+    mut socket: TcpStream,
+    connect: C,
+) -> io::Result<impl Future<Output = io::Result<()>> + use<C, F, S>>
+where
+    C: FnOnce(Route) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let peer = socket.peer_addr()?;
+    let permit = admission
+        .try_acquire(peer.ip().to_canonical())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::ConnectionRefused, "Helper admission limit")
+        })?;
+    Ok(async move {
+        let _permit = permit;
+        let supplied = read_frame(&mut socket, FramePhase::Route, HANDSHAKE_TIMEOUT).await?;
+        let Some(route) = Route::parse(&supplied, HelperProtocol::LegacyV1) else {
+            return Ok(());
+        };
+        relay_to_upstream(&mut socket, route, None, false, connect).await
+    })
+}
+
+async fn relay_to_upstream<C, F, S, T>(
+    stream: &mut T,
+    route: Route,
+    lease: Option<&RegisteredConnection>,
+    require_ack: bool,
+    connect: C,
+) -> io::Result<()>
+where
+    C: FnOnce(Route) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame_limit = if lease.is_some() {
+        REGISTERED_FRAME_LIMIT
+    } else {
+        DATA_FRAME_LIMIT
     };
     let (mut upstream, response) = timeout(HANDSHAKE_TIMEOUT, async {
         let transport = connect(route).await?;
@@ -138,11 +273,11 @@ where
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("binary"));
         let limits = WebSocketConfig::default()
-            .read_buffer_size(64 * 1024)
-            .write_buffer_size(64 * 1024)
-            .max_write_buffer_size(DATA_FRAME_LIMIT + 128 * 1024)
-            .max_message_size(Some(DATA_FRAME_LIMIT))
-            .max_frame_size(Some(DATA_FRAME_LIMIT));
+            .read_buffer_size(CHUNK_LIMIT)
+            .write_buffer_size(CHUNK_LIMIT)
+            .max_write_buffer_size(frame_limit + 2 * CHUNK_LIMIT)
+            .max_message_size(Some(frame_limit))
+            .max_frame_size(Some(frame_limit));
         client_async_with_config(request, transport, Some(limits))
             .await
             .map_err(websocket_failed)
@@ -159,13 +294,19 @@ where
             "Upstream did not select the binary WebSocket protocol",
         ));
     }
-    write_frame(stream, b"OK", HANDSHAKE_TIMEOUT).await?;
-    let result = relay(stream, &mut upstream).await;
+    if require_ack {
+        write_frame(stream, b"OK", HANDSHAKE_TIMEOUT).await?;
+    }
+    let result = relay(stream, &mut upstream, lease).await;
     let _ = timeout(CLOSE_TIMEOUT, upstream.close(None)).await;
     result
 }
 
-async fn relay<S, T>(client: &mut T, upstream: &mut WebSocketStream<S>) -> io::Result<()>
+async fn relay<S, T>(
+    client: &mut T,
+    upstream: &mut WebSocketStream<S>,
+    lease: Option<&RegisteredConnection>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     T: AsyncRead + AsyncWrite + Unpin,
@@ -177,7 +318,21 @@ where
         let mut ping_number = 0_u64;
         let mut next_ping = Instant::now() + PING_INTERVAL;
         loop {
-            let frame = read_frame(&mut client_read, FramePhase::Data, FRAME_TIMEOUT);
+            let frame = async {
+                let phase = if lease.is_some() {
+                    FramePhase::RegisteredData
+                } else {
+                    FramePhase::Data
+                };
+                let data = read_frame(&mut client_read, phase, FRAME_TIMEOUT).await?;
+                if let Some(lease) = lease {
+                    if data.is_empty() {
+                        return Err(quota_denied());
+                    }
+                    lease.charge_message(data.len()).await?;
+                }
+                Ok::<_, io::Error>(data)
+            };
             tokio::pin!(frame);
             // Ping may become due mid-frame. Keep the read future in place so
             // its already consumed header or body bytes remain accounted for.
@@ -212,7 +367,7 @@ where
         while let Some(message) = ws_read.next().await {
             match message.map_err(websocket_failed)? {
                 Message::Binary(bytes) => {
-                    write_frame(&mut client_write, &bytes, FRAME_TIMEOUT).await?
+                    relay_downstream_frame(&mut client_write, &bytes, lease).await?
                 }
                 Message::Close(_) => return Ok(()),
                 Message::Text(_) => {
@@ -243,6 +398,25 @@ where
     }
 }
 
+async fn relay_downstream_frame(
+    client: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    lease: Option<&RegisteredConnection>,
+) -> io::Result<()> {
+    if let Some(lease) = lease {
+        if bytes.len() < MIN_MESSAGE_COST {
+            lease.charge_message(bytes.len()).await?;
+        } else {
+            for chunk in bytes.chunks(CHUNK_LIMIT) {
+                lease.charge(chunk.len()).await?;
+                write_frame(client, chunk, FRAME_TIMEOUT).await?;
+            }
+            return Ok(());
+        }
+    }
+    write_frame(client, bytes, FRAME_TIMEOUT).await
+}
+
 fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
     io::Error::from(io::ErrorKind::TimedOut)
 }
@@ -264,7 +438,7 @@ mod tests {
         let mut ws = WebSocketStream::from_raw_socket(ws_side, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server_side, Role::Server, None).await;
 
-        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws), async {
+        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None), async {
             client.write_all(&[0, 0]).await.unwrap();
             let Some(Ok(Message::Ping(ping))) = server.next().await else {
                 panic!("expected periodic ping");
@@ -288,7 +462,7 @@ mod tests {
         let mut server = WebSocketStream::from_raw_socket(server_side, Role::Server, None).await;
 
         let started = Instant::now();
-        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws), async {
+        let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None), async {
             assert!(matches!(server.next().await, Some(Ok(Message::Ping(_)))));
             // Return a different payload and stop polling the WS stream. Its
             // automatically queued Pong is replaced by this explicit Pong.

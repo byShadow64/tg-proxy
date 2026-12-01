@@ -63,3 +63,4 @@ foreach ($abi in $abis) {
 }
 
 Write-Host "Use -Ptgproxy.rustProbeJniDir=$libraries to package the JNI libraries in the debug test APK."
+Write-Host "Use -Ptgproxy.rustRuntimeJniDir=$libraries to build the isolated Rust debug app."

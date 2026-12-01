@@ -100,8 +100,13 @@ class ProxyService : Service() {
                         updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
                     AppRuntime.event(event)
                 } }
-                val provider = AppRuntime.helperConnectionProvider(settings)
-                val next = if (provider == null) ProxyEngine(settings.engine(), listener) else ProxyEngine(settings.engine(), provider, listener)
+                val config = settings.engine()
+                val next = if (BuildConfig.RUST_PROXY) {
+                    RustProxyEngine(config, listener)
+                } else {
+                    val provider = AppRuntime.helperConnectionProvider(settings)
+                    if (provider == null) ProxyEngine(config, listener) else ProxyEngine(config, provider, listener)
+                }
                 engine.set(next)
                 next.start()
                 val current = withContext(Dispatchers.Main.immediate) {
@@ -114,8 +119,12 @@ class ProxyService : Service() {
                 }
                 if (!current) { engine.compareAndSet(next, null); next.stop(); return@withLock }
                 ticker?.cancel()
-                ticker = scope.launch { while (isActive) {
+                ticker = scope.launch tick@ { while (isActive) {
                     val stats = next.snapshot()
+                    if (BuildConfig.RUST_PROXY && stats.state == EngineState.STOPPED) {
+                        onRustEngineStopped(run, next)
+                        return@tick
+                    }
                     updateWakeLock(stats, expectedRun = run)
                     withContext(Dispatchers.Main.immediate) {
                         if (run == generation.get() && engine.get() === next && AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats)
@@ -131,6 +140,17 @@ class ProxyService : Service() {
             }
         } }
         return START_NOT_STICKY
+    }
+    private fun onRustEngineStopped(run: Int, stopped: ProxyEngineController) {
+        scope.launch { operations.withLock {
+            if (generation.get() != run || engine.get() !== stopped) return@withLock
+            stopEngine()
+            withContext(Dispatchers.Main.immediate) { if (generation.get() == run) {
+                AppRuntime.failure(EngineFailureCode.RUST_UNAVAILABLE)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(latestStartId)
+            } }
+        } }
     }
     private fun stopEngine() {
         val stopping = engine.getAndSet(null)

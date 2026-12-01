@@ -3,6 +3,7 @@ members = [
     "crates/tgproxy-android",
     "crates/tgproxy-core",
     "crates/tgproxy-helper",
+    "crates/tgproxy-update",
     "crates/tgproxy-windows",
 ]
 resolver = "2"

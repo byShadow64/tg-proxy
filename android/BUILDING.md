@@ -1,7 +1,7 @@
 # Сборка Android
 
 Проект использует Kotlin и Jetpack Compose, поддерживает Android 8.0/API26
-и новее. Текущая dev-версия — 0.1.10-dev, versionCode 12.
+и новее. Текущая dev-версия — 0.1.11-dev, versionCode 13.
 
 ## Требования
 
@@ -66,6 +66,24 @@ Helper, тесты, lint и проверка сертификата APK выпо
 Gradle проверяет контрольные суммы зависимостей и их метаданных по
 `gradle/verification-metadata.xml`. При обновлении зависимости сверяйте новые
 SHA-256 с доверенным источником перед изменением этого файла.
+
+## Тестовое приложение с ядром Rust
+
+Подготовьте Rust с Android-целями `aarch64-linux-android` и
+`x86_64-linux-android`, а также установите Android NDK r30. Из каталога `android/`:
+
+```powershell
+.\scripts\build-rust-probe.ps1 -NdkRoot "D:\AndroidBuild\sdk\ndk\30.0.16248370"
+$jni = (Resolve-Path .\app\build\rust-probe\jniLibs).Path
+.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest "-Ptgproxy.rustRuntimeJniDir=$jni"
+```
+
+Эта сборка устанавливается как `io.github.byshadow64.tgproxy.rust` в отдельный
+профиль. Установите её и тестовый APK на выделенный эмулятор. Тесты
+`RustRuntimeInstrumentedTest` и `ProxyServiceInstrumentedTest` проверяют запуск,
+лимит соединений, смену сети и остановку из уведомления. Для запуска ядра в этой
+сборке выберите режим без Helper. Публичный канал обновлений предназначен для
+основного идентификатора `io.github.byshadow64.tgproxy`.
 
 ## Helper
 

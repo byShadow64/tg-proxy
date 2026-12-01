@@ -4,6 +4,8 @@
     <string name="service_stop">Stop</string>
     <string name="service_store_error">Protected settings could not be opened. Data is preserved; startup is blocked.</string>
     <string name="service_port_busy">The local port is in use. Choose another port in Routes.</string>
+    <string name="service_rust_helper_unsupported">The Rust test engine does not support Helper yet. Turn Helper off in this build or use the standard app.</string>
+    <string name="service_rust_unavailable">The Rust test engine could not start or has stopped.</string>
     <string name="service_start_error">Proxy startup failed. Check settings and try again.</string>
     <string name="service_validation_port">Enter a valid port. Local: 1024–65535, Helper: 1–65535.</string>
     <string name="service_validation_host">Enter a hostname or IP without a scheme, path or spaces.</string>

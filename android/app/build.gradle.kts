@@ -14,11 +14,24 @@ android {
     buildToolsVersion = "35.0.0"
     testBuildType = providers.gradleProperty("tgproxy.testBuildType").getOrElse("debug")
 
-    providers.gradleProperty("tgproxy.rustProbeJniDir").orNull?.let { supplied ->
+    val probeJniDir = providers.gradleProperty("tgproxy.rustProbeJniDir").orNull
+    val runtimeJniDir = providers.gradleProperty("tgproxy.rustRuntimeJniDir").orNull
+    check(probeJniDir == null || runtimeJniDir == null) { "Select either the Rust test probe or the Rust debug app" }
+    probeJniDir?.let { supplied ->
         check(testBuildType == "debug") { "The Rust probe can only be packaged in the debug test APK" }
         val libraries = file(supplied)
         check(libraries.isDirectory) { "Expected a directory containing Rust probe JNI libraries" }
         sourceSets.getByName("androidTest").jniLibs.srcDir(libraries)
+    }
+    val rustAbis = listOf("arm64-v8a", "x86_64")
+    runtimeJniDir?.let { supplied ->
+        check(testBuildType == "debug") { "The Rust runtime can only be packaged in the debug app" }
+        val libraries = file(supplied)
+        val expected = rustAbis.map { "$it/libtgproxy_android.so" }.toSet()
+        val actual = libraries.walkTopDown().filter { it.isFile }
+            .map { it.relativeTo(libraries).invariantSeparatorsPath }.toSet()
+        check(libraries.isDirectory && actual == expected) { "Expected both supported Rust JNI libraries" }
+        sourceSets.getByName("debug").jniLibs.srcDir(libraries)
     }
 
     defaultConfig {
@@ -28,6 +41,7 @@ android {
         versionCode = 13
         versionName = "0.1.11-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "RUST_PROXY", "false")
     }
 
     compileOptions {
@@ -39,6 +53,13 @@ android {
         buildConfig = true
     }
     buildTypes {
+        if (runtimeJniDir != null) {
+            getByName("debug") {
+                applicationIdSuffix = ".rust"
+                buildConfigField("boolean", "RUST_PROXY", "true")
+                ndk.abiFilters.addAll(rustAbis)
+            }
+        }
         getByName("release") {
             isDebuggable = false
             isMinifyEnabled = false

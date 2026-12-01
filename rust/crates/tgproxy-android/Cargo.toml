@@ -10,5 +10,6 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-tgproxy-core = { path = "../tgproxy-core" }
-tokio = { version = "1.48.0", features = ["rt", "sync"] }
+tgproxy-core = { path = "../tgproxy-core", features = ["websocket"] }
+tokio = { version = "1.48.0", features = ["macros", "rt", "sync"] }
+zeroize = "1"

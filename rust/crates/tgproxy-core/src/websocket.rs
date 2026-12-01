@@ -1,17 +1,27 @@
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ctr::cipher::StreamCipher;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use tokio_rustls::rustls::{
+    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+    client::{
+        Resumption, WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
 use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
@@ -23,32 +33,96 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
-use crate::dial::Dialer;
 use crate::obfuscated::{Cipher, INIT_LEN};
 use crate::packets::Packets;
 use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
 
 const MAX_HEADERS: usize = 32 * 1024;
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+const WORKER_MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_HEDGE: Duration = Duration::from_millis(150);
+const ADDRESS_ATTEMPT: Duration = Duration::from_millis(1500);
+const COOLDOWN: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_ROUTE_ATTEMPTS: usize = 4;
+const MAX_DNS_ADDRESSES: usize = 8;
 
-pub(crate) struct Destination {
-    pub(crate) address: SocketAddr,
-    pub(crate) domain: &'static str,
-    pub(crate) path: &'static str,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum WebSocketKind {
+    Direct,
+    Relay,
+    Worker,
 }
 
-pub(crate) struct WebSocketRoute {
-    tls: TlsConnector,
-    dialer: Dialer,
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Destination {
+    pub(crate) address: Option<SocketAddr>,
+    pub(crate) domain: String,
+    pub(crate) path: String,
+    pub(crate) alternate_sni: Option<&'static str>,
+    pub(crate) kind: WebSocketKind,
+}
+
+impl Destination {
+    pub(crate) fn fixed(
+        domain: &str,
+        path: &str,
+        address: SocketAddr,
+        alternate_sni: Option<&'static str>,
+    ) -> Self {
+        Self {
+            address: Some(address),
+            domain: domain.to_owned(),
+            path: path.to_owned(),
+            alternate_sni,
+            kind: WebSocketKind::Direct,
+        }
+    }
+
+    pub(crate) fn dns(domain: String, path: String, kind: WebSocketKind) -> Self {
+        Self {
+            address: None,
+            domain,
+            path,
+            alternate_sni: None,
+            kind,
+        }
+    }
+
+    fn max_message(&self) -> usize {
+        match self.kind {
+            WebSocketKind::Worker => WORKER_MAX_MESSAGE,
+            _ => MAX_MESSAGE,
+        }
+    }
 }
 
 type Socket = WebSocketStream<HeaderBound<tokio_rustls::client::TlsStream<TcpStream>>>;
 
+pub(crate) struct OpenWebSocket {
+    pub(crate) socket: Socket,
+    pub(crate) kind: WebSocketKind,
+}
+
+pub(crate) struct WebSocketRoute {
+    tls: Arc<ClientConfig>,
+    verifier: Arc<WebPkiServerVerifier>,
+    dial_slots: Semaphore,
+    cooldowns: Mutex<HashMap<Destination, Instant>>,
+    rotation: AtomicUsize,
+}
+
 impl WebSocketRoute {
     pub(crate) fn reset(&self) {
-        self.dialer.reset();
+        self.cooldowns
+            .lock()
+            .expect("WebSocket route state")
+            .clear();
+    }
+
+    pub(crate) fn rotation(&self) -> usize {
+        self.rotation.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn telegram() -> Self {
@@ -57,63 +131,174 @@ impl WebSocketRoute {
     }
 
     fn with_roots(roots: RootCertStore) -> Self {
-        let tls = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .expect("trusted WebSocket certificate roots");
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_no_client_auth();
         Self {
-            tls: TlsConnector::from(Arc::new(tls)),
-            dialer: Dialer::default(),
+            tls: Arc::new(tls),
+            verifier,
+            dial_slots: Semaphore::new(8),
+            cooldowns: Mutex::new(HashMap::new()),
+            rotation: AtomicUsize::default(),
         }
     }
 
+    /// Race authenticated upgrades only. Once the first relay init may have
+    /// been transmitted, a write failure ends the session rather than
+    /// replaying the init on a different route.
     pub(crate) async fn open(
         &self,
         destinations: &[Destination],
         relay_init: &[u8; INIT_LEN],
-    ) -> Option<Socket> {
-        let first = destinations.first()?;
-        let attempt = self.dialer.begin(first.address)?;
-        let result = timeout(SETUP_TIMEOUT, async {
-            for target in destinations {
-                if let Ok(mut ws) = self.connect(target).await
-                    && ws
-                        .send(Message::Binary(relay_init.to_vec().into()))
-                        .await
-                        .is_ok()
-                {
-                    return Some(ws);
+    ) -> io::Result<Option<OpenWebSocket>> {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let Some((target, mut socket)) = self.race(destinations, deadline).await else {
+            return Ok(None);
+        };
+        if Instant::now() >= deadline {
+            self.cool_down(target);
+            return Ok(None);
+        }
+        let sent = timeout_at(
+            deadline,
+            socket.send(Message::Binary(relay_init.to_vec().into())),
+        )
+        .await
+        .map_err(timed_out)
+        .and_then(|result| result.map_err(ws_error));
+        if sent.is_err() || Instant::now() >= deadline {
+            self.cool_down(target);
+            return Err(sent.err().unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
+        }
+        Ok(Some(OpenWebSocket {
+            socket,
+            kind: target.kind,
+        }))
+    }
+
+    fn candidates<'a>(&self, destinations: &'a [Destination]) -> Vec<&'a Destination> {
+        let mut cooldowns = self.cooldowns.lock().expect("WebSocket route state");
+        let now = Instant::now();
+        cooldowns.retain(|_, cooldown| now < *cooldown);
+        destinations
+            .iter()
+            .filter(|target| !cooldowns.contains_key(*target))
+            .take(MAX_ROUTE_ATTEMPTS)
+            .collect()
+    }
+
+    fn cool_down(&self, destination: &Destination) {
+        self.cooldowns
+            .lock()
+            .expect("WebSocket route state")
+            .insert(destination.clone(), Instant::now() + COOLDOWN);
+    }
+
+    async fn race<'a>(
+        &self,
+        destinations: &'a [Destination],
+        deadline: Instant,
+    ) -> Option<(&'a Destination, Socket)> {
+        let attempts: Vec<_> = self
+            .candidates(destinations)
+            .into_iter()
+            .map(|target| (target, Arc::new(AtomicBool::new(false))))
+            .collect();
+        let mut next = 0;
+        let mut active = FuturesUnordered::new();
+        let mut hedge = Instant::now();
+
+        loop {
+            if active.is_empty() {
+                let (target, connecting) = attempts.get(next)?;
+                active.push(self.attempt(target, Arc::clone(connecting)));
+                next += 1;
+                hedge = Instant::now() + CONNECT_HEDGE;
+            }
+
+            tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => {
+                    for (target, connecting) in &attempts {
+                        if connecting.load(Ordering::Relaxed) {
+                            self.cool_down(target);
+                        }
+                    }
+                    return None;
+                }
+                Some((target, result)) = active.next() => {
+                    match result {
+                        Ok(socket) => return Some((target, socket)),
+                        Err(_) => self.cool_down(target),
+                    }
+                }
+                _ = sleep_until(hedge), if next < attempts.len() => {
+                    let (target, connecting) = &attempts[next];
+                    active.push(self.attempt(target, Arc::clone(connecting)));
+                    next += 1;
+                    hedge = Instant::now() + CONNECT_HEDGE;
                 }
             }
-            None
-        })
-        .await
-        .ok()
-        .flatten();
-        attempt.record(result.is_some());
-        result
+        }
+    }
+
+    async fn attempt<'a>(
+        &self,
+        target: &'a Destination,
+        connecting: Arc<AtomicBool>,
+    ) -> (&'a Destination, io::Result<Socket>) {
+        let _slot = self.dial_slots.acquire().await.expect("route setup pool");
+        connecting.store(true, Ordering::Relaxed);
+        let result = self.connect(target).await;
+        connecting.store(false, Ordering::Relaxed);
+        (target, result)
     }
 
     async fn connect(&self, destination: &Destination) -> io::Result<Socket> {
-        let peer = TcpStream::connect(destination.address).await?;
-        let server_name = ServerName::try_from(destination.domain)
-            .map_err(|_| io::Error::other("invalid Telegram TLS domain"))?;
-        let secured = self.tls.connect(server_name, peer).await?;
+        let peer = self.connect_address(destination).await?;
+        peer.set_nodelay(true)?;
+        let origin = ServerName::try_from(destination.domain.clone()).map_err(invalid_name)?;
+        let (tls, name) = match destination.alternate_sni {
+            None => (Arc::clone(&self.tls), origin),
+            Some(sni) => {
+                let mut config = self.tls.as_ref().clone();
+                config
+                    .dangerous()
+                    .set_certificate_verifier(Arc::new(OriginVerifier {
+                        origin,
+                        inner: Arc::clone(&self.verifier),
+                    }));
+                // An alternate SNI is only a network handshake input. Recheck
+                // the requested origin in WebPKI on each connection.
+                config.resumption = Resumption::disabled();
+                (
+                    Arc::new(config),
+                    ServerName::try_from(sni).map_err(invalid_name)?,
+                )
+            }
+        };
+        let secured = TlsConnector::from(tls).connect(name, peer).await?;
         let mut request = format!("wss://{}{}", destination.domain, destination.path)
             .into_client_request()
             .map_err(ws_error)?;
         request
             .headers_mut()
             .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("binary"));
+        let max_message = destination.max_message();
         let limits = WebSocketConfig::default()
             .read_buffer_size(COPY_BUFFER_SIZE)
             .write_buffer_size(COPY_BUFFER_SIZE)
-            .max_write_buffer_size(MAX_MESSAGE + 2 * COPY_BUFFER_SIZE)
-            .max_frame_size(Some(MAX_MESSAGE))
-            .max_message_size(Some(MAX_MESSAGE));
+            .max_write_buffer_size(max_message + 2 * COPY_BUFFER_SIZE)
+            .max_frame_size(Some(max_message))
+            .max_message_size(Some(max_message));
         let (socket, response) =
             client_async_with_config(request, HeaderBound::new(secured), Some(limits))
                 .await
@@ -129,6 +314,141 @@ impl WebSocketRoute {
             ));
         }
         Ok(socket)
+    }
+
+    async fn connect_address(&self, destination: &Destination) -> io::Result<TcpStream> {
+        if let Some(address) = destination.address {
+            return TcpStream::connect(address).await;
+        }
+        connect_dns(&destination.domain).await
+    }
+}
+
+pub(crate) async fn connect_dns(domain: &str) -> io::Result<TcpStream> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(2)));
+    let domain = domain.to_owned();
+    let permit = Arc::clone(slots).acquire_owned().await.expect("DNS pool");
+    let addresses = tokio::task::spawn_blocking(move || {
+        // System DNS isn't cancellable. The permit stays in the worker.
+        let _permit = permit;
+        let source = (domain.as_str(), 443).to_socket_addrs()?;
+        Ok::<_, io::Error>(preferred_addresses(source))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    connect_resolved(&addresses).await
+}
+
+fn eligible_dns_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => {
+            let [first, second, _, _] = address.octets();
+            first != 0
+                && first < 224
+                && !(first == 100 && (64..=127).contains(&second))
+                && !address.is_loopback()
+                && !address.is_private()
+                && !address.is_link_local()
+                && !address.is_documentation()
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return eligible_dns_address(mapped.into());
+            }
+            !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_multicast()
+                && !address.is_unique_local()
+                && !address.is_unicast_link_local()
+        }
+    }
+}
+
+fn preferred_addresses(source: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut addresses = Vec::new();
+    for candidate in source
+        .take(64)
+        .filter(|address| eligible_dns_address(address.ip()))
+    {
+        if !addresses.contains(&candidate) {
+            addresses.push(candidate);
+        }
+    }
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    addresses.truncate(MAX_DNS_ADDRESSES);
+    addresses
+}
+
+async fn connect_resolved(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut error = io::Error::new(
+        io::ErrorKind::NotFound,
+        "no usable result from upstream DNS",
+    );
+    for (index, address) in addresses.iter().enumerate() {
+        let connect = TcpStream::connect(address);
+        let result = if index + 1 == addresses.len() {
+            connect.await
+        } else {
+            timeout(ADDRESS_ATTEMPT, connect)
+                .await
+                .unwrap_or_else(|error| Err(timed_out(error)))
+        };
+        match result {
+            Ok(socket) => return Ok(socket),
+            Err(failure) => error = failure,
+        }
+    }
+    Err(error)
+}
+
+fn invalid_name(_: tokio_rustls::rustls::pki_types::InvalidDnsNameError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS domain")
+}
+
+fn timed_out(_: tokio::time::error::Elapsed) -> io::Error {
+    io::Error::from(io::ErrorKind::TimedOut)
+}
+
+#[derive(Debug)]
+struct OriginVerifier {
+    origin: ServerName<'static>,
+    inner: Arc<WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for OriginVerifier {
+    fn verify_server_cert(
+        &self,
+        end: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        ocsp: &[u8],
+        time: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        self.inner
+            .verify_server_cert(end, intermediates, &self.origin, ocsp, time)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -344,6 +664,7 @@ mod tests {
     #[allow(clippy::result_large_err)]
     async fn serve_binary_upgrade(
         extension: bool,
+        expected_sni: &'static str,
     ) -> (
         Destination,
         RootCertStore,
@@ -371,6 +692,7 @@ mod tests {
         let serving = tokio::spawn(async move {
             let (socket, _) = relay.accept().await.unwrap();
             let tls = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
+            assert_eq!(tls.get_ref().1.server_name(), Some(expected_sni));
             let mut session =
                 accept_hdr_async(tls, move |request: &Request, mut response: Response| {
                     assert_eq!(request.uri().path(), "/apiws");
@@ -396,11 +718,7 @@ mod tests {
             Ok(message.into_data().to_vec())
         });
         (
-            Destination {
-                address,
-                domain: "kws2.web.telegram.org",
-                path: "/apiws",
-            },
+            Destination::fixed("kws2.web.telegram.org", "/apiws", address, None),
             roots,
             serving,
         )
@@ -409,10 +727,15 @@ mod tests {
     #[tokio::test]
     async fn sends_init_only_after_authenticated_binary_upgrade() {
         timeout(Duration::from_secs(3), async {
-            let (destination, roots, serving) = serve_binary_upgrade(false).await;
+            let (destination, roots, serving) =
+                serve_binary_upgrade(false, "kws2.web.telegram.org").await;
             let transport = WebSocketRoute::with_roots(roots);
             let init = [0x5a; INIT_LEN];
-            let session = transport.open(&[destination], &init).await.unwrap();
+            let session = transport
+                .open(&[destination], &init)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(serving.await.unwrap().unwrap(), init);
             drop(session);
         })
@@ -423,13 +746,15 @@ mod tests {
     #[tokio::test]
     async fn refuses_a_trusted_certificate_for_the_wrong_host() {
         timeout(Duration::from_secs(3), async {
-            let (mut destination, roots, serving) = serve_binary_upgrade(false).await;
-            destination.domain = "kws4.web.telegram.org";
+            let (mut destination, roots, serving) =
+                serve_binary_upgrade(false, "kws2.web.telegram.org").await;
+            destination.domain = "kws4.web.telegram.org".to_owned();
             let transport = WebSocketRoute::with_roots(roots);
             assert!(
                 transport
                     .open(&[destination], &[0x5a; INIT_LEN])
                     .await
+                    .unwrap()
                     .is_none()
             );
             assert!(serving.await.unwrap().is_err());
@@ -441,17 +766,155 @@ mod tests {
     #[tokio::test]
     async fn rejects_an_unrequested_websocket_extension_before_sending_init() {
         timeout(Duration::from_secs(3), async {
-            let (destination, roots, serving) = serve_binary_upgrade(true).await;
+            let (destination, roots, serving) =
+                serve_binary_upgrade(true, "kws2.web.telegram.org").await;
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
                     .open(&[destination], &[0x5a; INIT_LEN])
                     .await
+                    .unwrap()
                     .is_none()
             );
             assert!(serving.await.unwrap().is_err());
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn alternate_sni_still_requires_a_certificate_for_the_websocket_origin() {
+        timeout(Duration::from_secs(3), async {
+            let (mut destination, roots, serving) =
+                serve_binary_upgrade(false, "front.example.org").await;
+            destination.alternate_sni = Some("front.example.org");
+            let route = WebSocketRoute::with_roots(roots);
+            assert!(
+                route
+                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(serving.await.unwrap().unwrap(), [0x5a; INIT_LEN]);
+
+            let (mut destination, roots, serving) =
+                serve_binary_upgrade(false, "kws2.web.telegram.org").await;
+            destination.alternate_sni = Some("kws2.web.telegram.org");
+            destination.domain = "wrong.web.telegram.org".to_owned();
+            let route = WebSocketRoute::with_roots(roots);
+            assert!(
+                route
+                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(serving.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hedged_route_sends_init_to_the_winner_and_closes_the_stalled_socket() {
+        timeout(Duration::from_secs(3), async {
+            let (ready, roots, serving) =
+                serve_binary_upgrade(false, "kws2.web.telegram.org").await;
+            let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let slow = Destination::fixed(
+                &ready.domain,
+                &ready.path,
+                slow_listener.local_addr().unwrap(),
+                None,
+            );
+            let stalled = tokio::spawn(async move {
+                let (mut socket, _) = slow_listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                match socket.read_to_end(&mut bytes).await {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(error) => panic!("unexpected stalled socket error: {error}"),
+                }
+                assert_eq!(bytes.first(), Some(&0x16));
+                assert!(
+                    !bytes
+                        .windows(INIT_LEN)
+                        .any(|window| window == [0x5a; INIT_LEN])
+                );
+            });
+            let route = WebSocketRoute::with_roots(roots);
+            assert!(
+                route
+                    .open(&[slow, ready], &[0x5a; INIT_LEN])
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(serving.await.unwrap().unwrap(), [0x5a; INIT_LEN]);
+            stalled.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn deadline_closes_a_started_dial_and_excludes_a_queued_dial_from_cooldown() {
+        timeout(Duration::from_secs(4), async {
+            let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let queued = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let routes = [
+                Destination::fixed(
+                    "kws2.web.telegram.org",
+                    "/apiws",
+                    stalled.local_addr().unwrap(),
+                    None,
+                ),
+                Destination::fixed(
+                    "kws2.web.telegram.org",
+                    "/apiws",
+                    queued.local_addr().unwrap(),
+                    None,
+                ),
+            ];
+            let dialer = WebSocketRoute::telegram();
+            let _retained = dialer.dial_slots.acquire_many(7).await.unwrap();
+            let (outcome, ()) = tokio::join!(
+                dialer.race(&routes, Instant::now() + Duration::from_millis(650)),
+                async {
+                    let (mut socket, _) = stalled.accept().await.unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+                    let mut rest = Vec::new();
+                    if let Err(error) = socket.read_to_end(&mut rest).await {
+                        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                    }
+                }
+            );
+            assert!(outcome.is_none());
+            assert_eq!(dialer.candidates(&routes), vec![&routes[1]]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn dns_prefers_distinct_ipv4_and_filters_local_destinations() {
+        let all = [
+            "[2606:4700::1]:443",
+            "127.0.0.1:443",
+            "10.0.0.10:443",
+            "100.64.10.5:443",
+            "[::ffff:127.0.0.1]:443",
+            "149.154.167.220:443",
+            "149.154.167.220:443",
+            "[fe80::1]:443",
+        ];
+        assert_eq!(
+            preferred_addresses(all.into_iter().map(|value| value.parse().unwrap())),
+            [
+                "149.154.167.220:443".parse().unwrap(),
+                "[2606:4700::1]:443".parse().unwrap()
+            ]
+        );
     }
 }

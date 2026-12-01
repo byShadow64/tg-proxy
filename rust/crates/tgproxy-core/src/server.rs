@@ -25,7 +25,7 @@ use crate::obfuscated::{self, Cipher, INIT_LEN};
 use crate::packets::{BufferBudget, Packets};
 use crate::routes::DirectRoutes;
 #[cfg(feature = "websocket")]
-use crate::websocket::{self, WebSocketRoute};
+use crate::websocket::{self, WebSocketKind, WebSocketRoute};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -134,8 +134,30 @@ impl ProxyConfig {
 
     #[cfg(feature = "websocket")]
     pub fn with_telegram_websocket(mut self) -> Self {
-        self.websocket = Some(WebSocketRoute::telegram());
+        self.routes.enable_desktop();
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
         self
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_android_websocket(mut self) -> Self {
+        self.routes.enable_android();
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        self
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_relay_domains(mut self, domains: &[String]) -> io::Result<Self> {
+        self.routes.set_relays(domains)?;
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        Ok(self)
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_worker_domains(mut self, domains: &[String]) -> io::Result<Self> {
+        self.routes.set_workers(domains)?;
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        Ok(self)
     }
 
     /// The callback receives the actual local and peer socket addresses.
@@ -159,6 +181,8 @@ pub struct ProxyStats {
     bytes_down: AtomicU64,
     tcp_connections: AtomicU64,
     websocket_connections: AtomicU64,
+    relay_connections: AtomicU64,
+    worker_connections: AtomicU64,
     helper_connections: AtomicU64,
 }
 
@@ -173,6 +197,8 @@ pub struct Statistics {
     pub bytes_down: u64,
     pub tcp_connections: u64,
     pub websocket_connections: u64,
+    pub relay_connections: u64,
+    pub worker_connections: u64,
     pub helper_connections: u64,
 }
 
@@ -201,6 +227,8 @@ impl Default for ProxyStats {
             bytes_down: AtomicU64::default(),
             tcp_connections: AtomicU64::default(),
             websocket_connections: AtomicU64::default(),
+            relay_connections: AtomicU64::default(),
+            worker_connections: AtomicU64::default(),
             helper_connections: AtomicU64::default(),
         }
     }
@@ -234,6 +262,8 @@ impl ProxyStats {
             bytes_down: self.bytes_down.load(Relaxed),
             tcp_connections: self.tcp_connections.load(Relaxed),
             websocket_connections: self.websocket_connections.load(Relaxed),
+            relay_connections: self.relay_connections.load(Relaxed),
+            worker_connections: self.worker_connections.load(Relaxed),
             helper_connections: self.helper_connections.load(Relaxed),
         }
     }
@@ -485,13 +515,32 @@ async fn relay_client(
     }
     #[cfg(feature = "websocket")]
     if let Some(websocket) = &config.websocket {
-        let destinations = config.routes.websocket_destinations(handshake.data_center);
-        if let Some(mut socket) = websocket.open(&destinations, &relay).await {
-            stats.websocket_connections.fetch_add(1, Relaxed);
-            let ciphers = handshake.ciphers(&config.secret, &relay);
-            let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
-            return websocket::relay(&mut client, &mut socket, ciphers, packets, stats).await;
+        let groups = config
+            .routes
+            .websocket_groups(handshake.data_center, websocket.rotation());
+        for destinations in groups {
+            if let Some(mut opened) = websocket.open(&destinations, &relay).await? {
+                stats.websocket_connections.fetch_add(1, Relaxed);
+                match opened.kind {
+                    WebSocketKind::Direct => {}
+                    WebSocketKind::Relay => {
+                        stats.relay_connections.fetch_add(1, Relaxed);
+                    }
+                    WebSocketKind::Worker => {
+                        stats.worker_connections.fetch_add(1, Relaxed);
+                    }
+                }
+                let ciphers = handshake.ciphers(&config.secret, &relay);
+                let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
+                return websocket::relay(&mut client, &mut opened.socket, ciphers, packets, stats)
+                    .await;
+            }
         }
+    }
+    #[cfg(feature = "websocket")]
+    if !config.routes.allows_direct_tcp() {
+        stats.upstream_failures.fetch_add(1, Relaxed);
+        return Ok(());
     }
     let Some(attempt) = dialer.begin(address) else {
         stats.upstream_failures.fetch_add(1, Relaxed);

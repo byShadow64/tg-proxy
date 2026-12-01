@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+#[cfg(feature = "cf-http2")]
+pub mod cf_http;
 mod dial;
 #[cfg(feature = "fake-tls")]
 mod fake_tls;

@@ -1,0 +1,126 @@
+package io.github.byshadow64.tgproxy.core
+
+import java.nio.ByteBuffer
+import kotlin.concurrent.thread
+
+/** Experimental native engine. The Android service owns its lifetime and UI. */
+class RustProxyEngine(
+    private val config: EngineConfig,
+    private val listener: (EngineEvent) -> Unit = {},
+) : ProxyEngineController {
+    @Volatile private var generation = 0L
+    private var last = EngineStats()
+
+    @Synchronized override fun start() {
+        if (generation != 0L) throw EngineException(EngineFailureCode.ALREADY_RUNNING)
+        if (config.helper != null) throw EngineException(EngineFailureCode.RUST_UNSUPPORTED_HELPER)
+        if (config.port !in 1..65535 || config.maxConnections !in 1..64) {
+            throw EngineException(EngineFailureCode.INVALID_CONFIGURATION)
+        }
+        val secret = try { Obfuscated2.secret(config.secretHex) } catch (_: IllegalArgumentException) {
+            throw EngineException(EngineFailureCode.INVALID_CONFIGURATION)
+        }
+        val started = try {
+            RustProxyBridge.ensureLoaded()
+            val words = ByteBuffer.wrap(secret)
+            RustProxyBridge.nativeStart(config.port, config.maxConnections, words.long, words.long)
+        } catch (_: LinkageError) {
+            throw EngineException(EngineFailureCode.RUST_UNAVAILABLE)
+        } finally {
+            secret.fill(0)
+        }
+        if (started <= 0L) throw EngineException(when (started) {
+            -2L -> EngineFailureCode.ALREADY_RUNNING
+            -3L -> EngineFailureCode.INVALID_CONFIGURATION
+            -4L -> EngineFailureCode.PORT_UNAVAILABLE
+            else -> EngineFailureCode.RUST_UNAVAILABLE
+        })
+        generation = started
+        last = EngineStats(state = EngineState.RUNNING, port = config.port)
+        try {
+            thread(name = "tgproxy-rust-events", isDaemon = true) { observeActivity(started) }
+        } catch (_: Exception) {
+            generation = 0L
+            RustProxyBridge.nativeStop(started)
+            last = EngineStats()
+            throw EngineException(EngineFailureCode.RUST_UNAVAILABLE)
+        }
+        emit(EventCode.STARTED)
+    }
+
+    @Synchronized override fun stop() {
+        val current = generation
+        if (current == 0L) return
+        val stopped = snapshot().asStopped()
+        generation = 0L
+        RustProxyBridge.nativeStop(current)
+        last = stopped
+        emit(EventCode.STOPPED)
+    }
+
+    override fun networkChanged() {
+        val current = generation
+        if (current != 0L) RustProxyBridge.nativeNetworkChanged(current)
+    }
+
+    @Synchronized override fun snapshot(): EngineStats {
+        val current = generation
+        if (current == 0L) return last.asStopped()
+        val active = RustProxyBridge.nativeMetric(current, RustProxyBridge.ACTIVE)
+        if (active < 0L) return last.asStopped()
+        last = EngineStats(
+            state = EngineState.RUNNING,
+            port = config.port,
+            activeConnections = active.toInt(),
+            totalConnections = metric(current, RustProxyBridge.ACCEPTED),
+            bytesUp = metric(current, RustProxyBridge.BYTES_UP),
+            bytesDown = metric(current, RustProxyBridge.BYTES_DOWN),
+            directConnections = metric(current, RustProxyBridge.TELEGRAM_CONNECTIONS),
+            relayConnections = metric(current, RustProxyBridge.RELAY_CONNECTIONS),
+        )
+        return last
+    }
+
+    private fun metric(current: Long, field: Int) = RustProxyBridge.nativeMetric(current, field).coerceAtLeast(0L)
+
+    private fun observeActivity(current: Long) {
+        var known = 0
+        while (generation == current) {
+            val observed = RustProxyBridge.nativeAwaitActivity(current, known)
+            if (generation != current || observed < 0) return
+            if (observed != known) emit(if (observed > known) EventCode.CONNECTION_OPENED else EventCode.CONNECTION_CLOSED, observed)
+            known = observed
+        }
+    }
+
+    private fun emit(code: EventCode, active: Int = 0) {
+        try { listener(EngineEvent(code, active)) } catch (_: Exception) { /* Observers cannot affect the listener. */ }
+    }
+
+    private fun EngineStats.asStopped() = copy(state = EngineState.STOPPED, port = 0, activeConnections = 0)
+}
+
+private object RustProxyBridge {
+    const val ACTIVE = 0
+    const val ACCEPTED = 1
+    const val BYTES_UP = 2
+    const val BYTES_DOWN = 3
+    const val TELEGRAM_CONNECTIONS = 4
+    const val RELAY_CONNECTIONS = 5
+
+    private val compatible by lazy {
+        System.loadLibrary("tgproxy_android")
+        nativeAbiVersion() == 1
+    }
+
+    fun ensureLoaded() {
+        if (!compatible) throw EngineException(EngineFailureCode.RUST_UNAVAILABLE)
+    }
+
+    private external fun nativeAbiVersion(): Int
+    external fun nativeStart(port: Int, maximum: Int, secretHigh: Long, secretLow: Long): Long
+    external fun nativeStop(generation: Long)
+    external fun nativeNetworkChanged(generation: Long)
+    external fun nativeMetric(generation: Long, field: Int): Long
+    external fun nativeAwaitActivity(generation: Long, known: Int): Int
+}

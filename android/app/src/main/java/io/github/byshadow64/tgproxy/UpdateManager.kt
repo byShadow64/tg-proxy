@@ -86,6 +86,14 @@ object UpdateManager {
 
     @Synchronized fun initialize(value: Context, incomingSession: Int? = null) {
         if (::context.isInitialized) return
+        if (value.packageName != AndroidUpdateProtocol.PACKAGE_NAME) {
+            // A side-by-side build must never offer an APK for a different package.
+            value.getSystemService(JobScheduler::class.java).apply {
+                cancel(JOB_ID)
+                cancel(DOWNLOAD_JOB_ID)
+            }
+            return
+        }
         context = value.applicationContext
         mutable.value = UpdateUiState(automatic = preferences.getBoolean("automatic", true),
             wifiDownload = preferences.getBoolean("wifi", true), lastChecked = preferences.getLong("checked", 0))
@@ -134,6 +142,7 @@ object UpdateManager {
     }
 
     fun options(automatic: Boolean, wifi: Boolean) {
+        if (!::context.isInitialized) return
         preferences.edit().putBoolean("automatic", automatic).putBoolean("wifi", wifi).apply()
         mutable.update { it.copy(automatic = automatic, wifiDownload = wifi) }
         if (!automatic && owner?.startsWith("automatic") == true) cancel?.set(true)
@@ -183,6 +192,7 @@ object UpdateManager {
 
     /** The JobService owns this token even while the controller is still restoring. */
     fun background(token: AtomicBoolean, downloadOnly: Boolean, done: () -> Unit) {
+        if (!::context.isInitialized) { done(); return }
         scope.launch {
             initializedReady.await()
             if (token.get() || !state.value.automatic || installing()) { done(); return@launch }
@@ -445,6 +455,7 @@ object UpdateManager {
     }
 
     fun installerResultWhenReady(intent: Intent, done: () -> Unit = {}) {
+        if (!::context.isInitialized) { done(); return }
         scope.launch {
             try {
                 withTimeout(8_000) { initializedReady.await(); installerResult(intent) }
@@ -493,6 +504,7 @@ object UpdateManager {
 
     fun confirmationForLaunch(automatic: Boolean): Intent? = confirmation.forLaunch(automatic)?.let(::Intent)
     fun confirmationUnavailable() {
+        if (!::context.isInitialized) return
         scope.launch {
             initializedReady.await()
             finishFailedInstallation(preferences.getInt("session", -1))

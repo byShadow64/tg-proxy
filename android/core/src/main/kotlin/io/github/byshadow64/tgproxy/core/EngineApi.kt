@@ -72,5 +72,5 @@ data class EngineStats(
 )
 
 /** Public failures have fixed messages so UI can display a code without leaking input. */
-enum class EngineFailureCode { INVALID_CONFIGURATION, PORT_UNAVAILABLE, ALREADY_RUNNING }
+enum class EngineFailureCode { INVALID_CONFIGURATION, PORT_UNAVAILABLE, ALREADY_RUNNING, RUST_UNSUPPORTED_HELPER, RUST_UNAVAILABLE }
 class EngineException(val code: EngineFailureCode) : Exception(code.name)
