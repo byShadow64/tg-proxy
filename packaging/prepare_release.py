@@ -94,10 +94,15 @@ def create_bundle(executable: Path, output: Path, *, build_commit=None):
         raise ValueError("The source snapshot is empty")
     for path in paths:
         _source_name(path, version=__version__)
+    notes_source = ROOT / "docs/RELEASE_NOTES.md"
+    notes = notes_source.read_text(encoding="utf-8-sig")
+    heading = re.match(r"(?:#{1,6} )?TG Proxy v?([0-9]+\.[0-9]+\.[0-9]+)[ \t]*(?:\n|$)", notes.lstrip())
+    if heading is not None and heading[1] != __version__:
+        raise ValueError("Release notes heading does not match the bundle version")
     with tempfile.TemporaryDirectory(prefix=".tgproxy-bundle-", dir=output.parent) as temporary:
         stage = Path(temporary)
         prepare(executable.resolve(strict=True), stage / "assets")
-        shutil.copy2(ROOT / "docs/RELEASE_NOTES.md", stage / "RELEASE_NOTES.md")
+        shutil.copy2(notes_source, stage / "RELEASE_NOTES.md")
         files = {}
         with zipfile.ZipFile(stage / "source.zip", "w", zipfile.ZIP_DEFLATED) as archive:
             for name in sorted(paths):

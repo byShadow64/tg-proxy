@@ -327,10 +327,61 @@ class UpdateFlowTest(unittest.TestCase):
         app = self.windows
         asset = {'url': 'https://example.invalid/new.exe', 'digest': 'sha256:' + '0' * 64}
         with mock.patch.object(app, 'ctk', None), \
-                mock.patch.object(app._u32, 'MessageBoxW', return_value=app._IDYES), \
+                mock.patch.object(app._u32, 'MessageBoxW', return_value=app._IDYES) as prompt, \
                 mock.patch.object(app, '_perform_update') as update:
-            app.update_ctk_form('update', asset=asset)
+            app.update_ctk_form('update', asset=asset, notes='- Exact notes')
         update.assert_called_once_with(asset)
+        self.assertIn('• Exact notes', prompt.call_args.args[1])
+        self.assertEqual(prompt.call_args.args[3], app._MB_YESNO_Q)
+
+    def test_native_fallback_without_verified_asset_is_close_only(self):
+        app = self.windows
+        with mock.patch.object(app, 'ctk', None), \
+                mock.patch.object(app, '_show_info') as info, \
+                mock.patch.object(app, '_ask_yes_no') as prompt, \
+                mock.patch.object(app, '_perform_update') as update:
+            app.update_ctk_form('update')
+        info.assert_called_once()
+        self.assertIn(app.t('update.notes_empty'), info.call_args.args[0])
+        self.assertIn(app.t('update.install_unavailable'), info.call_args.args[0])
+        prompt.assert_not_called()
+        update.assert_not_called()
+
+    def test_notes_are_literal_normalized_and_bounded(self):
+        app = self.windows
+        notes = '## Details\r\n- <b>Change</b>\r\n* Plain\x00 text\r\n'
+        self.assertEqual(app._format_update_notes(notes), 'Details\n• <b>Change</b>\n• Plain text')
+        self.assertEqual(app._format_update_notes(None), '')
+        self.assertLessEqual(len(app._format_update_notes('a' * 40000)), 32768)
+        with mock.patch.object(app, 'ctk', None), \
+                mock.patch.object(app, '_ask_yes_no', return_value=False) as prompt:
+            app.update_ctk_form('update', asset={'name': 'verified'}, notes='a' * 40000)
+        self.assertIn('…', prompt.call_args.args[0])
+        self.assertLess(len(prompt.call_args.args[0]), 1024)
+
+    def test_manual_prompt_uses_notes_from_the_single_status_snapshot(self):
+        app = self.windows
+        shown = threading.Event()
+        asset = {'name': 'verified'}
+        release = {'has_update': True, 'latest': '99.0.0', 'notes': 'Changes for this version'}
+        with ExitStack() as stack:
+            lock = threading.Lock()
+            stack.enter_context(mock.patch.object(app, '_update_flow_lock', lock))
+            stack.enter_context(mock.patch.object(app, '_exiting', False))
+            stack.enter_context(mock.patch.object(app, '_tray_icon', None))
+            stack.enter_context(mock.patch.object(app, 'IS_FROZEN', True))
+            state = stack.enter_context(mock.patch.object(app, 'get_status', return_value=release))
+            find = stack.enter_context(mock.patch.object(app, 'find_asset', return_value=asset))
+            run = stack.enter_context(mock.patch.object(app, 'update_ctk_form',
+                                                       side_effect=lambda *args, **kwargs: shown.set()))
+            app._trigger_update_flow()
+            self.assertTrue(shown.wait(3))
+            self.assertTrue(lock.acquire(timeout=3))
+            lock.release()
+            state.assert_called_once_with()
+            find.assert_called_once_with(app.asset_name(), status=release)
+            run.assert_called_once_with(app.t('update.available', version='99.0.0'),
+                                        asset=asset, notes=release['notes'])
 
     def test_failed_launch_recovers_proxy_and_lock_instead_of_exiting(self):
         app = self.windows
@@ -421,7 +472,7 @@ class UpdateFlowTest(unittest.TestCase):
         app = self.windows
         finished = threading.Event()
 
-        def no_asset(name):
+        def no_asset(name, *, status=None):
             finished.set()
             return None
 
