@@ -153,7 +153,8 @@ class LogViewer:
         ), "logs.clear_filters")
         self.clear_button.grid(row=0, column=3, padx=(8, 0))
         self._search_trace = self.search_var.trace_add("write", self._schedule_search)
-        self.search_entry.bind("<Escape>", lambda event: self.clear_filters(), add="+")
+        self.search_entry.bind(
+            "<Escape>", lambda event=None: self.clear_filters() if event is not None else None, add="+")
         # CTkFrame.bind forwards to its canvas, rather than the owning frame.
         # Bind the actual widget so pending search work is cancelled on close.
         Misc.bind(self.frame, "<Destroy>", self._destroy, add="+")
