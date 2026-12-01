@@ -24,6 +24,22 @@ class LoopbackOnlyTest(unittest.TestCase):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 validate_loopback_host(host)
 
+    def test_owner_requires_exact_canonical_name_and_consistent_tuple(self):
+        peer, listener = ("127.0.0.1", 54120), ("127.0.0.1", 54321)
+        path = r"C:\Example\Telegram.exe"
+        process = Mock()
+        process.is_running.return_value = True
+        with patch("utils.windows_tcp_owner.validate_client_path", return_value=path):
+            owner = WindowsTcpOwner(path)
+        with patch("utils.windows_tcp_owner.psutil.Process", return_value=process), \
+                patch("utils.windows_tcp_owner.validate_client_path", return_value=path.lower()), \
+                patch.object(owner, "_owner", return_value=123):
+            self.assertFalse(owner.allows(peer, listener))
+        with patch("utils.windows_tcp_owner.psutil.Process", return_value=process), \
+                patch("utils.windows_tcp_owner.validate_client_path", return_value=path), \
+                patch.object(owner, "_owner", side_effect=[123, 456]):
+            self.assertFalse(owner.allows(peer, listener))
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows TCP owner table")
 class WindowsTcpOwnerTest(unittest.IsolatedAsyncioTestCase):

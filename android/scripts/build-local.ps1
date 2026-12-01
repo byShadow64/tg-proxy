@@ -23,8 +23,8 @@ if ($VerifyToolchainOnly -and $DeviceTests) {
 }
 
 $androidRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$expectedGradleHash = '20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78'
-$expectedWrapperHash = '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f'
+$expectedGradleHash = '553c78f50dafcd54d65b9a444649057857469edf836431389695608536d6b746'
+$expectedWrapperHash = '497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7'
 $expectedJdkHash = '49154292866386b2f4f09a3ecf3be07ab80a419149c84ec1d4419b9eec9e4b64'
 $ndkVersion = '30.0.16248370'
 
@@ -75,24 +75,24 @@ $javaHome = $null
 foreach ($candidate in ($candidates | Select-Object -Unique)) {
     $jdk = Find-Jdk17 $candidate
     if ($jdk -and (Test-Path -LiteralPath (Join-Path $candidate 'sdk\platforms\android-36\android.jar')) -and
-        (Test-Path -LiteralPath (Join-Path $candidate 'sdk\build-tools\35.0.0\apksigner.bat'))) {
+        (Test-Path -LiteralPath (Join-Path $candidate 'sdk\build-tools\36.0.0\apksigner.bat'))) {
         $selectedRoot = (Resolve-Path -LiteralPath $candidate).Path
         $javaHome = $jdk
         break
     }
 }
 if (-not $selectedRoot) {
-    throw 'JDK 17 and Android SDK 36/build-tools 35.0.0 were not found. Set -ToolRoot to the existing isolated TGProxyAndroidBuild folder. This script does not install system tools.'
+    throw 'JDK 17 and Android SDK 36/build-tools 36.0.0 were not found. Set -ToolRoot to the existing isolated TGProxyAndroidBuild folder. This script does not install system tools.'
 }
 
 $wrapper = Join-Path $androidRoot 'gradlew.bat'
 $wrapperJar = Join-Path $androidRoot 'gradle\wrapper\gradle-wrapper.jar'
 $wrapperProperties = Get-Content -LiteralPath (Join-Path $androidRoot 'gradle\wrapper\gradle-wrapper.properties') -Raw
 if ((Get-FileHash -LiteralPath $wrapperJar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedWrapperHash) {
-    throw 'Gradle wrapper JAR does not match the pinned Gradle 8.13 checksum.'
+    throw 'Gradle wrapper JAR does not match the pinned Gradle 9.5.0 checksum.'
 }
 if ($wrapperProperties -notmatch [regex]::Escape("distributionSha256Sum=$expectedGradleHash") -or
-    $wrapperProperties -notmatch 'distributionUrl=https\\://downloads[.]gradle[.]org/distributions/gradle-8[.]13-bin[.]zip') {
+    $wrapperProperties -notmatch 'distributionUrl=https\\://downloads[.]gradle[.]org/distributions/gradle-9[.]5[.]0-bin[.]zip') {
     throw 'Gradle distribution URL/checksum does not match the pinned build.'
 }
 
@@ -117,11 +117,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'JDK verification failed.' }
     Set-Location -LiteralPath $androidRoot
     $gradleVersion = @(& $wrapper --version --console=plain 2>&1 | ForEach-Object { $_.ToString() })
-    if ($LASTEXITCODE -ne 0 -or ($gradleVersion -join "`n") -notmatch 'Gradle 8[.]13\b') { throw 'Gradle version verification failed.' }
+    if ($LASTEXITCODE -ne 0 -or ($gradleVersion -join "`n") -notmatch 'Gradle 9[.]5[.]0\b') { throw 'Gradle version verification failed.' }
 
     $archiveHashes = [ordered]@{}
     foreach ($archive in @(
-        @{ Name = 'gradle-8.13-bin.zip'; Expected = $expectedGradleHash },
+        @{ Name = 'gradle-9.5.0-bin.zip'; Expected = $expectedGradleHash },
         @{ Name = 'microsoft-jdk-17.0.21.0.2-windows-x64.zip'; Expected = $expectedJdkHash }
     )) {
         $archivePath = Join-Path $selectedRoot (Join-Path 'downloads' $archive.Name)
@@ -155,7 +155,7 @@ try {
         javaVersion = $javaVersion
         sdkRoot = $env:ANDROID_HOME
         sdkPlatform = @(Get-Content -LiteralPath (Join-Path $env:ANDROID_HOME 'platforms\android-36\source.properties'))
-        sdkBuildTools = @(Get-Content -LiteralPath (Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\source.properties'))
+        sdkBuildTools = @(Get-Content -LiteralPath (Join-Path $env:ANDROID_HOME 'build-tools\36.0.0\source.properties'))
         gradleVersion = $gradleVersion
         wrapperJarSha256 = $expectedWrapperHash
         archives = $archiveHashes
@@ -189,6 +189,7 @@ try {
         & (Join-Path $PSScriptRoot 'build-rust-probe.ps1') -NdkRoot $ndk -CargoPath $RustCargoPath -BuildRoot $rustBuild -Offline:$Offline
         $deliveryJni = Join-Path $rustBuild 'jniLibs'
         $deliveryProperties = @('-Ptgproxy.testBuildType=release', "-Ptgproxy.rustDeliveryJniDir=$deliveryJni")
+        $tasks += '--no-build-cache'
         $tasks += $deliveryProperties
     }
     if ($Offline) { $tasks += '--offline' }
@@ -197,11 +198,11 @@ try {
     $variantLower = $variant.ToLowerInvariant()
     $apk = Join-Path $androidRoot "app\build\outputs\apk\$variantLower\app-$variantLower.apk"
     if ($Delivery) {
-        $certificate = @(& (Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\apksigner.bat') verify --print-certs $apk)
+        $certificate = @(& (Join-Path $env:ANDROID_HOME 'build-tools\36.0.0\apksigner.bat') verify --print-certs $apk)
         if ($LASTEXITCODE -ne 0 -or ($certificate -join "`n") -notmatch 'Signer #1 certificate SHA-256 digest: 266924f2558b9a81571376f37d21c59310028d810fd6f1e0b2c4e064a0fc71c0') {
             throw 'Delivery APK does not retain the original development certificate; refusing device installation.'
         }
-        & (Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\zipalign.exe') -c -P 16 4 $apk
+        & (Join-Path $env:ANDROID_HOME 'build-tools\36.0.0\zipalign.exe') -c -P 16 4 $apk
         if ($LASTEXITCODE -ne 0) { throw 'Delivery APK native libraries are not 16 KiB ZIP aligned.' }
         Confirm-DeliveryNativeLibraries $apk $deliveryJni
     }

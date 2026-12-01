@@ -52,7 +52,7 @@ from utils.win32_theme import (
 )
 from utils.tray_common import (
     APP_NAME, CONFIG_FILE, DEFAULT_CONFIG, FIRST_RUN_MARKER, IS_FROZEN,
-    acquire_lock, bootstrap, check_ipv6_warning, check_update_async, ctk_run_dialog,
+    acquire_lock, bootstrap, check_ipv6_warning, check_update_async, connection_config, ctk_run_dialog,
     diagnostics_snapshot,
     ensure_ctk_thread, ensure_dirs, load_config, load_icon, log,
     proxy_running, proxy_listener_ready, quit_ctk, release_lock, restart_proxy,
@@ -274,8 +274,9 @@ def _perform_update(asset: dict, set_status=None) -> None:
     def _before_restart() -> None:
         nonlocal restarting
         _step(t("update.restarting"))
+        if not stop_proxy():
+            raise TimeoutError("The proxy did not stop; the update was cancelled")
         restarting = True
-        stop_proxy()
         release_lock()
         _release_win_mutex()
 
@@ -359,21 +360,29 @@ def is_autostart_enabled() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as k:
             val, _ = winreg.QueryValueEx(k, APP_NAME)
-        return str(val).strip() in (_autostart_command(), f'"{sys.executable}"')
+        return _owns_autostart(val)
     except (FileNotFoundError, OSError):
         return False
 
 
+def _owns_autostart(value) -> bool:
+    return str(value).strip() in (_autostart_command(), f'"{sys.executable}"')
+
+
 def set_autostart_enabled(enabled: bool) -> None:
     try:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
-            if enabled:
+        if enabled:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as k:
                 winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, _autostart_command())
-            else:
-                try:
-                    winreg.DeleteValue(k, APP_NAME)
-                except FileNotFoundError:
-                    pass
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0,
+                                    winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as k:
+                    value, kind = winreg.QueryValueEx(k, APP_NAME)
+                    if kind == winreg.REG_SZ and _owns_autostart(value):
+                        winreg.DeleteValue(k, APP_NAME)
+            except FileNotFoundError:
+                pass
     except OSError as exc:
         log.error("Failed to update autostart: %s", exc)
         _show_error(
@@ -406,7 +415,7 @@ def _activate_existing_dashboard() -> None:
 # tray callbacks
 
 def _on_open_in_telegram(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+    url = tg_proxy_url(connection_config(_config))
     log.info("Opening proxy link in Telegram")
     try:
         if not webbrowser.open(url):
@@ -429,7 +438,7 @@ def _on_open_in_telegram(icon=None, item=None) -> None:
 
 
 def _on_copy_link(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+    url = tg_proxy_url(connection_config(_config))
     log.info("Copying proxy link to clipboard")
     if pyperclip is None:
         _show_error(t("dialog.pyperclip_missing"))
@@ -491,6 +500,7 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
                     on_update=_trigger_update_flow,
                     on_routes=lambda: _on_edit_config(initial_page="routes"),
                     get_diagnostics_snapshot=lambda: diagnostics_snapshot(_config),
+                     get_connection_config=lambda: connection_config(_config),
                     config_path=str(CONFIG_FILE),
                     on_close=lambda: _dashboard_closed(done),
                 )
@@ -671,12 +681,14 @@ def _show_first_run() -> None:
 def _build_menu():
     if pystray is None:
         return None
-    host = _config.get("host", DEFAULT_CONFIG["host"])
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    link_host = get_link_host(host)
+    def telegram_item(_item):
+        cfg = connection_config(_config)
+        host = get_link_host(cfg.get("host", DEFAULT_CONFIG["host"]))
+        return t("tray.open_telegram", host=host, port=cfg.get("port", DEFAULT_CONFIG["port"]))
+
     items = [
         pystray.MenuItem(t("tray.dashboard"), _on_show_dashboard, default=True),
-        pystray.MenuItem(t("tray.open_telegram", host=link_host, port=port), _on_open_in_telegram),
+        pystray.MenuItem(telegram_item, _on_open_in_telegram),
         pystray.MenuItem(t("tray.copy_link"), _on_copy_link),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(t("tray.restart"), _on_restart),
@@ -732,7 +744,12 @@ def _acknowledge_when_proxy_ready():
 def run_tray() -> None:
     global _tray_icon, _config
 
-    _config = load_config()
+    try:
+        _config = load_config()
+    except OSError as exc:
+        log.error("Could not load and preserve the proxy configuration (%s)", type(exc).__name__)
+        _show_error(t("error.runtime_config"))
+        return
     _migrate_autostart_command()
 
     if is_windows_dark_theme():

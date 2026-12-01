@@ -53,6 +53,11 @@ internal object UpdatePolicy {
             (highestCode == 0L || code > highestCode || hash == highestHash)
 }
 
+internal fun UpdateUiState.installationFailed(hasVerifiedApk: Boolean) = copy(
+    phase = if (hasVerifiedApk) UpdatePhase.READY else UpdatePhase.ERROR,
+    errorRes = R.string.update_install_error,
+)
+
 /** Separate from the proxy profile/lifecycle. Only authenticated public update metadata is persisted. */
 object UpdateManager {
     private const val JOB_ID = 6106
@@ -397,11 +402,13 @@ object UpdateManager {
         if (state.value.phase !in setOf(UpdatePhase.READY, UpdatePhase.ERROR)) return
         launchTask("install") { token ->
             var sessionId: Int? = null
+            var validatedApk = false
             try {
-                reconcileSessions(null)
                 mutable.update { it.copy(phase = UpdatePhase.VERIFYING, errorRes = 0) }
                 validateApk(apk, candidate, token)
                 verifiedApkSha = candidate.sha256
+                validatedApk = true
+                reconcileSessions(null)
                 val installer = context.packageManager.packageInstaller
                 val parameters = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                     setAppPackageName(context.packageName); setSize(candidate.size)
@@ -417,18 +424,21 @@ object UpdateManager {
                         }
                         session.fsync(output)
                     }
+                    kotlin.check(!token.get())
                     kotlin.check(preferences.edit().putInt("session", newSession).commit())
                     installerActive = true
                     mutable.update { it.copy(phase = UpdatePhase.INSTALLING) }
                     val intent = Intent(context, UpdateInstallReceiver::class.java).setAction(context.packageName + ".UPDATE_RESULT")
                     val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                    kotlin.check(!token.get())
                     session.commit(PendingIntent.getBroadcast(context, newSession, intent, flags).intentSender)
                 }
             } catch (error: Exception) {
                 sessionId?.let { abandonOwnedSession(it) }
                 preferences.edit().remove("session").apply()
                 installerActive = false
-                failure(error, token)
+                if (!validatedApk && !token.get()) verifiedApkSha = null
+                if (validatedApk && !token.get()) showInstallFailure() else failure(error, token)
             }
         }
     }
@@ -498,8 +508,12 @@ object UpdateManager {
         preferences.edit().remove("session").apply()
         installerActive = false
         confirmation.replace(null)
-        mutable.update { it.copy(phase = if (hasVerifiedApk()) UpdatePhase.READY else UpdatePhase.ERROR,
-            errorRes = R.string.update_install_error) }
+        showInstallFailure()
+    }
+
+    private fun showInstallFailure() {
+        val canRetry = hasVerifiedApk()
+        mutable.update { it.installationFailed(canRetry) }
     }
 
     fun confirmationForLaunch(automatic: Boolean): Intent? = confirmation.forLaunch(automatic)?.let(::Intent)

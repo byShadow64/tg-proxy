@@ -225,6 +225,7 @@ backup_current() {
 restore_service() {
     local restored=true mode uid gid
     registry_before_restore
+    data_restore_firewall || restored=false
     if [[ "$HELPER_SERVICE_TOUCHED" == true || "$CANDIDATE_MOVED" == true || "$PREVIOUS_MOVED" == true ]]; then
         timeout 20s systemctl stop "$SERVICE" >/dev/null 2>&1 || true
     fi
@@ -257,14 +258,14 @@ restore_service() {
     if [[ "$HAD_CREDENTIAL_DIR" == false ]]; then
         rmdir -- "$CREDENTIAL_DIR" 2>/dev/null || true
     fi
-    systemctl daemon-reload || restored=false
+    timeout 10s systemctl daemon-reload || restored=false
     if [[ "$WAS_ENABLED" == true ]]; then
-        systemctl enable "$SERVICE" >/dev/null 2>&1 || restored=false
+        timeout 10s systemctl enable "$SERVICE" >/dev/null 2>&1 || restored=false
     else
-        systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+        timeout 10s systemctl disable "$SERVICE" >/dev/null 2>&1 || true
     fi
     if [[ "$WAS_ACTIVE" == true ]]; then
-        systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+        timeout 10s systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
         timeout 30s systemctl start "$SERVICE" || restored=false
     fi
     registry_restore_activation || restored=false
@@ -400,14 +401,7 @@ commit_candidate() {
     timeout 30s systemctl start "$SERVICE"
     verify_listener
     registry_finalize
-    # Never enable/reset UFW or remove an existing rule (including SSH rules).
-    if [[ "$SETUP_FIREWALL" == true ]] && command -v ufw >/dev/null \
-            && LC_ALL=C ufw status | grep '^Status: active' >/dev/null; then
-        ufw allow "$SECURE_PORT/tcp" comment 'TG Helper TLS v2'
-        if [[ "$ALLOW_LEGACY" == true ]]; then
-            ufw allow "$LEGACY_PORT/tcp" comment 'TG Helper legacy v1 temporary'
-        fi
-    fi
+    data_prepare_firewall
     write_result
     MUTATING=false
     echo "Helper TLS service is ready on TCP/$SECURE_PORT. Backup: $BACKUP_DIR"

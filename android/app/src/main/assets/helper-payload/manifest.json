@@ -8,13 +8,13 @@
     },
     {
       "path": "deploy_helper.sh",
-      "size": 18296,
-      "sha256": "1784f084176022b95776f9a4e1e612b0edba1cba6502000ef7037416d7240962"
+      "size": 17978,
+      "sha256": "2c1a3135873f9cbda64b554e4c9e756397f195c6c733e98ee8ba64fb1de7de0d"
     },
     {
       "path": "deploy_helper_registry.sh",
-      "size": 26836,
-      "sha256": "3334c86f8facb08fea86c8b7482b2c09d7c7219424d3c558f7f0c9f1b8144a84"
+      "size": 29175,
+      "sha256": "1aaa8f0c4161ea0a146b37830766b165f7acea863d0006e78f083d3a01ebfef7"
     },
     {
       "path": "helper_certbot_requirements.txt",
@@ -58,13 +58,13 @@
     },
     {
       "path": "helper_server.py",
-      "size": 24859,
-      "sha256": "6cae3922bd85b1a4807df29ceebeb93cbcdbf3bc57b0738db5ee11e622c93cad"
+      "size": 27139,
+      "sha256": "ce96a8cb96626e425fed99934ef049d870f2aad715222ab9d3d184f3b12829f1"
     },
     {
       "path": "proxy/__init__.py",
       "size": 274,
-      "sha256": "7cf3b58848ab30bc5a50c20a872af4024202a012de67595d992c680c418f0a69"
+      "sha256": "4e50d86ffa0cc4136c60c1e3df6319fb0331616062cbae7bbaf7b3effe484dae"
     },
     {
       "path": "proxy/balancer.py",

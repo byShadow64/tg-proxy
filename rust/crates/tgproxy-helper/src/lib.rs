@@ -16,7 +16,7 @@ mod server_files;
 mod session;
 mod wire;
 
-pub use admission::{Admission, ConnectionPermit};
+pub use admission::{Admission, ConnectionPermit, DEFAULT_RELAY_MEMORY_MIB};
 pub use frame::{FramePhase, read_frame, write_frame};
 #[cfg(feature = "server")]
 pub use listener::{HelperListeners, ListenerKind};

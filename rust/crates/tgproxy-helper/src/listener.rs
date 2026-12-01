@@ -20,7 +20,7 @@ use crate::{
 
 const TCP_BACKLOG: i32 = 128;
 
-pub struct HelperListeners(Vec<(TcpListener, ListenerKind)>);
+pub struct HelperListeners(Vec<(TcpListener, ListenerKind)>, Admission);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ListenerKind {
@@ -47,7 +47,12 @@ impl HelperListeners {
                 listeners.push((listener, ListenerKind::LegacyV1));
             }
         }
-        Ok(Self(listeners))
+        Ok(Self(listeners, Admission::default()))
+    }
+
+    pub fn with_relay_memory_mib(mut self, limit: usize) -> io::Result<Self> {
+        self.1 = Admission::with_relay_memory_mib(limit)?;
+        Ok(self)
     }
 
     pub fn addresses(&self) -> io::Result<Vec<(SocketAddr, ListenerKind)>> {
@@ -73,7 +78,7 @@ impl HelperListeners {
     {
         let (stop, stop_rx) = watch::channel(false);
         let mut servers = JoinSet::new();
-        let admission = Admission::default();
+        let admission = self.1;
         for (listener, kind) in self.0 {
             servers.spawn(serve_listener(
                 listener,

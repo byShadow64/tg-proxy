@@ -34,6 +34,10 @@ FRAME_TIMEOUT = 120.0
 CLOSE_TIMEOUT = 5.0
 MAX_CONNECTIONS = 256
 MAX_CONNECTIONS_PER_IP = 32
+DEFAULT_RELAY_MEMORY_MIB = 512
+WS_QUEUE_ALLOWANCE = 3
+UPLOAD_BUFFER_ALLOWANCE = 3
+BASE_UPLOAD_RESERVATION = UPLOAD_BUFFER_ALLOWANCE * STREAM_BUFFER_LIMIT
 HEADER = struct.Struct(">I")
 _UPSTREAM_OPTIONS = {
     "subprotocols": ["binary"],
@@ -90,7 +94,7 @@ LEGACY_ROUTE_COMPAT = frozenset({
 async def read_frame(reader: asyncio.StreamReader,
                      timeout: float = FRAME_TIMEOUT, *,
                      max_size: int = MAX_FRAME_SIZE,
-                     allow_idle: bool = False) -> bytes:
+                     allow_idle: bool = False, reserve=None) -> bytes:
     # Established data streams may be quiet in one direction for any duration.
     # A started header and every body read still have a progress deadline.
     if allow_idle:
@@ -101,6 +105,8 @@ async def read_frame(reader: asyncio.StreamReader,
     size = HEADER.unpack(header)[0]
     if size > max_size:
         raise ValueError("frame_too_large")
+    if reserve is not None:
+        reserve(size)
     if allow_idle:
         body = bytearray()
         while len(body) < size:
@@ -116,13 +122,44 @@ async def write_frame(writer: asyncio.StreamWriter, data: bytes,
                       timeout: float = FRAME_TIMEOUT) -> None:
     if len(data) > MAX_FRAME_SIZE:
         raise ValueError("frame_too_large")
-    writer.write(HEADER.pack(len(data)) + data)
+    writer.write(HEADER.pack(len(data)))
+    writer.write(data)
     await asyncio.wait_for(writer.drain(), timeout)
+
+
+class RelayMemory:
+    """Reserve shared frame memory without waiting or allocating it up front."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.used = 0
+
+    def reservation(self):
+        return _MemoryReservation(self)
+
+
+class _MemoryReservation:
+    def __init__(self, budget):
+        self.budget = budget
+        self.size = 0
+
+    def __enter__(self):
+        return self
+
+    def reserve(self, size):
+        if self.budget.used + size > self.budget.limit:
+            raise ValueError("relay_memory_limit")
+        self.budget.used += size
+        self.size += size
+
+    def __exit__(self, *exc):
+        self.budget.used -= self.size
+        self.size = 0
 
 
 class HelperServer:
     def __init__(self, token: str, *, pairing_store=None, certificate_digest: bytes | None = None,
-                 registry_authorizer=None):
+                 registry_authorizer=None, relay_memory_mib=DEFAULT_RELAY_MEMORY_MIB):
         self._token = token.encode("utf-8")
         if not 32 <= len(self._token) <= MAX_TOKEN_SIZE:
             raise ValueError("Helper token must contain 32 to 512 UTF-8 bytes")
@@ -135,6 +172,9 @@ class HelperServer:
         self._pairing_store = pairing_store
         self._certificate_digest = certificate_digest
         self._registry_authorizer = registry_authorizer
+        if type(relay_memory_mib) is not int or not 96 <= relay_memory_mib <= 2048:
+            raise ValueError("Relay memory budget must be between 96 and 2048 MiB")
+        self._relay_memory = RelayMemory(relay_memory_mib * 1024 * 1024)
         if pairing_store is not None and (not isinstance(certificate_digest, bytes) or len(certificate_digest) != 32):
             raise ValueError("Pairing requires the loaded TLS certificate digest")
         self._pairing_attempts = deque()
@@ -274,12 +314,19 @@ class HelperServer:
     async def _relay(self, reader: asyncio.StreamReader,
                      writer: asyncio.StreamWriter, domain: str,
                      *, secure: bool = False, registry_device: str | None = None) -> None:
-        queue_options = dict(max_queue=1, write_limit=STREAM_BUFFER_LIMIT) if registry_device is not None else {}
+        limit = MAX_REGISTERED_FRAME_SIZE if registry_device is not None else MAX_FRAME_SIZE
+        # The WebSocket library can hold a queued and a partially decoded
+        # frame before recv() runs. Reserve for those plus the current reply.
+        with self._relay_memory.reservation() as websocket:
+            websocket.reserve(WS_QUEUE_ALLOWANCE * limit + BASE_UPLOAD_RESERVATION)
+            await self._relay_bounded(reader, writer, domain, secure, registry_device, limit)
+
+    async def _relay_bounded(self, reader, writer, domain, secure, registry_device, limit):
         async with _telegram_connect(
             f"wss://{domain}{WS_PATH}", open_timeout=HANDSHAKE_TIMEOUT,
             close_timeout=5, ping_interval=20, ping_timeout=20,
-            max_size=MAX_REGISTERED_FRAME_SIZE if registry_device is not None else MAX_FRAME_SIZE,
-            **queue_options, **_UPSTREAM_OPTIONS,
+            max_size=limit, max_queue=1, write_limit=STREAM_BUFFER_LIMIT,
+            **_UPSTREAM_OPTIONS,
         ) as upstream:
             if upstream.subprotocol != "binary":
                 raise ConnectionError("Telegram did not negotiate the binary subprotocol")
@@ -290,16 +337,24 @@ class HelperServer:
 
             async def client_to_upstream() -> None:
                 while True:
-                    payload = await read_frame(reader, FRAME_TIMEOUT, allow_idle=True,
-                        max_size=MAX_REGISTERED_FRAME_SIZE if registry_device is not None else MAX_FRAME_SIZE)
-                    if registry_device is not None:
-                        if not payload:
-                            raise ValueError("empty_registered_frame")
-                        await self._registry_authorizer.throttle_message(registry_device, len(payload))
-                    # An async iterable makes even a 64-byte init fragmented.
-                    # Telegram requires the same single binary frame in both
-                    # authentication modes; charge the bounded message first.
-                    await upstream.send(payload)
+                    with self._relay_memory.reservation() as upload:
+                        payload = await read_frame(
+                            reader, FRAME_TIMEOUT, allow_idle=True, max_size=limit,
+                            reserve=lambda size: upload.reserve(max(0, UPLOAD_BUFFER_ALLOWANCE * size
+                                                                     - BASE_UPLOAD_RESERVATION)),
+                        )
+                        if registry_device is not None:
+                            if not payload:
+                                raise ValueError("empty_registered_frame")
+                            await self._registry_authorizer.throttle_message(registry_device, len(payload))
+                        # The 64-byte MTProto init must stay one binary message.
+                        try:
+                            await asyncio.wait_for(upstream.send(payload), FRAME_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            upstream.transport.abort()
+                            raise
+                        finally:
+                            del payload
 
             async def upstream_to_client() -> None:
                 if registry_device is None:
@@ -310,7 +365,7 @@ class HelperServer:
                 else:
                     from proxy.registry_helper import MIN_REGISTERED_MESSAGE_COST
                     while True:
-                        payload = await upstream.recv(decode=False)
+                        payload = await upstream.recv()
                         if not isinstance(payload, bytes):
                             raise ValueError("unexpected_text_frame")
                         if len(payload) < MIN_REGISTERED_MESSAGE_COST:
@@ -382,7 +437,8 @@ async def run(args: argparse.Namespace) -> None:
             shared_rate=getattr(args, "registry_shared_rate", 16 * 1024 * 1024),
             max_registered_connections=getattr(args, "registry_max_connections", 32))
     helper = HelperServer(token, pairing_store=pairing_store, certificate_digest=certificate_digest,
-                          registry_authorizer=registry_authorizer)
+                          registry_authorizer=registry_authorizer,
+                          relay_memory_mib=getattr(args, "relay_memory_mib", DEFAULT_RELAY_MEMORY_MIB))
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -525,6 +581,8 @@ def main() -> None:
     parser.add_argument("--registry-device-rate", type=int, default=4 * 1024 * 1024, help="registered bytes/s per device")
     parser.add_argument("--registry-shared-rate", type=int, default=16 * 1024 * 1024, help="registered bytes/s across all devices")
     parser.add_argument("--registry-max-connections", type=int, default=32, help="registered session pool; private clients retain old limits")
+    parser.add_argument("--relay-memory-mib", type=int, default=DEFAULT_RELAY_MEMORY_MIB,
+                        help="shared relay frame budget in MiB (96 to 2048)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")

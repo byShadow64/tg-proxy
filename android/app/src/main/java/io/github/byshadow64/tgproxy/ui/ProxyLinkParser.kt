@@ -24,7 +24,7 @@ class TelegramProxyLink internal constructor(
     val isLoopback: Boolean = host == "localhost" || host == "::1" ||
         host.matches(Regex("127\\.[0-9]+\\.[0-9]+\\.[0-9]+")) ||
         host.matches(Regex("(?:::ffff:|::)7f[0-9a-f]{2}:[0-9a-f]{1,4}"))
-    /** Only hand this to a known Telegram package after explicit confirmation. */
+    /** The system chooser receives this only after the user confirms the credential handoff. */
     val uri: String get() = "tg://proxy?server=${encode(host)}&port=$port&secret=$secretHex"
     override fun toString() = "TelegramProxyLink(<private>)"
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")

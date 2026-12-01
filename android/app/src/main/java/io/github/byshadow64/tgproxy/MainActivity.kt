@@ -33,6 +33,8 @@ class MainActivity : ComponentActivity() {
     private val foregroundCommands by lazy { ViewModelProvider(this)[ForegroundCommandViewModel::class.java].pending }
     private var updatesRequest by mutableStateOf(0)
     private var incomingHelperLink by mutableStateOf<HelperIpLink?>(null)
+    private class ProxyLinkHandoff(val uri: Uri, val local: Boolean)
+    private var outgoingProxyLink by mutableStateOf<ProxyLinkHandoff?>(null)
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         foregroundCommands.permissionReturned()
         resumeForegroundCommand()
@@ -51,7 +53,10 @@ class MainActivity : ComponentActivity() {
             androidx.compose.runtime.LaunchedEffect(updateState.phase) {
                 if (updateState.phase == UpdatePhase.CONFIRM && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) openUpdateInstaller(automatic = true)
             }
-            val state = AppRuntime.state.collectAsStateWithLifecycle().value.copy(incomingHelperLink = incomingHelperLink, update = updateState, connection = connection)
+            val state = AppRuntime.state.collectAsStateWithLifecycle().value.copy(
+                incomingHelperLink = incomingHelperLink, proxyLinkHandoffPending = outgoingProxyLink != null,
+                update = updateState, connection = connection,
+            )
             TgProxyApp(state, TgProxyActions(
                 onFeedbackConsumed = { AppRuntime.consumeFeedback(it) },
                 onCheckUpdate = { UpdateManager.check() },
@@ -67,6 +72,8 @@ class MainActivity : ComponentActivity() {
                 onStop = { launchService(ProxyService.ACTION_STOP) },
                 onOpenTelegram = { openTelegram() },
                 onCopyTelegramLink = { copyTelegramLink() },
+                onConfirmProxyLinkHandoff = { confirmProxyLinkHandoff() },
+                onCancelProxyLinkHandoff = { outgoingProxyLink = null },
                 onSaveSettings = { AppRuntime.save(it) },
                 onConnectHelperIp = { host -> requestForegroundPermission(ForegroundCommand.ConnectHelper(host)) },
                 onCancelHelperConnect = { AppRuntime.cancelHelperConnect() },
@@ -118,6 +125,7 @@ class MainActivity : ComponentActivity() {
         resumeForegroundCommand()
     }
     override fun onStop() {
+        outgoingProxyLink = null
         connectionMonitor.stop()
         super.onStop()
     }
@@ -134,7 +142,10 @@ class MainActivity : ComponentActivity() {
     private fun acceptHelperLink(request: Intent?) {
         if (request?.action != Intent.ACTION_VIEW) return
         val parsed = request.dataString?.let { value -> try { ProxyLinkParser.parse(value) } catch (_: Exception) { null } }
-        if (parsed is HelperIpLink) incomingHelperLink = parsed
+        if (parsed is HelperIpLink) {
+            outgoingProxyLink = null
+            incomingHelperLink = parsed
+        }
         // Input only opens a RAM-only preview. Do not reapply an old link on activity recreation.
         // Keep the original launcher identity while removing an incoming URI. This also
         // preserves lifecycle observers across singleTop handoffs and prevents replay.
@@ -167,7 +178,7 @@ class MainActivity : ComponentActivity() {
     }
     internal fun openTelegram() {
         val uri = AppRuntime.telegramUri() ?: run { AppRuntime.showMessage(R.string.service_start_first); return }
-        openProxyLink(uri)
+        outgoingProxyLink = ProxyLinkHandoff(uri, local = true)
     }
     internal fun copyTelegramLink() {
         val uri = AppRuntime.telegramUri(web = true) ?: run { AppRuntime.showMessage(R.string.service_start_first); return }
@@ -182,7 +193,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun openImportedTelegramProxy(link: TelegramProxyLink) {
         if (link.isLoopback) { openTelegram(); return }
-        openProxyLink(Uri.parse(link.uri))
+        outgoingProxyLink = ProxyLinkHandoff(Uri.parse(link.uri), local = false)
     }
     private fun openNotificationSettings() {
         try { startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)) }
@@ -192,8 +203,14 @@ class MainActivity : ComponentActivity() {
         try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))) }
         catch (_: Exception) { /* OEM settings may be unavailable; do not request an automatic exemption. */ }
     }
-    private fun openProxyLink(uri: Uri) {
-        val request = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+    private fun confirmProxyLinkHandoff() {
+        val handoff = outgoingProxyLink ?: return
+        outgoingProxyLink = null
+        if (handoff.local && AppRuntime.telegramUri() != handoff.uri) {
+            AppRuntime.showMessage(R.string.link_handoff_changed)
+            return
+        }
+        val request = Intent(Intent.ACTION_VIEW, handoff.uri).addCategory(Intent.CATEGORY_BROWSABLE)
         try { startActivity(Intent.createChooser(request, getString(R.string.ui_open_telegram))) }
         catch (_: Exception) { AppRuntime.showMessage(R.string.service_telegram_missing) }
     }

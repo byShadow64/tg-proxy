@@ -24,9 +24,11 @@ class DashboardView:
     def __init__(self, ctk, root, theme: CtkTheme, config: dict, *,
                  running, on_telegram, on_settings, on_restart,
                  config_path, on_close, log_source=live_logs, on_copy=None, on_update=None,
-                 on_stop=None, get_diagnostics_snapshot=None, on_routes=None):
+                 on_stop=None, get_diagnostics_snapshot=None, on_routes=None,
+                 get_connection_config=None):
         self.ctk, self.root, self.theme = ctk, root, theme
         self.config, self.running = config, running
+        self.get_connection_config = get_connection_config or (lambda: self.config)
         self._on_telegram, self._on_restart = on_telegram, on_restart
         self._on_stop = on_stop
         self._stopping = False
@@ -292,8 +294,9 @@ class DashboardView:
 
     def _copy_link(self):
         from proxy.utils import get_link_host
-        host = get_link_host(self.config.get("host", "127.0.0.1"))
-        port, secret = self.config.get("port", 1443), self.config.get("secret", "")
+        cfg = self.get_connection_config()
+        host = get_link_host(cfg.get("host", "127.0.0.1"))
+        port, secret = cfg.get("port", 1443), cfg.get("secret", "")
         self.root.clipboard_clear()
         self.root.clipboard_append(f"tg://proxy?server={host}&port={port}&secret=dd{secret}")
 
@@ -376,8 +379,9 @@ class DashboardView:
         now = time.monotonic()
         if now - self._last_stats_update >= 1:
             self._last_stats_update = now
-            self.endpoint.configure(text=str(self.config.get("host", "127.0.0.1")))
-            self.endpoint_port.configure(text=t("dashboard.port", port=self.config.get("port", 1443)))
+            cfg = self.get_connection_config()
+            self.endpoint.configure(text=str(cfg.get("host", "127.0.0.1")))
+            self.endpoint_port.configure(text=t("dashboard.port", port=cfg.get("port", 1443)))
             self.metrics["connections"].configure(text=str(stats.connections_active))
             self.metric_details["connections"].configure(text=t(
                 "dashboard.total_connections", count=f"{stats.connections_total:,}".replace(",", " ")))
@@ -392,7 +396,7 @@ class DashboardView:
                 websocket=stats.connections_ws, cloudflare=stats.connections_cfproxy,
                 tcp=stats.connections_tcp_fallback,
             ))
-            mode = effective_helper_mode(self.config)
+            mode = effective_helper_mode(cfg)
             self.diagnostics.configure(text=t(
                 "dashboard.route_mode", mode=t(f"helper.mode.{mode}")) + "\n" + t(
                     "dashboard.config_location", path=self.config_path))
@@ -422,11 +426,13 @@ def build_dashboard(ctk, root, theme: CtkTheme, config: dict, *,
                     on_update: Callable[[], None] = None,
                     on_stop: Callable[[], None] = None,
                     get_diagnostics_snapshot: Callable = None,
-                    on_routes: Callable[[], None] = None) -> DashboardView:
+                    on_routes: Callable[[], None] = None,
+                    get_connection_config: Callable = None) -> DashboardView:
     return DashboardView(
         ctk, root, theme, config, running=running, on_telegram=on_telegram,
         on_settings=on_settings, on_restart=on_restart,
         config_path=config_path, on_close=on_close, log_source=log_source,
         on_copy=on_copy, on_update=on_update, on_stop=on_stop,
         get_diagnostics_snapshot=get_diagnostics_snapshot, on_routes=on_routes,
+        get_connection_config=get_connection_config,
     )

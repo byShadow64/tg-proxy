@@ -230,7 +230,10 @@ impl LegacyStartup {
                 {
                     thread::sleep(POLL)
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(error);
+                }
             }
         }
     }
@@ -362,8 +365,14 @@ fn write_new_record(path: &Path, record: &Value) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    serde_json::to_writer(&file, record).map_err(invalid_data)?;
-    file.sync_all()
+    let result = serde_json::to_writer(&file, record)
+        .map_err(invalid_data)
+        .and_then(|()| file.sync_all());
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 fn legacy_path(path: &Path) -> io::Result<PathBuf> {

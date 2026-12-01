@@ -38,7 +38,7 @@ before installation. A second launch activates the existing panel. Normal update
 retain settings, and failed executable replacement uses rollback.
 
 Use `--portable` or a `TgWsProxy_data` directory beside the executable for portable
-mode. Retain that whole directory when moving it. Standard mode uses per-user
-application storage.
+mode. An empty portable profile starts with independent settings. Retain that
+whole directory when moving it. Standard mode uses per-user application storage.
 
 [Build from source](BuildFromSource.md).

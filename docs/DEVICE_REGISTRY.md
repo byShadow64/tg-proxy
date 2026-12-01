@@ -104,7 +104,12 @@ not compatible with Telegram's initialization path. Default token buckets allow
 4 MiB/s per device with a 2 MiB burst, and 16 MiB/s shared with a 4 MiB burst.
 Download uses 64 KiB admission chunks. Closed device buckets remain until the full
 burst-refill interval has passed, so reconnecting does not grant fresh credit.
-Waiting for quota is cancellable. Legacy private-token traffic keeps its prior policy.
+Waiting for quota is cancellable. Private-token and legacy traffic retain the
+16 MiB wire limit. All relay modes share a 512 MiB frame-buffer budget by default.
+The Helper reserves capacity before opening an upstream WebSocket and before
+reading a large client frame. The owner can set `--relay-memory-mib` between
+96 and 2048 for a manually managed service. This setting covers relay buffers.
+The OS, TLS and process also need memory.
 A FIFO bounded to two waiters per registered connection admits against both budgets
 atomically. Small downloads cannot overtake an older whole-message upload; cancelling
 a waiter removes it without spending or retaining quota credit.

@@ -1,14 +1,14 @@
 # Сборка Android
 
 Проект использует Kotlin и Jetpack Compose, поддерживает Android 8.0/API26
-и новее. Текущая dev-версия — 0.1.12-dev, versionCode 14.
+и новее. Текущая dev-версия — 0.1.13-dev, versionCode 15.
 
 ## Требования
 
 - JDK 17.
-- Android SDK Platform 36, Build Tools 35.0.0 и Platform Tools.
+- Android SDK Platform 36, Build Tools 36.0.0 и Platform Tools.
 - Python 3 для подготовки и проверки исходников Helper.
-- Gradle 8.13 через включённый wrapper.
+- Gradle 9.5.0 через включённый wrapper, Android Gradle Plugin 9.3.1, Kotlin 2.4.21.
 
 Версии Gradle, Android Gradle Plugin, Kotlin и библиотек закреплены в проекте.
 Wrapper проверяет SHA-256 дистрибутива; SSH-библиотеки проверяются задачей

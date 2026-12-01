@@ -4,14 +4,12 @@ import java.nio.file.Files
 
 plugins {
     id("com.android.application")
-    kotlin("android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
     namespace = "io.github.byshadow64.tgproxy"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
     testBuildType = providers.gradleProperty("tgproxy.testBuildType").getOrElse("debug")
 
     val probeJniDir = providers.gradleProperty("tgproxy.rustProbeJniDir").orNull
@@ -48,8 +46,8 @@ android {
         applicationId = "io.github.byshadow64.tgproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.1.12-dev"
+        versionCode = 15
+        versionName = "0.1.13-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "RUST_PROXY", "false")
     }
@@ -85,10 +83,6 @@ android {
         // JVM OSGi metadata is duplicated by the pinned SSH jars and is unused on Android.
         resources.excludes += "META-INF/versions/**/OSGI-INF/MANIFEST.MF"
     }
-}
-
-kotlin {
-    jvmToolchain(17)
 }
 
 dependencies {

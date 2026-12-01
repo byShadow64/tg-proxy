@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="link_handoff_warning">The selected app will receive the proxy address and secret. Choose a Telegram client you trust.</string>
+    <string name="link_handoff_choose">Choose app</string>
+    <string name="link_handoff_changed">The local connection changed. Open the link again.</string>
     <string name="help_tab">Help</string>
     <string name="nav_routes">Routes</string>
     <string name="routes_simple_subtitle">Helper and local connection</string>

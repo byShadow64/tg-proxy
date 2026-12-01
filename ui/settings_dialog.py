@@ -81,7 +81,7 @@ class SettingsDialog:
         set_language(change.config["language"])
         changed_keys = change.changed_keys | ({"autostart"} if autostart_changed else set())
         log.info("Settings saved: %s", ", ".join(sorted(changed_keys)))
-        if self.apply_autostart is not None:
+        if autostart_changed and self.apply_autostart is not None:
             self.apply_autostart(bool(change.config.get("autostart", False)))
         self.refresh_menu()
         do_restart = change.requires_restart and messagebox.askyesno(

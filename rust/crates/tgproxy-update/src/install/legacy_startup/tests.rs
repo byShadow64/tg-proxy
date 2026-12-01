@@ -145,6 +145,43 @@ impl Drop for Previous {
     }
 }
 
+#[test]
+fn failed_state_replace_clears_its_temporary_record_for_recovery() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let sandbox = Sandbox::new();
+    let path = sandbox.0.join("state.json");
+    let previous = native::Process::open(std::process::id()).unwrap();
+    let starter = LegacyStartup {
+        plan: sandbox.0.join("plan.json"),
+        helper: previous.identity,
+        token: nonce::<32>().unwrap(),
+        handoff: LegacyHandoff {
+            target: std::env::current_exe().unwrap(),
+            stage: sandbox.0.clone(),
+            previous,
+            arguments: Vec::new(),
+            old_exit_timeout: TEST_WAIT,
+            ack_timeout: TEST_WAIT,
+            environment: Vec::new(),
+        },
+    };
+    starter.state("ready", None, None).unwrap();
+    let reader = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)
+        .unwrap();
+    assert!(starter.state("replacing", None, None).is_err());
+    assert!(!sandbox.0.join("state.json.tmp").exists());
+    drop(reader);
+    starter.state("rollback_launching", None, None).unwrap();
+    let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["stage"], "rollback_launching");
+    fs::remove_file(path).unwrap();
+}
+
 #[cfg(feature = "updater-cli")]
 #[test]
 #[ignore = "requires TGPROXY_TEST_PYTHON_BASE for genuine frozen-handoff process identities"]
