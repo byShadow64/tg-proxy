@@ -16,9 +16,10 @@ from utils.helper_payload import HELPER_PAYLOAD_FILES
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which("bash")
 if not BASH and os.name == "nt":
-    bundled = Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/native/git/usr/bin/sh.exe"
-    if bundled.is_file():
-        BASH = str(bundled)
+    git = shutil.which("git")
+    if git:
+        git_bin = Path(git).resolve().parent.parent / "usr" / "bin"
+        BASH = shutil.which("bash", path=str(git_bin)) or shutil.which("sh", path=str(git_bin))
 
 
 class RegistryPayloadContractTest(unittest.TestCase):

@@ -91,7 +91,7 @@ class ReleasePreparationTest(PreparedBundleMixin, unittest.TestCase):
         def git(args, **kwargs):
             commands.append(args)
             if args[1] == "branch":
-                return "codex/prepare-stable-1.15.0\n"
+                return "release/prepare-1.15.0\n"
             if args[1] == "status":
                 return b""
             if args[1] == "rev-parse":
