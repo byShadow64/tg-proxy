@@ -30,6 +30,7 @@ class WindowsPackagingTest(unittest.TestCase):
         self.native_tk_bridge = native_tk_bridge
         self.analyze = Mock(return_value=analysis)
         self.bundle = Mock()
+        self.cargo = Mock()
         # Execute the real spec's filtering logic with an analyzed native module
         # list. PyInstaller is an optional build dependency of the project.
         modules = {
@@ -38,12 +39,24 @@ class WindowsPackagingTest(unittest.TestCase):
             "PyInstaller.utils.hooks": hooks,
             "customtkinter": customtkinter,
         }
-        with patch.dict(sys.modules, modules):
+        with patch.dict(sys.modules, modules), \
+                patch("sysconfig.get_platform", return_value="win-amd64"), \
+                patch("subprocess.run", self.cargo):
             runpy.run_path(str(project / "packaging" / "windows.spec"), init_globals={
                 "SPEC": str(project / "packaging" / "windows.spec"),
                 "workpath": self.work.name,
                 "Analysis": self.analyze, "PYZ": Mock(), "EXE": self.bundle,
             })
+
+    def test_native_programs_are_built_with_the_locked_compiler_and_bundled(self):
+        command = self.cargo.call_args.args[0]
+        self.assertEqual(command[:3], ["cargo", "+1.100.1", "build"])
+        self.assertIn("--locked", command)
+        self.assertTrue(self.cargo.call_args.kwargs["check"])
+        binaries = self.analyze.call_args.kwargs["binaries"]
+        self.assertEqual({(Path(path).name, destination) for path, destination in binaries}, {
+            ("tgproxy-engine.exe", "tgproxy-native"), ("tgproxy-updater.exe", "tgproxy-native"),
+        })
 
     def test_pillow_tk_bridge_is_explicitly_collected_and_never_excluded(self):
         options = self.analyze.call_args.kwargs

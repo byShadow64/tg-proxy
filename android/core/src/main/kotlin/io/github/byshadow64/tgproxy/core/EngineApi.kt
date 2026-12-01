@@ -13,6 +13,15 @@ class HelperSettings(
 /** Fresh lease for a new Helper connection only. Implementations must observe cancellation promptly. */
 fun interface HelperConnectionProvider { fun settings(cancelled: () -> Boolean): HelperSettings }
 
+/** Local proxy owned by the foreground service. Start and stop may perform blocking I/O. */
+interface ProxyEngineController : AutoCloseable {
+    fun start()
+    fun stop()
+    fun networkChanged()
+    fun snapshot(): EngineStats
+    override fun close() = stop()
+}
+
 class EngineConfig(
     val port: Int = 1443,
     val secretHex: String,
@@ -63,5 +72,5 @@ data class EngineStats(
 )
 
 /** Public failures have fixed messages so UI can display a code without leaking input. */
-enum class EngineFailureCode { INVALID_CONFIGURATION, PORT_UNAVAILABLE, ALREADY_RUNNING }
+enum class EngineFailureCode { INVALID_CONFIGURATION, PORT_UNAVAILABLE, ALREADY_RUNNING, RUST_UNSUPPORTED_HELPER, RUST_UNAVAILABLE }
 class EngineException(val code: EngineFailureCode) : Exception(code.name)

@@ -4,6 +4,8 @@
     <string name="service_stop">Остановить</string>
     <string name="service_store_error">Не удалось открыть защищённые настройки. Данные сохранены; запуск остановлен.</string>
     <string name="service_port_busy">Локальный порт занят. Выберите другой порт в маршрутах.</string>
+    <string name="service_rust_helper_unsupported">В тестовом ядре Rust Helper пока недоступен. Отключите Helper в этой сборке или запустите обычное приложение.</string>
+    <string name="service_rust_unavailable">Тестовое ядро Rust не запустилось или остановилось.</string>
     <string name="service_start_error">Не удалось запустить прокси. Проверьте настройки и повторите.</string>
     <string name="service_validation_port">Введите допустимый порт. Локальный: 1024–65535, Helper: 1–65535.</string>
     <string name="service_validation_host">Укажите имя сервера или IP без схемы, пути и пробелов.</string>

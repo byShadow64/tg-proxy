@@ -14,13 +14,44 @@ android {
     buildToolsVersion = "35.0.0"
     testBuildType = providers.gradleProperty("tgproxy.testBuildType").getOrElse("debug")
 
+    val probeJniDir = providers.gradleProperty("tgproxy.rustProbeJniDir").orNull
+    val runtimeJniDir = providers.gradleProperty("tgproxy.rustRuntimeJniDir").orNull
+    val deliveryJniDir = providers.gradleProperty("tgproxy.rustDeliveryJniDir").orNull
+    check(listOfNotNull(probeJniDir, runtimeJniDir, deliveryJniDir).size <= 1) { "Select one Rust JNI build mode" }
+    probeJniDir?.let { supplied ->
+        check(testBuildType == "debug") { "The Rust probe can only be packaged in the debug test APK" }
+        val libraries = file(supplied)
+        check(libraries.isDirectory) { "Expected a directory containing Rust probe JNI libraries" }
+        sourceSets.getByName("androidTest").jniLibs.srcDir(libraries)
+    }
+    val rustAbis = listOf("arm64-v8a", "x86_64")
+    fun nativeSources(supplied: String): File {
+        val libraries = file(supplied)
+        val expected = rustAbis.map { "$it/libtgproxy_android.so" }.toSet()
+        val actual = libraries.walkTopDown().onEach {
+            check(!Files.isSymbolicLink(it.toPath())) { "Symlink in Rust JNI build directory" }
+        }.filter { it.isFile }
+            .map { it.relativeTo(libraries).invariantSeparatorsPath }.toSet()
+        check(libraries.isDirectory && actual == expected) { "Expected both supported Rust JNI libraries" }
+        return libraries
+    }
+    runtimeJniDir?.let { supplied ->
+        check(testBuildType == "debug") { "The isolated Rust runtime requires the debug app" }
+        sourceSets.getByName("debug").jniLibs.srcDir(nativeSources(supplied))
+    }
+    deliveryJniDir?.let { supplied ->
+        check(testBuildType == "release") { "Delivery JNI libraries require the release app" }
+        sourceSets.getByName("release").jniLibs.srcDir(nativeSources(supplied))
+    }
+
     defaultConfig {
         applicationId = "io.github.byshadow64.tgproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.1.11-dev"
+        versionCode = 14
+        versionName = "0.1.12-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "RUST_PROXY", "false")
     }
 
     compileOptions {
@@ -32,10 +63,19 @@ android {
         buildConfig = true
     }
     buildTypes {
+        if (runtimeJniDir != null) {
+            getByName("debug") {
+                applicationIdSuffix = ".rust"
+                buildConfigField("boolean", "RUST_PROXY", "true")
+                ndk.abiFilters.addAll(rustAbis)
+            }
+        }
         getByName("release") {
             isDebuggable = false
             isMinifyEnabled = false
             vcsInfo.include = false
+            buildConfigField("boolean", "RUST_PROXY", (deliveryJniDir != null).toString())
+            packaging.jniLibs.keepDebugSymbols.add("**/libtgproxy_android.so")
             // Local development delivery retains the original installed app identity.
             signingConfig = signingConfigs.getByName("debug")
         }
@@ -148,3 +188,10 @@ val verifyHelperPayload by tasks.registering {
 }
 // Main APKs must verify their payload; the separate instrumentation APK carries no installer assets.
 tasks.matching { it.name in setOf("mergeDebugAssets", "mergeReleaseAssets") }.configureEach { dependsOn(verifyHelperPayload) }
+tasks.matching { it.name == "packageRelease" }.configureEach {
+    doFirst {
+        check(providers.gradleProperty("tgproxy.rustDeliveryJniDir").isPresent) {
+            "Build release with scripts/build-local.ps1 -Delivery to compile and verify the Rust runtime."
+        }
+    }
+}

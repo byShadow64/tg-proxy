@@ -3,6 +3,8 @@
 import sys
 import os
 import importlib.util
+import subprocess
+import sysconfig
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
@@ -16,6 +18,22 @@ certifi_datas = collect_data_files('certifi')
 paramiko_datas = copy_metadata('paramiko')
 
 _project_root = Path(SPEC).resolve().parents[1]
+_native_binaries = []
+if sysconfig.get_platform() == 'win-amd64' and sys.version_info >= (3, 9):
+    _rust_target = _project_root / 'rust' / 'target'
+    _rust_host = 'x86_64-pc-windows-msvc'
+    subprocess.run(
+        ['cargo', '+1.100.1', 'build', '--locked', '--release', '--target', _rust_host,
+         '--manifest-path', str(_project_root / 'rust' / 'Cargo.toml'),
+         '--target-dir', str(_rust_target), '-p', 'tgproxy-windows', '-p', 'tgproxy-update',
+         '--features', 'tgproxy-windows/engine-cli,tgproxy-update/updater-cli',
+         '--bin', 'tgproxy-engine', '--bin', 'tgproxy-updater'],
+        cwd=_project_root, check=True,
+    )
+    _native_binaries = [
+        (str(_rust_target / _rust_host / 'release' / name), 'tgproxy-native')
+        for name in ('tgproxy-engine.exe', 'tgproxy-updater.exe')
+    ]
 _payload_spec = importlib.util.spec_from_file_location(
     'tg_helper_payload_builder', _project_root / 'utils' / 'helper_payload.py')
 _payload_builder = importlib.util.module_from_spec(_payload_spec)
@@ -29,7 +47,7 @@ _i18n_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'i18n')
 a = Analysis(
     [os.path.join(os.path.dirname(SPEC), os.pardir, 'windows.py')],
     pathex=[],
-    binaries=[],
+    binaries=_native_binaries,
     datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets'),
            (str(_payload_path), '.'),
            (str(_project_root / 'ui' / 'assets' / 'byshadow64.png'), 'ui/assets')]

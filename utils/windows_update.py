@@ -1,6 +1,7 @@
 """Prepare a verified update, then hand replacement to a private executable."""
 from __future__ import annotations
 
+import os
 import secrets
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from typing import Callable, Optional
 from utils import update_installer as installer
 from utils import update_progress
 from utils.update_check import download_release_asset
+from utils.update_manifest import MAX_MANIFEST_BYTES
 
 _prepare_lock = threading.Lock()
 
@@ -114,6 +116,14 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
             raise ValueError("The download escaped its update workspace")
         update_progress.set_phase(run_id, "verifying")
         digest = installer.verify_payload(downloaded, actual_asset.get("digest"), actual_asset.get("size"))
+        raw_manifest = actual_asset.get("_signed_manifest")
+        if (actual_asset.get("name") == "TgWsProxy_windows.exe"
+                and installer.native_installer() is not None
+                and isinstance(raw_manifest, bytes) and 0 < len(raw_manifest) <= MAX_MANIFEST_BYTES):
+            with (stage / "release.json").open("xb") as metadata:
+                metadata.write(raw_manifest)
+                metadata.flush()
+                os.fsync(metadata.fileno())
         downloaded.replace(stage / "payload.exe")
         downloaded = None
         old_digest = installer.file_digest(exe)

@@ -22,15 +22,19 @@ pip install -e .
 tg-ws-proxy-tray-win
 ```
 
-Для сборки Windows 10/11 `.exe` установите build-extra и запустите spec-файл:
+Для сборки Windows 10/11 x64 `.exe` нужны Rustup и инструменты MSVC для C++. Установите
+закреплённую версию Rust и запустите сборку:
 
 ```powershell
+rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
 python -m pip install --only-binary=:all: --require-hashes -r packaging/python-build-backend.lock
 python -m pip install --no-build-isolation --constraint packaging/python-build-constraints.txt ".[build]"
 python -m PyInstaller packaging/windows.spec
+python packaging/verify_windows_exe.py --exe dist/TgWsProxy.exe --engine both
 ```
 
-Готовая one-file сборка появится в `dist/TgWsProxy.exe`.
+Сборка включает нативные компоненты Rust в `dist/TgWsProxy.exe`. Проверка запускает
+пакет с двумя изолированными профилями и проверяет панель и локальное подключение.
 
 ### macOS
 

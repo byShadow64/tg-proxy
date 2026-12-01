@@ -1,0 +1,625 @@
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+#[cfg(feature = "fake-tls")]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ctr::cipher::StreamCipher;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::admission::{Admission, Permit};
+use crate::dial::Dialer;
+#[cfg(feature = "fake-tls")]
+use crate::fake_tls::{self, FakeTlsIo};
+#[cfg(feature = "helper")]
+use crate::helper::{self, HelperRoute};
+use crate::obfuscated::{self, Cipher, INIT_LEN};
+#[cfg(any(feature = "websocket", feature = "helper"))]
+use crate::packets::{BufferBudget, Packets};
+use crate::routes::DirectRoutes;
+#[cfg(feature = "websocket")]
+use crate::websocket::{WebSocketKind, WebSocketRoute};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CLIENTS: usize = 256;
+const MAX_CLIENTS_PER_ADDRESS: usize = 64;
+pub(crate) const COPY_BUFFER_SIZE: usize = 64 * 1024;
+
+type ClientPolicy = Arc<dyn Fn(SocketAddr, SocketAddr) -> bool + Send + Sync>;
+
+/// Configuration for the experimental direct-TCP backend.
+pub struct ProxyConfig {
+    bind: SocketAddr,
+    secret: Zeroizing<[u8; 16]>,
+    routes: DirectRoutes,
+    force_test_dc: bool,
+    client_limits: (usize, usize),
+    client_policy: Option<ClientPolicy>,
+    owner_checks: Arc<Semaphore>,
+    #[cfg(feature = "fake-tls")]
+    fake_tls_domain: Option<String>,
+    #[cfg(any(feature = "websocket", feature = "helper"))]
+    packet_budget: Arc<BufferBudget>,
+    #[cfg(feature = "helper")]
+    helper: Option<HelperRoute>,
+    #[cfg(feature = "websocket")]
+    websocket: Option<WebSocketRoute>,
+}
+
+impl ProxyConfig {
+    /// Build a local proxy that connects only to the bundled Telegram TCP catalog.
+    pub fn telegram_direct(bind: SocketAddr, secret: [u8; 16]) -> io::Result<Self> {
+        if !matches!(bind, SocketAddr::V4(address) if address.ip().is_loopback()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local proxy requires an IPv4 loopback address",
+            ));
+        }
+        Ok(Self {
+            bind,
+            secret: Zeroizing::new(secret),
+            routes: DirectRoutes::telegram(),
+            force_test_dc: false,
+            client_limits: (MAX_CLIENTS, MAX_CLIENTS_PER_ADDRESS),
+            client_policy: None,
+            owner_checks: Arc::new(Semaphore::new(4)),
+            #[cfg(feature = "fake-tls")]
+            fake_tls_domain: None,
+            #[cfg(any(feature = "websocket", feature = "helper"))]
+            packet_budget: Arc::new(BufferBudget::default()),
+            #[cfg(feature = "helper")]
+            helper: None,
+            #[cfg(feature = "websocket")]
+            websocket: None,
+        })
+    }
+
+    pub fn with_test_data_centers(mut self, enabled: bool) -> Self {
+        self.force_test_dc = enabled;
+        self
+    }
+
+    #[cfg(feature = "fake-tls")]
+    pub fn with_fake_tls_domain(mut self, domain: String) -> io::Result<Self> {
+        let valid_label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        };
+        if domain.len() > 253 || !domain.contains('.') || !domain.split('.').all(valid_label) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Fake TLS domain",
+            ));
+        }
+        self.fake_tls_domain = Some(domain.to_ascii_lowercase());
+        Ok(self)
+    }
+
+    pub fn with_connection_limits(mut self, total: usize, per_address: usize) -> io::Result<Self> {
+        if !(1..=MAX_CLIENTS).contains(&total)
+            || !(1..=MAX_CLIENTS_PER_ADDRESS.min(total)).contains(&per_address)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid client limits",
+            ));
+        }
+        self.client_limits = (total, per_address);
+        Ok(self)
+    }
+
+    #[cfg(feature = "helper")]
+    pub fn with_private_helper(
+        mut self,
+        address: SocketAddr,
+        fingerprint: [u8; 32],
+        token: String,
+    ) -> io::Result<Self> {
+        self.helper = Some(HelperRoute::new(address, fingerprint, token)?);
+        Ok(self)
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_telegram_websocket(mut self) -> Self {
+        self.routes.enable_desktop();
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        self
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_android_websocket(mut self) -> Self {
+        self.routes.enable_android();
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        self.packet_budget = Arc::new(BufferBudget::android());
+        self
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_relay_domains(mut self, domains: &[String]) -> io::Result<Self> {
+        self.routes.set_relays(domains)?;
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        Ok(self)
+    }
+
+    #[cfg(feature = "websocket")]
+    pub fn with_worker_domains(mut self, domains: &[String]) -> io::Result<Self> {
+        self.routes.set_workers(domains)?;
+        self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        Ok(self)
+    }
+
+    /// The callback receives the actual local and peer socket addresses.
+    /// A rejected client is disconnected before any handshake is read.
+    pub fn with_client_policy(
+        mut self,
+        policy: impl Fn(SocketAddr, SocketAddr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.client_policy = Some(Arc::new(policy));
+        self
+    }
+}
+
+pub struct ProxyStats {
+    accepted: AtomicU64,
+    active: watch::Sender<u64>,
+    denied: AtomicU64,
+    invalid_handshakes: AtomicU64,
+    upstream_failures: AtomicU64,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    tcp_connections: AtomicU64,
+    websocket_connections: AtomicU64,
+    relay_connections: AtomicU64,
+    worker_connections: AtomicU64,
+    helper_connections: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Statistics {
+    pub accepted: u64,
+    pub active: u64,
+    pub denied: u64,
+    pub invalid_handshakes: u64,
+    pub upstream_failures: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub tcp_connections: u64,
+    pub websocket_connections: u64,
+    pub relay_connections: u64,
+    pub worker_connections: u64,
+    pub helper_connections: u64,
+}
+
+pub struct ActivitySubscription(watch::Receiver<u64>);
+
+impl ActivitySubscription {
+    pub fn current(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    pub async fn changed(&mut self) -> Option<u64> {
+        self.0.changed().await.ok()?;
+        Some(*self.0.borrow_and_update())
+    }
+}
+
+impl Default for ProxyStats {
+    fn default() -> Self {
+        Self {
+            accepted: AtomicU64::default(),
+            active: watch::channel(0).0,
+            denied: AtomicU64::default(),
+            invalid_handshakes: AtomicU64::default(),
+            upstream_failures: AtomicU64::default(),
+            bytes_up: AtomicU64::default(),
+            bytes_down: AtomicU64::default(),
+            tcp_connections: AtomicU64::default(),
+            websocket_connections: AtomicU64::default(),
+            relay_connections: AtomicU64::default(),
+            worker_connections: AtomicU64::default(),
+            helper_connections: AtomicU64::default(),
+        }
+    }
+}
+
+impl ProxyStats {
+    /// Conflated session activity for native application lifecycles. Slow
+    /// readers get the current count without holding up CPU or network I/O.
+    pub fn subscribe_activity(&self) -> ActivitySubscription {
+        ActivitySubscription(self.active.subscribe())
+    }
+
+    #[cfg(any(feature = "helper", feature = "websocket"))]
+    pub(crate) fn add_upload(&self, bytes: usize) {
+        self.bytes_up.fetch_add(bytes as u64, Relaxed);
+    }
+
+    #[cfg(any(feature = "helper", feature = "websocket"))]
+    pub(crate) fn add_download(&self, bytes: usize) {
+        self.bytes_down.fetch_add(bytes as u64, Relaxed);
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn record_upstream_failure(&self) {
+        self.upstream_failures.fetch_add(1, Relaxed);
+    }
+
+    pub fn snapshot(&self) -> Statistics {
+        Statistics {
+            accepted: self.accepted.load(Relaxed),
+            active: *self.active.borrow(),
+            denied: self.denied.load(Relaxed),
+            invalid_handshakes: self.invalid_handshakes.load(Relaxed),
+            upstream_failures: self.upstream_failures.load(Relaxed),
+            bytes_up: self.bytes_up.load(Relaxed),
+            bytes_down: self.bytes_down.load(Relaxed),
+            tcp_connections: self.tcp_connections.load(Relaxed),
+            websocket_connections: self.websocket_connections.load(Relaxed),
+            relay_connections: self.relay_connections.load(Relaxed),
+            worker_connections: self.worker_connections.load(Relaxed),
+            helper_connections: self.helper_connections.load(Relaxed),
+        }
+    }
+}
+
+struct ConnectionGuard {
+    stats: Arc<ProxyStats>,
+    _permit: Permit,
+}
+
+impl ConnectionGuard {
+    fn new(stats: Arc<ProxyStats>, permit: Permit) -> Self {
+        stats.active.send_modify(|value| *value += 1);
+        Self {
+            stats,
+            _permit: permit,
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.stats.active.send_modify(|value| *value -= 1);
+    }
+}
+
+pub struct ProxyServer {
+    listener: TcpListener,
+    config: Arc<ProxyConfig>,
+    stats: Arc<ProxyStats>,
+}
+
+impl ProxyServer {
+    pub async fn bind(config: ProxyConfig) -> io::Result<Self> {
+        let listener = TcpListener::bind(config.bind).await?;
+        Ok(Self {
+            listener,
+            config: Arc::new(config),
+            stats: Arc::new(ProxyStats::default()),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn stats(&self) -> Arc<ProxyStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Stop when the receiver becomes true or the controller is dropped.
+    /// When this function returns, the listener and all session sockets are closed.
+    pub async fn run(self, shutdown: watch::Receiver<bool>) -> io::Result<()> {
+        self.run_loop(shutdown, None).await
+    }
+
+    /// An increment on the network receiver closes current sessions and drops
+    /// destination backoff while retaining the same listening socket.
+    pub async fn run_with_network_changes(
+        self,
+        shutdown: watch::Receiver<bool>,
+        network: watch::Receiver<u64>,
+    ) -> io::Result<()> {
+        self.run_loop(shutdown, Some(network)).await
+    }
+
+    async fn run_loop(
+        self,
+        mut shutdown: watch::Receiver<bool>,
+        mut network: Option<watch::Receiver<u64>>,
+    ) -> io::Result<()> {
+        let (total, per_address) = self.config.client_limits;
+        let admission = Admission::new(total, per_address);
+        let dialer = Arc::new(Dialer::default());
+        let mut sessions = JoinSet::new();
+        let outcome = loop {
+            if *shutdown.borrow_and_update() {
+                break Ok(());
+            }
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() {
+                        break Ok(());
+                    }
+                }
+                changed = network_changed(&mut network), if network.is_some() => {
+                    if changed {
+                        sessions.shutdown().await;
+                        dialer.reset();
+                        #[cfg(feature = "websocket")]
+                        if let Some(websocket) = &self.config.websocket {
+                            websocket.reset();
+                        }
+                    } else {
+                        network = None;
+                    }
+                }
+                Some(joined) = sessions.join_next(), if !sessions.is_empty() => {
+                    if let Err(error) = joined {
+                        break Err(io::Error::other(error));
+                    }
+                }
+                accepted = self.listener.accept() => {
+                    let (client, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => break Err(error),
+                    };
+                    self.stats.accepted.fetch_add(1, Relaxed);
+                    let Some(permit) = admission.try_acquire(peer.ip()) else {
+                        self.stats.denied.fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    let config = Arc::clone(&self.config);
+                    let dialer = Arc::clone(&dialer);
+                    let guard = ConnectionGuard::new(self.stats(), permit);
+                    sessions.spawn(async move {
+                        let _ = session(client, peer, &config, &dialer, &guard).await;
+                    });
+                }
+            }
+        };
+        drop(self.listener);
+        sessions.shutdown().await;
+        outcome
+    }
+}
+
+async fn network_changed(network: &mut Option<watch::Receiver<u64>>) -> bool {
+    match network {
+        Some(network) => network.changed().await.is_ok(),
+        None => false,
+    }
+}
+
+async fn session(
+    mut client: TcpStream,
+    peer: SocketAddr,
+    config: &ProxyConfig,
+    dialer: &Dialer,
+    guard: &ConnectionGuard,
+) -> io::Result<()> {
+    let stats = &guard.stats;
+    if let Some(policy) = &config.client_policy {
+        let policy = Arc::clone(policy);
+        let local = client.local_addr()?;
+        let permit = Arc::clone(&config.owner_checks)
+            .acquire_owned()
+            .await
+            .expect("client policy semaphore is never closed");
+        if !tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            policy(local, peer)
+        })
+        .await
+        .unwrap_or(false)
+        {
+            stats.denied.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "fake-tls")]
+    if let Some(domain) = &config.fake_tls_domain {
+        return match timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_masked(client, &config.secret, domain),
+        )
+        .await
+        {
+            Ok(Ok(Some((client, init)))) => relay_client(client, init, config, dialer, stats).await,
+            Ok(Ok(None)) => Ok(()),
+            _ => {
+                stats.invalid_handshakes.fetch_add(1, Relaxed);
+                Ok(())
+            }
+        };
+    }
+    let mut init = [0; INIT_LEN];
+    if !matches!(
+        timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut init)).await,
+        Ok(Ok(_))
+    ) {
+        stats.invalid_handshakes.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    relay_client(client, init, config, dialer, stats).await
+}
+
+#[cfg(feature = "fake-tls")]
+async fn accept_masked(
+    mut client: TcpStream,
+    secret: &[u8; 16],
+    redirect_domain: &str,
+) -> io::Result<Option<(FakeTlsIo<TcpStream>, [u8; INIT_LEN])>> {
+    let mut first = [0];
+    if client.peek(&mut first).await? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    if first[0] != 0x16 {
+        let response = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{redirect_domain}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(response.as_bytes()).await?;
+        return Ok(None);
+    }
+    let hello = fake_tls::read_client_hello(&mut client).await?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let hello = fake_tls::verify_client_hello(&hello, secret, now)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    let reply = fake_tls::server_hello(secret, &hello)?;
+    client.write_all(&reply).await?;
+    let mut client = FakeTlsIo::new(client);
+    let mut init = [0; INIT_LEN];
+    client.read_exact(&mut init).await?;
+    Ok(Some((client, init)))
+}
+
+async fn relay_client(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send,
+    init: [u8; INIT_LEN],
+    config: &ProxyConfig,
+    dialer: &Dialer,
+    stats: &ProxyStats,
+) -> io::Result<()> {
+    #[cfg(any(feature = "helper", feature = "websocket"))]
+    let mut client = client;
+    let Ok(handshake) = obfuscated::inspect(&init, &config.secret, config.force_test_dc) else {
+        stats.invalid_handshakes.fetch_add(1, Relaxed);
+        return Ok(());
+    };
+    let Some(address) = config.routes.endpoint(handshake.data_center) else {
+        return Ok(());
+    };
+    let relay = handshake
+        .relay_init()
+        .map_err(|_| io::Error::other("secure randomness unavailable"))?;
+    #[cfg(feature = "helper")]
+    if let Some(helper) = &config.helper
+        && let Some(domain) = config.routes.helper_domain(handshake.data_center)
+        && let Ok(mut socket) = helper.open(domain, &relay).await
+    {
+        stats.helper_connections.fetch_add(1, Relaxed);
+        let ciphers = handshake.ciphers(&config.secret, &relay);
+        let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
+        return helper::relay(&mut client, &mut socket, ciphers, packets, stats).await;
+    }
+    #[cfg(feature = "websocket")]
+    if let Some(websocket) = &config.websocket {
+        let key = config.routes.websocket_cache_key(handshake.data_center);
+        let groups = config
+            .routes
+            .websocket_groups(handshake.data_center, websocket.rotation());
+        let mut buffered = Vec::new();
+        for destinations in groups {
+            let opening = websocket.open(key, &destinations, &relay);
+            let selected = if key.is_some() {
+                tokio::pin!(opening);
+                let mut scratch = vec![0; COPY_BUFFER_SIZE];
+                loop {
+                    tokio::select! {
+                        biased;
+                        read = client.read(&mut scratch), if buffered.len() < 2 => {
+                            let read = read?;
+                            if read == 0 {
+                                return Ok(());
+                            }
+                            buffered.push(scratch[..read].to_vec());
+                        }
+                        selected = &mut opening => break selected?,
+                    }
+                }
+            } else {
+                opening.await?
+            };
+            if let Some(mut opened) = selected {
+                opened.buffered = buffered;
+                stats.websocket_connections.fetch_add(1, Relaxed);
+                match opened.kind {
+                    WebSocketKind::Direct => {}
+                    WebSocketKind::Relay => {
+                        stats.relay_connections.fetch_add(1, Relaxed);
+                    }
+                    WebSocketKind::Worker => {
+                        stats.worker_connections.fetch_add(1, Relaxed);
+                    }
+                }
+                let ciphers = handshake.ciphers(&config.secret, &relay);
+                let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
+                return websocket
+                    .relay(key, opened, &mut client, ciphers, packets, stats)
+                    .await;
+            }
+        }
+    }
+    #[cfg(feature = "websocket")]
+    if !config.routes.allows_direct_tcp() {
+        stats.upstream_failures.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    let Some(attempt) = dialer.begin(address) else {
+        stats.upstream_failures.fetch_add(1, Relaxed);
+        return Ok(());
+    };
+    let upstream = timeout(UPSTREAM_SETUP_TIMEOUT, async {
+        let mut upstream = TcpStream::connect(address).await?;
+        upstream.write_all(&relay).await?;
+        Ok::<_, io::Error>(upstream)
+    })
+    .await;
+    attempt.record(matches!(&upstream, Ok(Ok(_))));
+    let Ok(Ok(mut upstream)) = upstream else {
+        stats.upstream_failures.fetch_add(1, Relaxed);
+        return Ok(());
+    };
+    stats.tcp_connections.fetch_add(1, Relaxed);
+
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (relay_reader, relay_writer) = upstream.split();
+    let [client_read, relay_write, relay_read, client_write] =
+        handshake.ciphers(&config.secret, &relay);
+    tokio::select! {
+        result = forward(client_reader, relay_writer, client_read, relay_write, &stats.bytes_up) => result,
+        result = forward(relay_reader, client_writer, relay_read, client_write, &stats.bytes_down) => result,
+    }
+}
+
+async fn forward(
+    mut source: impl AsyncRead + Unpin,
+    mut destination: impl AsyncWrite + Unpin,
+    mut decode: Cipher,
+    mut encode: Cipher,
+    counter: &AtomicU64,
+) -> io::Result<()> {
+    let mut buffer = vec![0; COPY_BUFFER_SIZE];
+    loop {
+        let received = source.read(&mut buffer).await?;
+        if received == 0 {
+            return Ok(());
+        }
+        let payload = &mut buffer[..received];
+        decode.apply_keystream(payload);
+        encode.apply_keystream(payload);
+        destination.write_all(payload).await?;
+        destination.flush().await?;
+        counter.fetch_add(received as u64, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests;

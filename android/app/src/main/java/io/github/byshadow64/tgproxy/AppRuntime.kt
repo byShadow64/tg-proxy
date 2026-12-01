@@ -222,7 +222,12 @@ object AppRuntime {
         s.directConnections + s.relayConnections, s.helperConnections)) } }
     fun failure(code: EngineFailureCode?) {
         applied = null
-        val message = text(if (code == EngineFailureCode.PORT_UNAVAILABLE) R.string.service_port_busy else R.string.service_start_error)
+        val message = text(when (code) {
+            EngineFailureCode.PORT_UNAVAILABLE -> R.string.service_port_busy
+            EngineFailureCode.RUST_UNSUPPORTED_HELPER -> R.string.service_rust_helper_unsupported
+            EngineFailureCode.RUST_UNAVAILABLE -> R.string.service_rust_unavailable
+            else -> R.string.service_start_error
+        })
         setStatus(ProxyStatus.ERROR, message)
         append(LogLevel.ERROR, message)
     }

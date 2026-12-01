@@ -72,6 +72,22 @@ class UpdateInstallationTest(unittest.TestCase):
         with mock.patch.object(installer, 'process_alive', return_value=False):
             return installer.cleanup_update(self.path, self.token, timeout=.1)
 
+    def test_native_child_failure_preserves_its_recovery_copy(self):
+        (self.stage / 'release.json').write_bytes(b'signed fixture')
+        (self.stage / 'original.exe').write_bytes(b'old executable')
+        native = self.directory / 'tgproxy-updater.exe'
+        with mock.patch.object(installer, 'native_installer', return_value=native), \
+                mock.patch.object(installer.subprocess, 'run', return_value=mock.Mock(returncode=3)) as run:
+            self.assertEqual(self.run_install(), 1)
+        self.assertEqual(run.call_args.args[0], [str(native)])
+        self.assertEqual(json.loads(run.call_args.kwargs['input']), {
+            'plan': str(self.path), 'token': self.token,
+        })
+        self.assertEqual(self.state()['stage'], 'rollback_failed')
+        self.assertFalse(self.cleanup())
+        self.assertEqual((self.stage / 'original.exe').read_bytes(), b'old executable')
+        self.assertDataIntact()
+
     def test_success_replaces_same_filename_requires_ack_and_removes_only_owned_files(self):
         def acknowledged(plan, attempt, process, timeout):
             self.assertEqual(self.exe.read_bytes(), b'new executable')

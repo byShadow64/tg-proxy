@@ -14,10 +14,21 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.security.MessageDigest
 
-/** Original code12 -> final code13: retain ciphertext, settings and the installation key. */
+/** Verify a signed in-place upgrade retains ciphertext, settings and the installation key. */
 @RunWith(AndroidJUnit4::class)
 class Upgrade021InstrumentedTest {
-    private val originalApkSha256 = "9126515996bd0cbc5852d19b01ff83bd8f70971c44a70ddf57d2e5d2c1c2cee0"
+    private val args get() = InstrumentationRegistry.getArguments()
+    private val is022 get() = args.containsKey("upgrade022Phase")
+    private val testId get() = if (is022) "upgrade022" else "upgrade021"
+    private val phase get() = args.getString("${testId}Phase")
+    private val originalCode get() = if (is022) 13L else 12L
+    private val originalName get() = if (is022) "0.1.11-dev" else "0.1.10-dev"
+    private val finalName get() = if (is022) "0.1.12-dev" else "0.1.11-dev"
+    private val originalApkSha256 get() = if (is022) {
+        "997c384c3c9643d5e238e20613cf96ceba100244f1c71a71fc6aab88a3487dfe"
+    } else {
+        "9126515996bd0cbc5852d19b01ff83bd8f70971c44a70ddf57d2e5d2c1c2cee0"
+    }
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }
     private fun version(context: Context): Long {
@@ -51,54 +62,54 @@ class Upgrade021InstrumentedTest {
         })
     }
     @Test fun prepareOriginal020Profile() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("upgrade021Phase") == "prepare")
+        assumeTrue(phase == "prepare")
         assumeTrue("Owned emulator only", Build.HARDWARE in setOf("ranchu", "goldfish"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("UPGRADE021_REQUIRES_ORIGINAL_020", 12L, version(context))
-        assertEquals("0.1.10-dev", context.packageManager.getPackageInfo(context.packageName, 0).versionName)
-        assertEquals("UPGRADE021_REQUIRES_EXACT_ORIGINAL_APK", originalApkSha256, apkHash(context))
+        assertEquals("UPGRADE_REQUIRES_PREVIOUS_VERSION_CODE", originalCode, version(context))
+        assertEquals(originalName, context.packageManager.getPackageInfo(context.packageName, 0).versionName)
+        assertEquals("UPGRADE_REQUIRES_EXACT_ORIGINAL_APK", originalApkSha256, apkHash(context))
         // Keep this owned-emulator verification entirely away from production update endpoints.
         val updates = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
         val policy = JSONObject().put("automatic", updates.getBoolean("automatic", true))
             .put("wifi", updates.getBoolean("wifi", true))
-        File(context.filesDir, "upgrade021-update-policy.json").writeText(policy.toString())
+        File(context.filesDir, "$testId-update-policy.json").writeText(policy.toString())
         assertTrue(updates.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
         ActivityScenario.launch(MainActivity::class.java).use {
             Thread.sleep(500)
-            assertNotNull("UPGRADE021_PROFILE_REQUIRED", SecureSettingsStore(context).load())
+            assertNotNull("UPGRADE_PROFILE_REQUIRED", SecureSettingsStore(context).load())
             val baseline = snapshot(context).put("originalApkSha256", originalApkSha256)
-            File(context.filesDir, "upgrade021-baseline.json").writeText(baseline.toString())
-            emit("upgrade021-baseline", baseline)
+            File(context.filesDir, "$testId-baseline.json").writeText(baseline.toString())
+            emit("$testId-baseline", baseline)
         }
     }
     @Test fun verifyCode13PreservesExactPrivateProfileAndDeviceKey() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("upgrade021Phase") == "verify")
+        assumeTrue(phase == "verify")
         assumeTrue("Owned emulator only", Build.HARDWARE in setOf("ranchu", "goldfish"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("UPGRADE021_REQUIRES_CODE13", 13L, version(context))
-        assertEquals("0.1.11-dev", context.packageManager.getPackageInfo(context.packageName, 0).versionName)
+        assertEquals("UPGRADE_REQUIRES_NEXT_VERSION_CODE", originalCode + 1, version(context))
+        assertEquals(finalName, context.packageManager.getPackageInfo(context.packageName, 0).versionName)
         val finalHash = InstrumentationRegistry.getArguments().getString("expectedFinalApkSha256")!!
-        assertTrue("UPGRADE021_EXACT_FINAL_HASH_REQUIRED", finalHash.matches(Regex("[0-9a-f]{64}")))
-        assertEquals("UPGRADE021_REQUIRES_EXACT_FINAL_APK", finalHash, apkHash(context))
-        val baseline = JSONObject(File(context.filesDir, "upgrade021-baseline.json").readText())
-        assertEquals("UPGRADE021_REQUIRES_CODE12_BASELINE", 12L, baseline.getLong("versionCode"))
-        assertEquals("UPGRADE021_REQUIRES_ORIGINAL_BASELINE", originalApkSha256, baseline.getString("originalApkSha256"))
-        assertFalse("UPGRADE021_AUTO_CHECK_MUST_STAY_DISABLED_DURING_TESTS", context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE).getBoolean("automatic", true))
+        assertTrue("UPGRADE_EXACT_FINAL_HASH_REQUIRED", finalHash.matches(Regex("[0-9a-f]{64}")))
+        assertEquals("UPGRADE_REQUIRES_EXACT_FINAL_APK", finalHash, apkHash(context))
+        val baseline = JSONObject(File(context.filesDir, "$testId-baseline.json").readText())
+        assertEquals("UPGRADE_REQUIRES_PREVIOUS_BASELINE", originalCode, baseline.getLong("versionCode"))
+        assertEquals("UPGRADE_REQUIRES_ORIGINAL_BASELINE", originalApkSha256, baseline.getString("originalApkSha256"))
+        assertFalse("UPGRADE_AUTO_CHECK_MUST_STAY_DISABLED_DURING_TESTS", context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE).getBoolean("automatic", true))
         ActivityScenario.launch(MainActivity::class.java).use {
             val now = snapshot(context)
             for (field in listOf("ciphertextSha256", "settingsSha256", "secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
-                assertEquals("UPGRADE021_CHANGED_$field", baseline.get(field), now.get(field))
+                assertEquals("UPGRADE_CHANGED_$field", baseline.get(field), now.get(field))
             val settings = SecureSettingsStore(context).load()!!
-            if (settings.helperRegistryManaged) assertTrue("UPGRADE021_BEARER_PERSISTED", settings.helperToken.isEmpty())
+            if (settings.helperRegistryManaged) assertTrue("UPGRADE_BEARER_PERSISTED", settings.helperToken.isEmpty())
             now.put("preserved", true).put("originalPreviousRelease", true).put("privateFixture", false)
-            emit("upgrade021-verified", now)
+            emit("$testId-verified", now)
         }
     }
     @Test fun restoreOwnedEmulatorUpdatePolicy() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("upgrade021Phase") == "restore")
+        assumeTrue(phase == "restore")
         assumeTrue("Owned emulator only", Build.HARDWARE in setOf("ranchu", "goldfish"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val file = File(context.filesDir, "upgrade021-update-policy.json")
+        val file = File(context.filesDir, "$testId-update-policy.json")
         val policy = JSONObject(file.readText())
         assertTrue(context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE).edit()
             .putBoolean("automatic", policy.getBoolean("automatic"))

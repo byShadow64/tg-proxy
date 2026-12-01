@@ -508,6 +508,7 @@ def load_icon():
 _proxy_thread: Optional[threading.Thread] = None
 _async_stop: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = None
 _proxy_stop_requested: Optional[threading.Event] = None
+_rust_engine = None
 _proxy_lifecycle_lock = threading.RLock()
 _proxy_diagnostics_state = (0, None)
 PROXY_STOP_TIMEOUT = 5.0
@@ -550,6 +551,20 @@ def _run_proxy_thread(show_error: Callable[[str], None],
         loop.close()
         if _async_stop is not None and _async_stop[0] is loop:
             _async_stop = None
+
+
+def _run_windows_engine(engine, on_error, stop_requested):
+    from ui.i18n import t
+
+    try:
+        engine.run(stop_requested)
+    except Exception as exc:
+        if not stop_requested.is_set():
+            log.error("Rust proxy stopped unexpectedly (%s)", type(exc).__name__)
+            message, diagnose = diagnose_listen_error(exc)
+            on_error(message or t("dashboard.offline"))
+            if diagnose:
+                diagnose()
 
 
 def apply_proxy_config(cfg: dict) -> bool:
@@ -620,13 +635,14 @@ def apply_proxy_config(cfg: dict) -> bool:
 
 
 def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
-    global _proxy_thread, _proxy_stop_requested
+    global _proxy_thread, _proxy_stop_requested, _rust_engine
     with _proxy_lifecycle_lock:
         if _proxy_thread and _proxy_thread.is_alive():
             log.info("Proxy already running")
             return False
 
         client_owner = None
+        client_executable = None
         client_path = cfg.get("telegram_client_path", "")
         if sys.platform == "win32" and client_path != "":
             from ui.i18n import t
@@ -637,7 +653,9 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
                 on_error(t("validation.telegram_client_host"))
                 return False
             try:
-                client_owner = WindowsTcpOwner(client_path).allows
+                selected = WindowsTcpOwner(client_path)
+                client_owner = selected.allows
+                client_executable = client_path.strip()
             except ValueError:
                 on_error(t("validation.telegram_client_path"))
                 return False
@@ -650,21 +668,37 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
         pc = proxy_config
         log.info("Starting proxy on %s:%d ...", pc.host, pc.port)
         _proxy_stop_requested = threading.Event()
+        target = _run_proxy_thread
+        arguments = (on_error, _proxy_stop_requested, client_owner)
+        _rust_engine = None
+        if sys.platform == "win32":
+            from proxy.stats import stats
+            from utils.windows_engine import WindowsEngine, bundled_engine, compatible_configuration
+
+            executable = bundled_engine()
+            if executable is not None:
+                frame = compatible_configuration(pc, client_executable, DEFAULT_CONFIG["buf_kb"] * 1024)
+                if frame is not None:
+                    log.info("Proxy engine: Rust")
+                    _rust_engine = WindowsEngine(executable, frame, f"{pc.host}:{pc.port}", stats)
+                    target = _run_windows_engine
+                    arguments = (_rust_engine, on_error, _proxy_stop_requested)
+                else:
+                    log.info("Proxy engine: Python (route compatibility)")
         _proxy_thread = threading.Thread(
-            target=_run_proxy_thread, args=(on_error, _proxy_stop_requested, client_owner),
-            daemon=True, name="proxy",
+            target=target, args=arguments, daemon=True, name="proxy",
         )
         try:
             _proxy_thread.start()
         except BaseException:
-            _proxy_thread = _proxy_stop_requested = None
+            _proxy_thread = _proxy_stop_requested = _rust_engine = None
             raise
         return True
 
 
 def stop_proxy() -> bool:
     """Wait for a confirmed shutdown; call from a background UI action."""
-    global _proxy_thread, _async_stop, _proxy_stop_requested, _proxy_diagnostics_state
+    global _proxy_thread, _async_stop, _proxy_stop_requested, _proxy_diagnostics_state, _rust_engine
     with _proxy_lifecycle_lock:
         generation, active = _proxy_diagnostics_state
         _proxy_diagnostics_state = (generation + 1, active)
@@ -687,7 +721,7 @@ def stop_proxy() -> bool:
                 log.warning("Proxy thread did not stop within timeout; "
                             "port may still be in use")
                 return False
-        _proxy_thread = _async_stop = _proxy_stop_requested = None
+        _proxy_thread = _async_stop = _proxy_stop_requested = _rust_engine = None
         log.info("Proxy stopped")
         return True
 
@@ -708,6 +742,10 @@ def proxy_running() -> bool:
 
 def proxy_listener_ready() -> bool:
     """Startup health means this worker has a bound local listener, not merely a thread."""
+    engine, stop_requested = _rust_engine, _proxy_stop_requested
+    if engine is not None:
+        return bool(proxy_running() and engine.ready.is_set()
+                    and stop_requested is not None and not stop_requested.is_set())
     from proxy import tg_ws_proxy
     control = _async_stop
     server = tg_ws_proxy._server_instance

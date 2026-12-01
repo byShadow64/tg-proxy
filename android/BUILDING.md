@@ -1,7 +1,7 @@
 # Сборка Android
 
 Проект использует Kotlin и Jetpack Compose, поддерживает Android 8.0/API26
-и новее. Текущая dev-версия — 0.1.10-dev, versionCode 12.
+и новее. Текущая dev-версия — 0.1.12-dev, versionCode 14.
 
 ## Требования
 
@@ -53,19 +53,45 @@ Debug APK подходит для самостоятельной разрабо�
 проверяет исходный сертификат dev-приложения и предназначен для владельца этого
 ключа; для самостоятельной сборки используйте обычный debug-режим.
 
-Для подготовки APK с прежней dev-подписью:
+Для подготовки APK с прежней dev-подписью установите Android NDK
+`30.0.16248370` в `sdk/ndk/`. Нужны Cargo и Rust с целями
+`aarch64-linux-android` и `x86_64-linux-android`. Если Cargo находится
+вне PATH, укажите его путь параметром `-RustCargoPath`.
 
 ```powershell
 .\scripts\build-local.ps1 -ToolRoot "D:\AndroidBuild" -Delivery
 ```
 
 Если все зависимости уже загружены, добавьте `-Offline`: Gradle использует
-локальный кэш и завершится ошибкой при отсутствии нужного файла. Проверки хешей,
-Helper, тесты, lint и проверка сертификата APK выполняются и в этом режиме.
+локальный кэш, а Cargo собирает с `--locked --offline`. Сборка проверяет
+архитектуры, выравнивание на 16 КиБ, встроенные библиотеки Rust, сертификат
+APK, файлы Helper и хеши зависимостей. Тесты и lint также выполняются.
+
+В dev-APK прямое соединение с Telegram на ARM64 и x86-64 обслуживает Rust.
+Настроенный Helper и устройства без поддерживаемой нативной библиотеки
+используют Kotlin. Пакет приложения, настройки и канал обновлений сохраняются.
 
 Gradle проверяет контрольные суммы зависимостей и их метаданных по
 `gradle/verification-metadata.xml`. При обновлении зависимости сверяйте новые
 SHA-256 с доверенным источником перед изменением этого файла.
+
+## Тестовое приложение с ядром Rust
+
+Подготовьте Rust с Android-целями `aarch64-linux-android` и
+`x86_64-linux-android`, а также установите Android NDK r30. Из каталога `android/`:
+
+```powershell
+.\scripts\build-rust-probe.ps1 -NdkRoot "D:\AndroidBuild\sdk\ndk\30.0.16248370"
+$jni = (Resolve-Path .\app\build\rust-probe\jniLibs).Path
+.\gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest "-Ptgproxy.rustRuntimeJniDir=$jni"
+```
+
+Эта сборка устанавливается как `io.github.byshadow64.tgproxy.rust` в отдельный
+профиль. Установите её и тестовый APK на выделенный эмулятор. Тесты
+`RustRuntimeInstrumentedTest` и `ProxyServiceInstrumentedTest` проверяют запуск,
+лимит соединений, смену сети и остановку из уведомления. Чтобы проверить Rust,
+запустите прокси без Helper. Публичный канал обновлений предназначен для
+основного идентификатора `io.github.byshadow64.tgproxy`.
 
 ## Helper
 

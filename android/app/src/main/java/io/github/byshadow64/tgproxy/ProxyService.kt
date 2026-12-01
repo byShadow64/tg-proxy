@@ -22,7 +22,7 @@ class ProxyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operations = Mutex()
     private val generation = AtomicInteger()
-    private val engine = AtomicReference<ProxyEngine?>(null)
+    private val engine = AtomicReference<ProxyEngineController?>(null)
     private var ticker: Job? = null
     // onStartCommand and completion below run on Main. Ignored/duplicate commands
     // still advance Android's startId and must not keep an already stopped service alive.
@@ -32,7 +32,7 @@ class ProxyService : Service() {
     private var wakeRenewedAt = 0L
     // At most one newer transition waits behind an in-progress engine operation.
     // Each request belongs to the engine/run that observed it, never a later start.
-    private val networkChanges = Channel<Pair<Int, ProxyEngine>>(Channel.CONFLATED)
+    private val networkChanges = Channel<Pair<Int, ProxyEngineController>>(Channel.CONFLATED)
     private val networkMonitor by lazy { ServiceNetworkMonitor(this) {
         engine.get()?.let { networkChanges.trySend(generation.get() to it) }
     } }
@@ -100,8 +100,7 @@ class ProxyService : Service() {
                         updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
                     AppRuntime.event(event)
                 } }
-                val provider = AppRuntime.helperConnectionProvider(settings)
-                val next = if (provider == null) ProxyEngine(settings.engine(), listener) else ProxyEngine(settings.engine(), provider, listener)
+                val next = createEngine(settings, listener)
                 engine.set(next)
                 next.start()
                 val current = withContext(Dispatchers.Main.immediate) {
@@ -114,8 +113,12 @@ class ProxyService : Service() {
                 }
                 if (!current) { engine.compareAndSet(next, null); next.stop(); return@withLock }
                 ticker?.cancel()
-                ticker = scope.launch { while (isActive) {
+                ticker = scope.launch tick@ { while (isActive) {
                     val stats = next.snapshot()
+                    if (next is RustProxyEngine && stats.state == EngineState.STOPPED) {
+                        onRustEngineStopped(run, next)
+                        return@tick
+                    }
                     updateWakeLock(stats, expectedRun = run)
                     withContext(Dispatchers.Main.immediate) {
                         if (run == generation.get() && engine.get() === next && AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats)
@@ -131,6 +134,17 @@ class ProxyService : Service() {
             }
         } }
         return START_NOT_STICKY
+    }
+    private fun onRustEngineStopped(run: Int, stopped: ProxyEngineController) {
+        scope.launch { operations.withLock {
+            if (generation.get() != run || engine.get() !== stopped) return@withLock
+            stopEngine()
+            withContext(Dispatchers.Main.immediate) { if (generation.get() == run) {
+                AppRuntime.failure(EngineFailureCode.RUST_UNAVAILABLE)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(latestStartId)
+            } }
+        } }
     }
     private fun stopEngine() {
         val stopping = engine.getAndSet(null)
@@ -189,6 +203,16 @@ class ProxyService : Service() {
         super.onDestroy()
     }
     companion object {
+        internal fun createEngine(settings: AppSettings, listener: (EngineEvent) -> Unit): ProxyEngineController {
+            val config = settings.engine()
+            // Helper configurations keep the existing pin, credential and lease implementation.
+            if (!settings.helperEnabled && BuildConfig.RUST_PROXY && RustProxyEngine.isAvailable()) {
+                return RustProxyEngine(config, listener)
+            }
+            val provider = AppRuntime.helperConnectionProvider(settings)
+            return if (provider == null) ProxyEngine(config, listener) else ProxyEngine(config, provider, listener)
+        }
+
         const val ACTION_START = "io.github.byshadow64.tgproxy.START"
         const val ACTION_RESTART = "io.github.byshadow64.tgproxy.RESTART"
         const val ACTION_RECONNECT = "io.github.byshadow64.tgproxy.RECONNECT"

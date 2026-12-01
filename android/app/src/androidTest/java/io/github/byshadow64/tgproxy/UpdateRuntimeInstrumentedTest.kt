@@ -85,14 +85,23 @@ class UpdateRuntimeInstrumentedTest {
     }
 
     @Test fun foreignInstallerStatusCannotChangeUpdateState() {
+        val prefs = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
+        val automatic = prefs.getBoolean("automatic", true)
+        val wifi = prefs.getBoolean("wifi", true)
         UpdateManager.initialize(context)
-        UpdateManager.cancel()
-        waitFor { UpdateManager.isInitializedReady && !UpdateManager.state.value.busy }
-        val before = UpdateManager.state.value
-        UpdateManager.installerResultWhenReady(Intent().putExtra(PackageInstaller.EXTRA_SESSION_ID, -200)
-            .putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_SUCCESS))
-        Thread.sleep(250)
-        assertEquals(before, UpdateManager.state.value)
+        try {
+            UpdateManager.options(automatic = false, wifi = wifi)
+            UpdateManager.cancelBackground()
+            waitFor { UpdateManager.isInitializedReady && !UpdateManager.state.value.busy }
+            val before = UpdateManager.state.value
+            val completed = CountDownLatch(1)
+            UpdateManager.installerResultWhenReady(Intent().putExtra(PackageInstaller.EXTRA_SESSION_ID, -200)
+                .putExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_SUCCESS)) { completed.countDown() }
+            assertTrue("INSTALLER_RESULT_NOT_HANDLED", completed.await(10, TimeUnit.SECONDS))
+            assertEquals(before, UpdateManager.state.value)
+        } finally {
+            UpdateManager.options(automatic = automatic, wifi = wifi)
+        }
     }
 
     @Test fun installerReceiverAndJobArePermissionProtected() {
@@ -112,6 +121,20 @@ class UpdateRuntimeInstrumentedTest {
         try { UpdateManager.validateApk(File(folder, "app.apk"), signed) } catch (_: Exception) { rejected = true }
         assertTrue("SAME_VERSION_MUST_NOT_INSTALL", rejected)
         emit("update-same-version-rejected", JSONObject().put("sameVersionRejected", true).put("versionCode", signed.versionCode))
+    }
+
+    @Test fun authenticPreviousUpdateCannotDowngradeInstalledApp() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("updatePreviousArtifact") == "1")
+        UpdateManager.initialize(context)
+        val folder = context.getExternalFilesDir("update-test")!!
+        val previous = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes())
+        assertEquals(13L, previous.versionCode)
+        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertThrows(IllegalArgumentException::class.java) {
+            UpdateManager.validateApk(File(folder, "app.apk"), previous)
+        }
+        emit("update-previous-version-rejected", JSONObject().put("metadataAuthentic", true)
+            .put("downgradeRejected", true).put("installedVersionCode", BuildConfig.VERSION_CODE))
     }
 
     @Test fun stalePartialIsRemovedAfterProcessRestart() {

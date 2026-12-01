@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ToolRoot,
+    [string]$RustCargoPath = 'cargo.exe',
     [switch]$Delivery,
     [switch]$Offline,
     [switch]$DeviceTests,
@@ -25,6 +26,26 @@ $androidRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $expectedGradleHash = '20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78'
 $expectedWrapperHash = '81a82aaea5abcc8ff68b3dfcb58b3c3c429378efd98e7433460610fecd7ae45f'
 $expectedJdkHash = '49154292866386b2f4f09a3ecf3be07ab80a419149c84ec1d4419b9eec9e4b64'
+$ndkVersion = '30.0.16248370'
+
+function Confirm-DeliveryNativeLibraries([string]$Apk, [string]$JniRoot) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Apk)
+    try {
+        $nativeEntries = @($archive.Entries | Where-Object { $_.FullName -match '^lib/[^/]+/libtgproxy_android\.so$' })
+        if ($nativeEntries.Count -ne 2) { throw 'Delivery APK must contain exactly two Rust JNI libraries.' }
+        foreach ($abi in @('arm64-v8a', 'x86_64')) {
+            $entry = $archive.GetEntry("lib/$abi/libtgproxy_android.so")
+            if (-not $entry) { throw "Delivery APK is missing Rust JNI for $abi." }
+            $digest = [Security.Cryptography.SHA256]::Create()
+            $stream = $entry.Open()
+            try { $actual = ([BitConverter]::ToString($digest.ComputeHash($stream))).Replace('-', '') }
+            finally { $stream.Dispose(); $digest.Dispose() }
+            $expected = (Get-FileHash -LiteralPath (Join-Path $JniRoot "$abi/libtgproxy_android.so") -Algorithm SHA256).Hash
+            if ($actual -cne $expected) { throw "Delivery APK contains different Rust bytes for $abi." }
+        }
+    } finally { $archive.Dispose() }
+}
 
 function Find-Jdk17([string]$Root) {
     $tools = Join-Path $Root 'tools'
@@ -156,7 +177,20 @@ try {
 
     $variant = if ($Delivery) { 'Release' } else { 'Debug' }
     $tasks = @(':core:verifySshArtifacts', ':app:verifyHelperPayload', ':core:test', ":app:test${variant}UnitTest", ":app:assemble$variant", ":app:lint$variant")
-    if ($Delivery) { $tasks += '-Ptgproxy.testBuildType=release' }
+    $deliveryProperties = @()
+    if ($Delivery) {
+        $ndk = Join-Path $env:ANDROID_HOME "ndk/$ndkVersion"
+        $ndkProperties = Join-Path $ndk 'source.properties'
+        if (!(Test-Path -LiteralPath $ndkProperties -PathType Leaf) -or
+            (Get-Content -LiteralPath $ndkProperties -Raw) -notmatch ('(?m)^Pkg.Revision\s*=\s*' + [regex]::Escape($ndkVersion) + '\s*$')) {
+            throw "Delivery requires SDK NDK $ndkVersion and Rust Android targets. No tools were installed."
+        }
+        $rustBuild = Join-Path $androidRoot 'app/build/rust-delivery'
+        & (Join-Path $PSScriptRoot 'build-rust-probe.ps1') -NdkRoot $ndk -CargoPath $RustCargoPath -BuildRoot $rustBuild -Offline:$Offline
+        $deliveryJni = Join-Path $rustBuild 'jniLibs'
+        $deliveryProperties = @('-Ptgproxy.testBuildType=release', "-Ptgproxy.rustDeliveryJniDir=$deliveryJni")
+        $tasks += $deliveryProperties
+    }
     if ($Offline) { $tasks += '--offline' }
     & $wrapper @tasks --no-daemon --console=plain 2>&1 | Tee-Object -FilePath $logPath
     if ($LASTEXITCODE -ne 0) { throw "Build/checks failed. Private log: $logPath" }
@@ -167,11 +201,14 @@ try {
         if ($LASTEXITCODE -ne 0 -or ($certificate -join "`n") -notmatch 'Signer #1 certificate SHA-256 digest: 266924f2558b9a81571376f37d21c59310028d810fd6f1e0b2c4e064a0fc71c0') {
             throw 'Delivery APK does not retain the original development certificate; refusing device installation.'
         }
+        & (Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\zipalign.exe') -c -P 16 4 $apk
+        if ($LASTEXITCODE -ne 0) { throw 'Delivery APK native libraries are not 16 KiB ZIP aligned.' }
+        Confirm-DeliveryNativeLibraries $apk $deliveryJni
     }
     if ($DeviceTests) {
         $deviceTasks = @(":app:connected${variant}AndroidTest", '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true')
         if ($Delivery) {
-            $deviceTasks += '-Ptgproxy.testBuildType=release'
+            $deviceTasks += $deliveryProperties
             $deviceTasks += '-Pandroid.testInstrumentationRunnerArguments.class=io.github.byshadow64.tgproxy.ProxyServiceInstrumentedTest,io.github.byshadow64.tgproxy.SecureStoreInstrumentedTest,io.github.byshadow64.tgproxy.RegistryIdentityStoreTest,io.github.byshadow64.tgproxy.HelperSetupServiceInstrumentedTest,io.github.byshadow64.tgproxy.ActivityScreenshotPolicyInstrumentedTest'
         } else {
             $deviceTasks += '-Pandroid.testInstrumentationRunnerArguments.notClass=io.github.byshadow64.tgproxy.UpgradePersistenceInstrumentedTest,io.github.byshadow64.tgproxy.Upgrade012InstrumentedTest,io.github.byshadow64.tgproxy.DirectRuntimeInstrumentedTest,io.github.byshadow64.tgproxy.LivePairingRuntimeInstrumentedTest,io.github.byshadow64.tgproxy.LiveSshRuntimeInstrumentedTest,io.github.byshadow64.tgproxy.SshForegroundRuntimeInstrumentedTest'

@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.ArrayDeque
 
 /** Real local MTProto proxy. Call start/stop from a worker thread; stop is bounded. */
-class ProxyEngine(private val config: EngineConfig, private val listener: (EngineEvent) -> Unit = {}) : AutoCloseable {
+class ProxyEngine(private val config: EngineConfig, private val listener: (EngineEvent) -> Unit = {}) : ProxyEngineController {
     private var helperConnectionProvider: HelperConnectionProvider? = null
     constructor(config: EngineConfig, helperConnectionProvider: HelperConnectionProvider, listener: (EngineEvent) -> Unit = {}) : this(config, listener) {
         this.helperConnectionProvider = helperConnectionProvider
@@ -40,7 +40,7 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
     private val helper = AtomicLong()
     private val relays = AtomicLong()
 
-    fun start() {
+    override fun start() {
         val secret = try {
             require(config.port in 1..65535 && config.maxConnections in 1..64)
             config.helper?.let {
@@ -73,21 +73,19 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
         emit(EventCode.STARTED)
     }
 
-    fun stop() {
+    override fun stop() {
         val previous = synchronized(lock) { run.also { run = null } } ?: return
         previous.close()
         emit(EventCode.STOPPED)
     }
 
-    override fun close() = stop()
-
     /** Retire obsolete upstreams without replacing the loopback listener or applied configuration. */
-    fun networkChanged() {
+    override fun networkChanged() {
         val current = synchronized(lock) { run } ?: return
         current.networkChanged()
     }
 
-    fun snapshot() = EngineStats(
+    override fun snapshot() = EngineStats(
         state = if (run == null) EngineState.STOPPED else EngineState.RUNNING,
         port = if (run == null) 0 else config.port,
         activeConnections = active.get(), totalConnections = total.get(), bytesUp = up.get(), bytesDown = down.get(),
