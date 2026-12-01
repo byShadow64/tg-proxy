@@ -100,13 +100,7 @@ class ProxyService : Service() {
                         updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
                     AppRuntime.event(event)
                 } }
-                val config = settings.engine()
-                val next = if (BuildConfig.RUST_PROXY) {
-                    RustProxyEngine(config, listener)
-                } else {
-                    val provider = AppRuntime.helperConnectionProvider(settings)
-                    if (provider == null) ProxyEngine(config, listener) else ProxyEngine(config, provider, listener)
-                }
+                val next = createEngine(settings, listener)
                 engine.set(next)
                 next.start()
                 val current = withContext(Dispatchers.Main.immediate) {
@@ -121,7 +115,7 @@ class ProxyService : Service() {
                 ticker?.cancel()
                 ticker = scope.launch tick@ { while (isActive) {
                     val stats = next.snapshot()
-                    if (BuildConfig.RUST_PROXY && stats.state == EngineState.STOPPED) {
+                    if (next is RustProxyEngine && stats.state == EngineState.STOPPED) {
                         onRustEngineStopped(run, next)
                         return@tick
                     }
@@ -209,6 +203,16 @@ class ProxyService : Service() {
         super.onDestroy()
     }
     companion object {
+        internal fun createEngine(settings: AppSettings, listener: (EngineEvent) -> Unit): ProxyEngineController {
+            val config = settings.engine()
+            // Helper configurations keep the existing pin, credential and lease implementation.
+            if (!settings.helperEnabled && BuildConfig.RUST_PROXY && RustProxyEngine.isAvailable()) {
+                return RustProxyEngine(config, listener)
+            }
+            val provider = AppRuntime.helperConnectionProvider(settings)
+            return if (provider == null) ProxyEngine(config, listener) else ProxyEngine(config, provider, listener)
+        }
+
         const val ACTION_START = "io.github.byshadow64.tgproxy.START"
         const val ACTION_RESTART = "io.github.byshadow64.tgproxy.RESTART"
         const val ACTION_RECONNECT = "io.github.byshadow64.tgproxy.RECONNECT"

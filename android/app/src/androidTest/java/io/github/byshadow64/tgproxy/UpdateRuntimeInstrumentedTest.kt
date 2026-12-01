@@ -123,6 +123,20 @@ class UpdateRuntimeInstrumentedTest {
         emit("update-same-version-rejected", JSONObject().put("sameVersionRejected", true).put("versionCode", signed.versionCode))
     }
 
+    @Test fun authenticPreviousUpdateCannotDowngradeInstalledApp() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("updatePreviousArtifact") == "1")
+        UpdateManager.initialize(context)
+        val folder = context.getExternalFilesDir("update-test")!!
+        val previous = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes())
+        assertEquals(13L, previous.versionCode)
+        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertThrows(IllegalArgumentException::class.java) {
+            UpdateManager.validateApk(File(folder, "app.apk"), previous)
+        }
+        emit("update-previous-version-rejected", JSONObject().put("metadataAuthentic", true)
+            .put("downgradeRejected", true).put("installedVersionCode", BuildConfig.VERSION_CODE))
+    }
+
     @Test fun stalePartialIsRemovedAfterProcessRestart() {
         val phase = InstrumentationRegistry.getArguments().getString("updatePartialPhase")
         assumeTrue(phase == "prepare" || phase == "verify")

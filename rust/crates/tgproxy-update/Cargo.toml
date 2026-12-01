@@ -6,6 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+updater-cli = []
+
+[[bin]]
+name = "tgproxy-updater"
+path = "src/bin/tgproxy-updater.rs"
+required-features = ["updater-cli"]
+
 [dependencies]
 base64 = "0.22.1"
 ring = "0.17"

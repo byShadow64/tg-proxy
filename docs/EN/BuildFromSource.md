@@ -22,6 +22,19 @@ pip install -e .
 tg-ws-proxy-tray-win
 ```
 
+Building the Windows x64 executable requires Rustup and the MSVC C++ build tools.
+
+```powershell
+rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
+python -m pip install --only-binary=:all: --require-hashes -r packaging/python-build-backend.lock
+python -m pip install --no-build-isolation --constraint packaging/python-build-constraints.txt ".[build]"
+python -m PyInstaller packaging/windows.spec
+python packaging/verify_windows_exe.py --exe dist/TgWsProxy.exe --engine both
+```
+
+The build embeds the Rust components in `dist/TgWsProxy.exe`. The verification
+opens the dashboard and checks the local listener with two isolated profiles.
+
 ### macOS
 
 Requires a Python build with Tk support. You can verify it with the command `python3 -m tkinter`.

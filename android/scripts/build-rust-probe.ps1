@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$NdkRoot,
-    [string]$CargoPath = 'cargo.exe'
+    [string]$CargoPath = 'cargo.exe',
+    [string]$BuildRoot,
+    [switch]$Offline
 )
 
 Set-StrictMode -Version Latest
@@ -9,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 
 $android = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $manifest = Join-Path (Split-Path -Parent $android) 'rust/Cargo.toml'
-$build = Join-Path $android 'app/build/rust-probe'
+$build = if ($BuildRoot) { [IO.Path]::GetFullPath($BuildRoot) } else { Join-Path $android 'app/build/rust-probe' }
 $targetDir = Join-Path $build 'target'
 $libraries = Join-Path $build 'jniLibs'
 $toolchain = Join-Path (Resolve-Path -LiteralPath $NdkRoot).Path 'toolchains/llvm/prebuilt/windows-x86_64/bin'
@@ -21,8 +23,8 @@ foreach ($binary in @($clang, $ar, $readElf)) {
 }
 
 $abis = @(
-    @{ Rust = 'aarch64-linux-android'; Clang = 'aarch64-linux-android26'; Jni = 'arm64-v8a' },
-    @{ Rust = 'x86_64-linux-android'; Clang = 'x86_64-linux-android26'; Jni = 'x86_64' }
+    @{ Rust = 'aarch64-linux-android'; Clang = 'aarch64-linux-android26'; Jni = 'arm64-v8a'; Machine = 'AArch64' },
+    @{ Rust = 'x86_64-linux-android'; Clang = 'x86_64-linux-android26'; Jni = 'x86_64'; Machine = 'Advanced Micro Devices X86-64' }
 )
 foreach ($abi in $abis) {
     $target = $abi.Rust
@@ -31,7 +33,7 @@ foreach ($abi in $abis) {
     $targetArg = '--target=' + $abi.Clang
     $variables = @{}
     $variables[$cargoPrefix + '_LINKER'] = $clang
-    $variables[$cargoPrefix + '_RUSTFLAGS'] = '-Clink-arg=' + $targetArg
+    $variables[$cargoPrefix + '_RUSTFLAGS'] = '-Cstrip=symbols -Clink-arg=' + $targetArg
     $variables['CC_' + $suffix] = $clang
     $variables['AR_' + $suffix] = $ar
     $variables['CFLAGS_' + $suffix] = $targetArg
@@ -41,18 +43,22 @@ foreach ($abi in $abis) {
             $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
             [Environment]::SetEnvironmentVariable($name, $variables[$name], 'Process')
         }
-        & $CargoPath build --locked --release --manifest-path $manifest --target-dir $targetDir --target $target -p tgproxy-android
-        if ($LASTEXITCODE -ne 0) { throw "Rust probe build failed for $target." }
+        $arguments = @('build', '--locked', '--release', '--manifest-path', $manifest, '--target-dir', $targetDir, '--target', $target, '-p', 'tgproxy-android')
+        if ($Offline) { $arguments += '--offline' }
+        & $CargoPath @arguments
+        if ($LASTEXITCODE -ne 0) { throw "Rust JNI build failed for $target." }
         $library = Join-Path $targetDir "$target/release/libtgproxy_android.so"
-        $segments = @(& $readElf --wide --program-headers $library)
-        if ($LASTEXITCODE -ne 0) { throw "Rust probe ELF inspection failed for $target." }
+        $segments = @(& $readElf --wide --file-header --program-headers $library)
+        if ($LASTEXITCODE -ne 0 -or !($segments -match ('^\s*Machine:\s+' + [regex]::Escape($abi.Machine) + '$'))) {
+            throw "Rust JNI ELF architecture mismatch for $target."
+        }
         $loads = @($segments | Where-Object { $_ -match '^\s+LOAD\s+' })
         $underAligned = $loads | Where-Object {
             $alignment = ($_.Trim() -split '\s+')[-1]
             [Convert]::ToUInt64($alignment, 16) -lt 16384
         }
         if ($loads.Count -eq 0 -or $underAligned) {
-            throw "Rust probe library is not 16 KiB page aligned for $target. Use Android NDK r28 or newer."
+            throw "Rust JNI library is not 16 KiB page aligned for $target. Use Android NDK r28 or newer."
         }
         $destination = Join-Path $libraries $abi.Jni
         New-Item -ItemType Directory -Force -Path $destination | Out-Null
@@ -62,5 +68,7 @@ foreach ($abi in $abis) {
     }
 }
 
-Write-Host "Use -Ptgproxy.rustProbeJniDir=$libraries to package the JNI libraries in the debug test APK."
-Write-Host "Use -Ptgproxy.rustRuntimeJniDir=$libraries to build the isolated Rust debug app."
+if (!$BuildRoot) {
+    Write-Host "Use -Ptgproxy.rustProbeJniDir=$libraries to package the JNI libraries in the debug test APK."
+    Write-Host "Use -Ptgproxy.rustRuntimeJniDir=$libraries to build the isolated Rust debug app."
+}

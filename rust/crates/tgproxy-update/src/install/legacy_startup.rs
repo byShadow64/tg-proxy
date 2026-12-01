@@ -16,6 +16,10 @@ use super::{
 
 #[allow(unsafe_code)]
 mod native;
+#[cfg(feature = "updater-cli")]
+mod staged;
+#[cfg(feature = "updater-cli")]
+pub use staged::{StagedOutcome, install_staged_update};
 #[cfg(test)]
 mod tests;
 

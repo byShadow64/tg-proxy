@@ -8,15 +8,24 @@ use crate::server::COPY_BUFFER_SIZE;
 const MAX_PACKET: usize = 1024 * 1024 + 19;
 const TOTAL_RETAINED_LIMIT: usize = 64 * 1024 * 1024;
 
-#[derive(Default)]
-pub(crate) struct BufferBudget(AtomicUsize);
+pub(crate) struct BufferBudget(AtomicUsize, usize);
+
+impl Default for BufferBudget {
+    fn default() -> Self {
+        Self(AtomicUsize::default(), TOTAL_RETAINED_LIMIT)
+    }
+}
 
 impl BufferBudget {
+    #[cfg(feature = "websocket")]
+    pub(crate) fn android() -> Self {
+        Self(AtomicUsize::default(), 8 * 1024 * 1024)
+    }
+
     fn reserve(&self, len: usize) -> bool {
         self.0
             .try_update(Relaxed, Relaxed, |used| {
-                used.checked_add(len)
-                    .filter(|&next| next <= TOTAL_RETAINED_LIMIT)
+                used.checked_add(len).filter(|&next| next <= self.1)
             })
             .is_ok()
     }
@@ -33,6 +42,8 @@ pub(crate) struct Packets {
     transport: Transport,
     budget: Arc<BufferBudget>,
     stream: bool,
+    #[cfg(feature = "websocket")]
+    completed: bool,
 }
 
 impl Packets {
@@ -42,6 +53,8 @@ impl Packets {
             transport,
             budget,
             stream: false,
+            #[cfg(feature = "websocket")]
+            completed: false,
         }
     }
 
@@ -67,6 +80,10 @@ impl Packets {
                 Some(packet_len) if packet_len <= tail.len() => {
                     output.push(tail[..packet_len].to_vec());
                     consumed += packet_len;
+                    #[cfg(feature = "websocket")]
+                    {
+                        self.completed = true;
+                    }
                 }
                 _ => break,
             }
@@ -76,6 +93,11 @@ impl Packets {
             self.budget.release(consumed);
         }
         output
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn completed_packet(&self) -> bool {
+        self.completed
     }
 
     pub(crate) fn take(&mut self) -> Vec<u8> {

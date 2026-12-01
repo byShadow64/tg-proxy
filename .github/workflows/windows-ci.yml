@@ -100,12 +100,16 @@ jobs:
           python -m pip check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip list --format=json > "$env:RUNNER_TEMP/windows-build-dependencies.json"
+      - name: Install the pinned Windows Rust compiler
+        run: rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-msvc
       - name: Build Windows executable
         run: python -m PyInstaller packaging/windows.spec --noconfirm
       - name: Check executable
         run: if (!(Test-Path dist/TgWsProxy.exe)) { throw "dist/TgWsProxy.exe was not created" }
       - name: Run packaged application with isolated settings
-        run: python packaging/verify_windows_exe.py --exe dist/TgWsProxy.exe
+        run: >-
+          python packaging/verify_windows_exe.py --exe dist/TgWsProxy.exe --engine both
+          --report "$env:RUNNER_TEMP/windows-engine-verification.json"
       - name: Prepare public artifacts
         run: python packaging/prepare_release.py --bundle-output dist/publication
       - name: Verify unsigned bundle integrity without executing its source
@@ -119,7 +123,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TgWsProxy-windows-build-dependencies
-          path: ${{ runner.temp }}/windows-build-dependencies.json
+          path: |
+            ${{ runner.temp }}/windows-build-dependencies.json
+            ${{ runner.temp }}/windows-engine-verification.json
           if-no-files-found: error
           retention-days: 7
 

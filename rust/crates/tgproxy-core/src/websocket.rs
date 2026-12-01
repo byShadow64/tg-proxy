@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::{Future, pending};
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
@@ -8,10 +9,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ctr::cipher::StreamCipher;
-use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{FuturesUnordered, SplitSink, SplitStream},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{
@@ -33,9 +37,14 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
+use crate::DataCenter;
 use crate::obfuscated::{Cipher, INIT_LEN};
 use crate::packets::Packets;
 use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
+
+mod android;
+#[cfg(test)]
+mod parity;
 
 const MAX_HEADERS: usize = 32 * 1024;
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
@@ -47,6 +56,9 @@ const COOLDOWN: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ROUTE_ATTEMPTS: usize = 4;
 const MAX_DNS_ADDRESSES: usize = 8;
+const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum WebSocketKind {
@@ -98,27 +110,33 @@ impl Destination {
     }
 }
 
-type Socket = WebSocketStream<HeaderBound<tokio_rustls::client::TlsStream<TcpStream>>>;
+type Wire = HeaderBound<tokio_rustls::client::TlsStream<TcpStream>>;
+type Socket = WebSocketStream<Wire>;
 
 pub(crate) struct OpenWebSocket {
-    pub(crate) socket: Socket,
+    socket: Socket,
+    destination: Destination,
     pub(crate) kind: WebSocketKind,
+    pub(crate) buffered: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct RouteHealth {
+    cooldowns: HashMap<Destination, Instant>,
+    preferred: Option<Destination>,
 }
 
 pub(crate) struct WebSocketRoute {
     tls: Arc<ClientConfig>,
     verifier: Arc<WebPkiServerVerifier>,
     dial_slots: Semaphore,
-    cooldowns: Mutex<HashMap<Destination, Instant>>,
+    state: Mutex<HashMap<Option<DataCenter>, RouteHealth>>,
     rotation: AtomicUsize,
 }
 
 impl WebSocketRoute {
     pub(crate) fn reset(&self) {
-        self.cooldowns
-            .lock()
-            .expect("WebSocket route state")
-            .clear();
+        self.state.lock().expect("WebSocket route state").clear();
     }
 
     pub(crate) fn rotation(&self) -> usize {
@@ -146,7 +164,7 @@ impl WebSocketRoute {
             tls: Arc::new(tls),
             verifier,
             dial_slots: Semaphore::new(8),
-            cooldowns: Mutex::new(HashMap::new()),
+            state: Mutex::default(),
             rotation: AtomicUsize::default(),
         }
     }
@@ -156,15 +174,16 @@ impl WebSocketRoute {
     /// replaying the init on a different route.
     pub(crate) async fn open(
         &self,
+        key: Option<DataCenter>,
         destinations: &[Destination],
         relay_init: &[u8; INIT_LEN],
     ) -> io::Result<Option<OpenWebSocket>> {
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let Some((target, mut socket)) = self.race(destinations, deadline).await else {
+        let Some((target, mut socket)) = self.race(key, destinations, deadline).await else {
             return Ok(None);
         };
         if Instant::now() >= deadline {
-            self.cool_down(target);
+            self.cool_down(key, target);
             return Ok(None);
         }
         let sent = timeout_at(
@@ -175,40 +194,88 @@ impl WebSocketRoute {
         .map_err(timed_out)
         .and_then(|result| result.map_err(ws_error));
         if sent.is_err() || Instant::now() >= deadline {
-            self.cool_down(target);
+            self.cool_down(key, target);
             return Err(sent.err().unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
         Ok(Some(OpenWebSocket {
             socket,
+            destination: target.clone(),
             kind: target.kind,
+            buffered: Vec::new(),
         }))
     }
 
-    fn candidates<'a>(&self, destinations: &'a [Destination]) -> Vec<&'a Destination> {
-        let mut cooldowns = self.cooldowns.lock().expect("WebSocket route state");
+    fn candidates<'a>(
+        &self,
+        key: Option<DataCenter>,
+        destinations: &'a [Destination],
+    ) -> Vec<&'a Destination> {
+        let mut state = self.state.lock().expect("WebSocket route state");
+        let health = state.entry(key).or_default();
         let now = Instant::now();
-        cooldowns.retain(|_, cooldown| now < *cooldown);
-        destinations
+        health.cooldowns.retain(|_, cooldown| now < *cooldown);
+        let mut healthy: Vec<_> = destinations
             .iter()
-            .filter(|target| !cooldowns.contains_key(*target))
-            .take(MAX_ROUTE_ATTEMPTS)
-            .collect()
+            .filter(|target| !health.cooldowns.contains_key(*target))
+            .collect();
+        if let Some(preferred) = &health.preferred
+            && let Some(index) = healthy.iter().position(|target| *target == preferred)
+        {
+            healthy[..=index].rotate_right(1);
+        }
+        healthy.truncate(MAX_ROUTE_ATTEMPTS);
+        healthy
     }
 
-    fn cool_down(&self, destination: &Destination) {
-        self.cooldowns
-            .lock()
-            .expect("WebSocket route state")
+    fn cool_down(&self, key: Option<DataCenter>, destination: &Destination) {
+        let mut state = self.state.lock().expect("WebSocket route state");
+        let health = state.entry(key).or_default();
+        health
+            .cooldowns
             .insert(destination.clone(), Instant::now() + COOLDOWN);
+        if health.preferred.as_ref() == Some(destination) {
+            health.preferred = None;
+        }
+    }
+
+    fn confirm(&self, key: DataCenter, destination: &Destination) {
+        let mut state = self.state.lock().expect("WebSocket route state");
+        let health = state.entry(Some(key)).or_default();
+        health.cooldowns.remove(destination);
+        health.preferred = Some(destination.clone());
+    }
+
+    pub(crate) async fn relay(
+        &self,
+        key: Option<DataCenter>,
+        opened: OpenWebSocket,
+        client: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        ciphers: [Cipher; 4],
+        packets: Packets,
+        stats: &ProxyStats,
+    ) -> io::Result<()> {
+        let OpenWebSocket {
+            socket,
+            destination,
+            buffered,
+            ..
+        } = opened;
+        let feedback = key.map(|key| RouteFeedback {
+            route: self,
+            key,
+            destination: &destination,
+        });
+        transfer(socket, client, ciphers, packets, stats, feedback, buffered).await
     }
 
     async fn race<'a>(
         &self,
+        key: Option<DataCenter>,
         destinations: &'a [Destination],
         deadline: Instant,
     ) -> Option<(&'a Destination, Socket)> {
         let attempts: Vec<_> = self
-            .candidates(destinations)
+            .candidates(key, destinations)
             .into_iter()
             .map(|target| (target, Arc::new(AtomicBool::new(false))))
             .collect();
@@ -219,7 +286,7 @@ impl WebSocketRoute {
         loop {
             if active.is_empty() {
                 let (target, connecting) = attempts.get(next)?;
-                active.push(self.attempt(target, Arc::clone(connecting)));
+                active.push(self.attempt(target, Arc::clone(connecting), key.is_some()));
                 next += 1;
                 hedge = Instant::now() + CONNECT_HEDGE;
             }
@@ -229,7 +296,7 @@ impl WebSocketRoute {
                 _ = sleep_until(deadline) => {
                     for (target, connecting) in &attempts {
                         if connecting.load(Ordering::Relaxed) {
-                            self.cool_down(target);
+                            self.cool_down(key, target);
                         }
                     }
                     return None;
@@ -237,12 +304,12 @@ impl WebSocketRoute {
                 Some((target, result)) = active.next() => {
                     match result {
                         Ok(socket) => return Some((target, socket)),
-                        Err(_) => self.cool_down(target),
+                        Err(_) => self.cool_down(key, target),
                     }
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
                     let (target, connecting) = &attempts[next];
-                    active.push(self.attempt(target, Arc::clone(connecting)));
+                    active.push(self.attempt(target, Arc::clone(connecting), key.is_some()));
                     next += 1;
                     hedge = Instant::now() + CONNECT_HEDGE;
                 }
@@ -254,15 +321,16 @@ impl WebSocketRoute {
         &self,
         target: &'a Destination,
         connecting: Arc<AtomicBool>,
+        streaming: bool,
     ) -> (&'a Destination, io::Result<Socket>) {
         let _slot = self.dial_slots.acquire().await.expect("route setup pool");
         connecting.store(true, Ordering::Relaxed);
-        let result = self.connect(target).await;
+        let result = self.connect(target, streaming).await;
         connecting.store(false, Ordering::Relaxed);
         (target, result)
     }
 
-    async fn connect(&self, destination: &Destination) -> io::Result<Socket> {
+    async fn connect(&self, destination: &Destination, streaming: bool) -> io::Result<Socket> {
         let peer = self.connect_address(destination).await?;
         peer.set_nodelay(true)?;
         let origin = ServerName::try_from(destination.domain.clone()).map_err(invalid_name)?;
@@ -300,7 +368,7 @@ impl WebSocketRoute {
             .max_frame_size(Some(max_message))
             .max_message_size(Some(max_message));
         let (socket, response) =
-            client_async_with_config(request, HeaderBound::new(secured), Some(limits))
+            client_async_with_config(request, HeaderBound::new(secured, streaming), Some(limits))
                 .await
                 .map_err(ws_error)?;
         let mut protocols = response.headers().get_all(SEC_WEBSOCKET_PROTOCOL).iter();
@@ -452,9 +520,120 @@ impl ServerCertVerifier for OriginVerifier {
     }
 }
 
-pub(crate) async fn relay(
+struct RouteFeedback<'a> {
+    route: &'a WebSocketRoute,
+    key: DataCenter,
+    destination: &'a Destination,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstReply {
+    WaitingForRequest,
+    WaitingForReply(Instant),
+    Confirmed,
+}
+
+async fn first_reply_deadline(
+    enabled: bool,
+    mut first_reply: watch::Receiver<FirstReply>,
+) -> io::Result<()> {
+    if enabled {
+        loop {
+            let current = *first_reply.borrow_and_update();
+            match current {
+                FirstReply::WaitingForRequest => {
+                    if first_reply.changed().await.is_err() {
+                        break;
+                    }
+                }
+                FirstReply::WaitingForReply(deadline) => tokio::select! {
+                    biased;
+                    _ = sleep_until(deadline) => return Err(io::ErrorKind::TimedOut.into()),
+                    _ = first_reply.changed() => {}
+                },
+                FirstReply::Confirmed => break,
+            }
+        }
+    }
+    pending().await
+}
+
+async fn write_boundary(
+    enabled: bool,
+    write: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    if enabled {
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let result = timeout_at(deadline, write).await.map_err(timed_out)?;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        result
+    } else {
+        write.await
+    }
+}
+
+enum UpstreamWriter<'a> {
+    Desktop(SplitSink<&'a mut Socket, Message>),
+    Android(WriteHalf<&'a mut Wire>),
+}
+
+impl UpstreamWriter<'_> {
+    async fn binary(&mut self, data: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Desktop(socket) => socket
+                .send(Message::Binary(data.into()))
+                .await
+                .map_err(ws_error),
+            Self::Android(socket) => android::send(socket, 2, data).await,
+        }
+    }
+
+    async fn control(&mut self, opcode: u8, data: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Desktop(_) => Ok(()), // Tungstenite handles control frames.
+            Self::Android(socket) => android::send(socket, opcode, data).await,
+        }
+    }
+}
+
+enum UpstreamReader<'a> {
+    Desktop(SplitStream<&'a mut Socket>),
+    Android(android::Frames<ReadHalf<&'a mut Wire>>),
+}
+
+enum Receive<'a> {
+    Streamed(&'a [u8]),
+    Buffered(Message),
+    Ping(Vec<u8>),
+    Pong,
+    Close(Vec<u8>),
+    Eof,
+}
+
+impl UpstreamReader<'_> {
+    async fn next<'a>(&mut self, buffer: &'a mut [u8]) -> io::Result<Receive<'a>> {
+        match self {
+            Self::Desktop(socket) => {
+                Ok(match socket.next().await.transpose().map_err(ws_error)? {
+                    Some(message) => Receive::Buffered(message),
+                    None => Receive::Eof,
+                })
+            }
+            Self::Android(socket) => Ok(match socket.next(buffer).await? {
+                android::Frame::Data(count) => Receive::Streamed(&buffer[..count]),
+                android::Frame::Ping(payload) => Receive::Ping(payload),
+                android::Frame::Pong => Receive::Pong,
+                android::Frame::Close(payload) => Receive::Close(payload),
+            }),
+        }
+    }
+}
+
+async fn transfer(
+    socket: Socket,
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    socket: &mut Socket,
     [
         mut client_read,
         mut relay_write,
@@ -463,71 +642,193 @@ pub(crate) async fn relay(
     ]: [Cipher; 4],
     mut packets: Packets,
     stats: &ProxyStats,
+    feedback: Option<RouteFeedback<'_>>,
+    buffered: Vec<Vec<u8>>,
 ) -> io::Result<()> {
     let (mut client_source, mut client_destination) = tokio::io::split(client);
-    let result = {
-        let (mut to_relay, mut from_relay) = socket.split();
+    let android = feedback.is_some();
+    let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
+    let activity = Mutex::new(Instant::now());
+    let mark_activity = || {
+        if android {
+            *activity.lock().expect("WebSocket activity") = Instant::now();
+        }
+    };
+    let mut socket = Some(socket);
+    let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
+    let (result, upstream_ended) = {
+        let (to_relay, mut from_relay) = if let Some(wire) = &mut wire {
+            let (read, write) = tokio::io::split(wire);
+            let limit = feedback
+                .as_ref()
+                .expect("Android feedback")
+                .destination
+                .max_message();
+            (
+                UpstreamWriter::Android(write),
+                UpstreamReader::Android(android::Frames::new(read, limit)),
+            )
+        } else {
+            let (write, read) = socket.as_mut().expect("selected WebSocket").split();
+            (
+                UpstreamWriter::Desktop(write),
+                UpstreamReader::Desktop(read),
+            )
+        };
+        let to_relay = tokio::sync::Mutex::new(to_relay);
+        let write_binary = |packet: Vec<u8>| async {
+            let written = packet.len();
+            write_boundary(android, async {
+                to_relay.lock().await.binary(packet).await
+            })
+            .await?;
+            mark_activity();
+            stats.add_upload(written);
+            Ok::<_, io::Error>(())
+        };
         let uplink = async {
             let mut buffer = vec![0; COPY_BUFFER_SIZE];
+            let mut buffered = buffered.into_iter();
             loop {
-                let received = client_source.read(&mut buffer).await?;
-                if received == 0 {
+                let bytes = if let Some(chunk) = buffered.next() {
+                    buffer[..chunk.len()].copy_from_slice(&chunk);
+                    chunk.len()
+                } else {
+                    client_source.read(&mut buffer).await?
+                };
+                if bytes == 0 {
                     let mut tail = packets.take();
                     if !tail.is_empty() {
                         relay_write.apply_keystream(&mut tail);
-                        let written = tail.len();
-                        to_relay
-                            .send(Message::Binary(tail.into()))
-                            .await
-                            .map_err(ws_error)?;
-                        stats.add_upload(written);
+                        write_binary(tail).await?;
                     }
                     return Ok(());
                 }
-                let payload = &mut buffer[..received];
+                let payload = &mut buffer[..bytes];
                 client_read.apply_keystream(payload);
                 for mut packet in packets.push(payload) {
                     relay_write.apply_keystream(&mut packet);
-                    let written = packet.len();
-                    to_relay
-                        .send(Message::Binary(packet.into()))
-                        .await
-                        .map_err(ws_error)?;
-                    stats.add_upload(written);
+                    write_binary(packet).await?;
+                    if android && packets.completed_packet() {
+                        reply.send_if_modified(|phase| {
+                            if *phase == FirstReply::WaitingForRequest {
+                                *phase = FirstReply::WaitingForReply(
+                                    Instant::now() + FIRST_REPLY_TIMEOUT,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
                 }
             }
         };
         let downlink = async {
-            while let Some(message) = from_relay.next().await {
-                match message.map_err(ws_error)? {
-                    Message::Binary(bytes) => {
-                        for segment in bytes.chunks(COPY_BUFFER_SIZE) {
-                            let mut payload = segment.to_vec();
-                            relay_read.apply_keystream(&mut payload);
-                            client_write.apply_keystream(&mut payload);
-                            client_destination.write_all(&payload).await?;
-                            client_destination.flush().await?;
-                            stats.add_download(payload.len());
-                        }
+            let mut input = if android {
+                vec![0; COPY_BUFFER_SIZE]
+            } else {
+                Vec::new()
+            };
+            loop {
+                let message = from_relay.next(&mut input).await?;
+                mark_activity();
+                let bytes: &[u8] = match message {
+                    Receive::Streamed(data) => data,
+                    Receive::Buffered(Message::Binary(ref data)) => data,
+                    Receive::Ping(data) => {
+                        write_boundary(true, async {
+                            to_relay.lock().await.control(10, data).await
+                        })
+                        .await?;
+                        mark_activity();
+                        continue;
                     }
-                    Message::Close(_) => return Ok(()),
-                    Message::Text(_) => {
+                    Receive::Close(data) => {
+                        let _ = timeout(CLOSE_TIMEOUT, async {
+                            to_relay.lock().await.control(8, data).await
+                        })
+                        .await;
+                        return Ok(());
+                    }
+                    Receive::Buffered(Message::Close(_)) | Receive::Eof => return Ok(()),
+                    Receive::Buffered(Message::Text(_)) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "unexpected WebSocket text",
                         ));
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if !bytes.is_empty()
+                    && matches!(*reply.borrow(), FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
+                {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if let Some(feedback) = &feedback
+                    && !bytes.is_empty()
+                    && reply.send_if_modified(|phase| {
+                        if *phase == FirstReply::Confirmed {
+                            false
+                        } else {
+                            *phase = FirstReply::Confirmed;
+                            true
+                        }
+                    })
+                {
+                    feedback.route.confirm(feedback.key, feedback.destination);
+                }
+                for segment in bytes.chunks(COPY_BUFFER_SIZE) {
+                    let mut payload = segment.to_vec();
+                    relay_read.apply_keystream(&mut payload);
+                    client_write.apply_keystream(&mut payload);
+                    write_boundary(android, async {
+                        client_destination.write_all(&payload).await?;
+                        client_destination.flush().await
+                    })
+                    .await?;
+                    stats.add_download(payload.len());
                 }
             }
-            Ok(())
+        };
+        let keepalive = async {
+            if !android {
+                return pending().await;
+            }
+            loop {
+                let next_ping = *activity.lock().expect("WebSocket activity") + KEEPALIVE_INTERVAL;
+                sleep_until(next_ping).await;
+                let should_ping = Instant::now()
+                    >= *activity.lock().expect("WebSocket activity") + KEEPALIVE_INTERVAL;
+                if should_ping {
+                    write_boundary(true, async {
+                        to_relay.lock().await.control(9, Vec::new()).await
+                    })
+                    .await?;
+                    mark_activity();
+                }
+            }
         };
         tokio::select! {
-            result = uplink => result,
-            result = downlink => result,
+            result = first_reply_deadline(android, replies) => (result, true),
+            result = downlink => (result, true),
+            result = uplink => (result, false),
+            result = keepalive => (result, true),
         }
     };
-    let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+    let phase = *reply.borrow();
+    if let Some(feedback) = feedback
+        && phase != FirstReply::Confirmed
+        && (upstream_ended || matches!(phase, FirstReply::WaitingForReply(_)))
+    {
+        feedback
+            .route
+            .cool_down(Some(feedback.key), feedback.destination);
+        stats.record_upstream_failure();
+    }
+    if let Some(mut socket) = socket {
+        let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+    }
     result
 }
 
@@ -544,14 +845,18 @@ pub(crate) struct HeaderBound<S> {
     stream: S,
     remaining: Option<usize>,
     marker: u32,
+    defer_body: bool,
+    deferred: std::io::Cursor<Vec<u8>>,
 }
 
 impl<S> HeaderBound<S> {
-    fn new(stream: S) -> Self {
+    fn new(stream: S, defer_body: bool) -> Self {
         Self {
             stream,
             remaining: Some(MAX_HEADERS),
             marker: 0,
+            defer_body,
+            deferred: std::io::Cursor::default(),
         }
     }
 }
@@ -563,6 +868,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for HeaderBound<S> {
         destination: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let Some(remaining) = self.remaining else {
+            let position = self.deferred.position() as usize;
+            let trailing = &self.deferred.get_ref()[position..];
+            if !trailing.is_empty() {
+                let count = destination.remaining().min(trailing.len());
+                destination.put_slice(&trailing[..count]);
+                self.deferred.set_position((position + count) as u64);
+                return Poll::Ready(Ok(()));
+            }
             return Pin::new(&mut self.stream).poll_read(cx, destination);
         };
         if destination.remaining() == 0 {
@@ -581,10 +894,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for HeaderBound<S> {
             Poll::Ready(Ok(())) => {
                 let bytes = input.filled();
                 self.remaining = Some(remaining - bytes.len());
-                for &byte in bytes {
+                for (offset, &byte) in bytes.iter().enumerate() {
                     self.marker = (self.marker << 8) | u32::from(byte);
                     if self.marker == 0x0d0a0d0a {
                         self.remaining = None;
+                        if self.defer_body {
+                            // The HTTP parser receives only the upgrade. Preserve any
+                            // coalesced WebSocket bytes for the streaming frame reader.
+                            let (header, body) = bytes.split_at(offset + 1);
+                            self.deferred.get_mut().extend_from_slice(body);
+                            destination.put_slice(header);
+                            return Poll::Ready(Ok(()));
+                        }
                         break;
                     }
                 }
@@ -627,6 +948,8 @@ mod tests {
         tungstenite::handshake::server::{Request, Response},
     };
 
+    type TestSocket = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
     #[tokio::test]
     async fn caps_upgrade_headers_and_removes_cap_after_the_delimiter() {
         let (mut output, input) = tokio::io::duplex(MAX_HEADERS + 32);
@@ -634,14 +957,14 @@ mod tests {
             .write_all(&vec![b'a'; MAX_HEADERS + 1])
             .await
             .unwrap();
-        let err = HeaderBound::new(input)
+        let err = HeaderBound::new(input, false)
             .read_to_end(&mut Vec::new())
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let (mut output, input) = tokio::io::duplex(MAX_HEADERS + 32);
-        let mut bounded = HeaderBound::new(input);
+        let mut bounded = HeaderBound::new(input, false);
         output
             .write_all(b"HTTP/1.1 101 WebSocket\r\n")
             .await
@@ -662,13 +985,13 @@ mod tests {
 
     // Tungstenite's handshake callback fixes the error type to a full HTTP response.
     #[allow(clippy::result_large_err)]
-    async fn serve_binary_upgrade(
+    pub(super) async fn serve_test_socket(
         extension: bool,
         expected_sni: &'static str,
     ) -> (
         Destination,
         RootCertStore,
-        tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+        tokio::task::JoinHandle<io::Result<TestSocket>>,
     ) {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["kws2.web.telegram.org".into()]).unwrap();
@@ -693,7 +1016,7 @@ mod tests {
             let (socket, _) = relay.accept().await.unwrap();
             let tls = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
             assert_eq!(tls.get_ref().1.server_name(), Some(expected_sni));
-            let mut session =
+            let session =
                 accept_hdr_async(tls, move |request: &Request, mut response: Response| {
                     assert_eq!(request.uri().path(), "/apiws");
                     assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], "binary");
@@ -710,6 +1033,26 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            Ok(session)
+        });
+        (
+            Destination::fixed("kws2.web.telegram.org", "/apiws", address, None),
+            roots,
+            serving,
+        )
+    }
+
+    async fn serve_binary_upgrade(
+        extension: bool,
+        expected_sni: &'static str,
+    ) -> (
+        Destination,
+        RootCertStore,
+        tokio::task::JoinHandle<io::Result<Vec<u8>>>,
+    ) {
+        let (destination, roots, serving) = serve_test_socket(extension, expected_sni).await;
+        let reading = tokio::spawn(async move {
+            let mut session = serving.await.unwrap()?;
             let message = session
                 .next()
                 .await
@@ -717,11 +1060,7 @@ mod tests {
                 .map_err(ws_error)?;
             Ok(message.into_data().to_vec())
         });
-        (
-            Destination::fixed("kws2.web.telegram.org", "/apiws", address, None),
-            roots,
-            serving,
-        )
+        (destination, roots, reading)
     }
 
     #[tokio::test]
@@ -732,7 +1071,7 @@ mod tests {
             let transport = WebSocketRoute::with_roots(roots);
             let init = [0x5a; INIT_LEN];
             let session = transport
-                .open(&[destination], &init)
+                .open(None, &[destination], &init)
                 .await
                 .unwrap()
                 .unwrap();
@@ -752,7 +1091,7 @@ mod tests {
             let transport = WebSocketRoute::with_roots(roots);
             assert!(
                 transport
-                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .open(None, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -771,7 +1110,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .open(None, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -791,7 +1130,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .open(None, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_some()
@@ -805,7 +1144,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(&[destination], &[0x5a; INIT_LEN])
+                    .open(None, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -846,7 +1185,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(&[slow, ready], &[0x5a; INIT_LEN])
+                    .open(None, &[slow, ready], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_some()
@@ -880,7 +1219,7 @@ mod tests {
             let dialer = WebSocketRoute::telegram();
             let _retained = dialer.dial_slots.acquire_many(7).await.unwrap();
             let (outcome, ()) = tokio::join!(
-                dialer.race(&routes, Instant::now() + Duration::from_millis(650)),
+                dialer.race(None, &routes, Instant::now() + Duration::from_millis(650)),
                 async {
                     let (mut socket, _) = stalled.accept().await.unwrap();
                     assert_eq!(socket.read_u8().await.unwrap(), 0x16);
@@ -891,7 +1230,7 @@ mod tests {
                 }
             );
             assert!(outcome.is_none());
-            assert_eq!(dialer.candidates(&routes), vec![&routes[1]]);
+            assert_eq!(dialer.candidates(None, &routes), vec![&routes[1]]);
         })
         .await
         .unwrap();

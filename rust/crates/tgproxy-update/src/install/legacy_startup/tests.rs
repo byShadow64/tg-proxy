@@ -61,11 +61,17 @@ fn now() -> OffsetDateTime {
 }
 
 fn synthetic_release(executable: &[u8]) -> VerifiedManifest {
+    let (manifest, public) =
+        signed_test_manifest(executable, "2026-10-24T11:00:00Z", "2026-10-25T11:00:00Z");
+    verify_manifest(&manifest, &[("test-native-updater", &public)], now()).unwrap()
+}
+
+fn signed_test_manifest(executable: &[u8], published: &str, expires: &str) -> (Vec<u8>, String) {
     let material = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(material.as_ref()).unwrap();
     let public = STANDARD.encode(key.public_key().as_ref());
     let mut envelope = json!({"schema":1,"key_id":"test-native-updater","payload":{
-        "version":"1.15.7","published_at":"2026-10-24T11:00:00Z","expires_at":"2026-10-25T11:00:00Z",
+        "version":"1.15.7","published_at":published,"expires_at":expires,
         "notes":"isolated compatibility probe","page_url":"https://example.invalid/",
         "assets":[{"name":"TgWsProxy_windows.exe","url":"https://example.invalid/test-fixture.exe",
             "size":executable.len(),"sha256":hex(&Sha256::digest(executable))}]
@@ -73,12 +79,7 @@ fn synthetic_release(executable: &[u8]) -> VerifiedManifest {
     envelope.sort_all_objects();
     envelope["signature"] =
         json!(STANDARD.encode(key.sign(&serde_json::to_vec(&envelope).unwrap()).as_ref()));
-    verify_manifest(
-        &serde_json::to_vec(&envelope).unwrap(),
-        &[("test-native-updater", &public)],
-        now(),
-    )
-    .unwrap()
+    (serde_json::to_vec(&envelope).unwrap(), public)
 }
 
 struct Sandbox(PathBuf);
@@ -142,6 +143,119 @@ impl Drop for Previous {
         }
         let _ = self.0.wait();
     }
+}
+
+#[cfg(feature = "updater-cli")]
+#[test]
+#[ignore = "requires TGPROXY_TEST_PYTHON_BASE for genuine frozen-handoff process identities"]
+fn staged_native_helper_validates_the_signature_and_cancels_before_replacement() {
+    let python = PathBuf::from(std::env::var_os("TGPROXY_TEST_PYTHON_BASE").unwrap());
+    let sandbox = Sandbox::new();
+    let target = sandbox.0.join("renamed update probe.exe");
+    let stage = sandbox
+        .0
+        .join(".tgproxy-update-0123456789abcdef0123456789abcdef");
+    fs::create_dir(&stage).unwrap();
+    let helper = stage.join("helper.exe");
+    fs::copy(&python, &target).unwrap();
+    fs::copy(&python, &helper).unwrap();
+    let mut path = OsString::from(python.parent().unwrap());
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let spawn = |executable: &Path| {
+        Previous(
+            Command::new(executable)
+                .args(["-c", "import time; time.sleep(20)"])
+                .env("PYTHONHOME", python.parent().unwrap())
+                .env("PATH", &path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let old_child = spawn(&target);
+    let helper_child = spawn(&helper);
+    let payload = b"synthetic verified candidate";
+    let lock = sandbox.0.join(".tgproxy-update.lock");
+    let original = fs::read(&target).unwrap();
+    let token = nonce::<32>().unwrap();
+    let current = OffsetDateTime::now_utc();
+    let stamp = |date: OffsetDateTime| {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            date.year(),
+            date.month() as u8,
+            date.day(),
+            date.hour(),
+            date.minute(),
+            date.second()
+        )
+    };
+    let (manifest, public) = signed_test_manifest(
+        payload,
+        &stamp(current - time::Duration::minutes(1)),
+        &stamp(current + time::Duration::hours(1)),
+    );
+    let plan = stage.join("plan.json");
+    let release = stage.join("release.json");
+    let write = |path: &Path, record: serde_json::Value| {
+        fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap()
+    };
+    write(
+        &plan,
+        json!({"schema":1,"token":token,"target":target.file_name().unwrap().to_str().unwrap(),
+        "created":current.unix_timestamp(),"old_digest":hex(&Sha256::digest(&original)),
+        "new_digest":hex(&Sha256::digest(payload)),"size":payload.len(),
+        "old_process":native::Process::open(old_child.0.id()).unwrap().identity,"arguments":[]}),
+    );
+    write(
+        &lock,
+        json!({"token":token,"stage":stage.file_name().unwrap().to_str().unwrap(),
+        "owner":native::Process::open(helper_child.0.id()).unwrap().identity}),
+    );
+    fs::write(stage.join("payload.exe"), payload).unwrap();
+    fs::write(&release, b"invalid").unwrap();
+    let keys = [("test-native-updater", public.as_str())];
+    assert!(install_staged_update(&plan, &token, &keys, "1.15.6").is_err());
+    assert!(!stage.join("state.json").exists());
+    fs::write(&release, manifest).unwrap();
+    let cancel_stage = stage.clone();
+    let cancel = thread::spawn(move || {
+        let deadline = Instant::now() + TEST_WAIT;
+        let state = cancel_stage.join("state.json");
+        while !state.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "native installer did not become ready"
+            );
+            thread::sleep(POLL);
+        }
+        let state: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+        assert_eq!(state["stage"], "ready");
+        fs::write(cancel_stage.join("cancel"), []).unwrap();
+    });
+    let result = install_staged_update(&plan, &token, &keys, "1.15.6");
+    cancel.join().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read(&target).unwrap(), original);
+    assert_eq!(fs::read(stage.join("original.exe")).unwrap(), original);
+    assert!(!stage.join("previous.exe").exists());
+    drop((old_child, helper_child));
+    for name in [
+        "helper.exe",
+        "payload.exe",
+        "original.exe",
+        "release.json",
+        "plan.json",
+        "state.json",
+        "cancel",
+    ] {
+        fs::remove_file(stage.join(name)).unwrap();
+    }
+    fs::remove_dir(stage).unwrap();
+    fs::remove_file(lock).unwrap();
 }
 
 #[test]

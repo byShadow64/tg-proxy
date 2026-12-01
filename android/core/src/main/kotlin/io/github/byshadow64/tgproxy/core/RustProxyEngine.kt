@@ -3,13 +3,16 @@ package io.github.byshadow64.tgproxy.core
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
 
-/** Experimental native engine. The Android service owns its lifetime and UI. */
+/** Native engine for direct Telegram routes. The Android service owns its lifetime. */
 class RustProxyEngine(
     private val config: EngineConfig,
     private val listener: (EngineEvent) -> Unit = {},
 ) : ProxyEngineController {
     @Volatile private var generation = 0L
     private var last = EngineStats()
+    private var denied = 0L
+    private var invalidHandshakes = 0L
+    private var upstreamFailures = 0L
 
     @Synchronized override fun start() {
         if (generation != 0L) throw EngineException(EngineFailureCode.ALREADY_RUNNING)
@@ -37,6 +40,9 @@ class RustProxyEngine(
         })
         generation = started
         last = EngineStats(state = EngineState.RUNNING, port = config.port)
+        denied = 0L
+        invalidHandshakes = 0L
+        upstreamFailures = 0L
         try {
             thread(name = "tgproxy-rust-events", isDaemon = true) { observeActivity(started) }
         } catch (_: Exception) {
@@ -68,7 +74,7 @@ class RustProxyEngine(
         if (current == 0L) return last.asStopped()
         val active = RustProxyBridge.nativeMetric(current, RustProxyBridge.ACTIVE)
         if (active < 0L) return last.asStopped()
-        last = EngineStats(
+        val next = EngineStats(
             state = EngineState.RUNNING,
             port = config.port,
             activeConnections = active.toInt(),
@@ -78,10 +84,22 @@ class RustProxyEngine(
             directConnections = metric(current, RustProxyBridge.TELEGRAM_CONNECTIONS),
             relayConnections = metric(current, RustProxyBridge.RELAY_CONNECTIONS),
         )
+        val previous = last
+        last = next
+        if (next.directConnections > previous.directConnections) emit(EventCode.ROUTE_CONNECTED, route = RouteKind.DIRECT_WSS)
+        if (next.relayConnections > previous.relayConnections) emit(EventCode.ROUTE_CONNECTED, route = RouteKind.RELAY_WSS)
+        denied = reportIncreased(denied, metric(current, RustProxyBridge.DENIED), EventCode.CONNECTION_LIMIT)
+        invalidHandshakes = reportIncreased(invalidHandshakes, metric(current, RustProxyBridge.INVALID_HANDSHAKES), EventCode.INVALID_HANDSHAKE)
+        upstreamFailures = reportIncreased(upstreamFailures, metric(current, RustProxyBridge.UPSTREAM_FAILURES), EventCode.UPSTREAM_UNAVAILABLE)
         return last
     }
 
     private fun metric(current: Long, field: Int) = RustProxyBridge.nativeMetric(current, field).coerceAtLeast(0L)
+
+    private fun reportIncreased(previous: Long, current: Long, code: EventCode): Long {
+        if (current > previous) emit(code)
+        return current
+    }
 
     private fun observeActivity(current: Long) {
         var known = 0
@@ -93,11 +111,15 @@ class RustProxyEngine(
         }
     }
 
-    private fun emit(code: EventCode, active: Int = 0) {
-        try { listener(EngineEvent(code, active)) } catch (_: Exception) { /* Observers cannot affect the listener. */ }
+    private fun emit(code: EventCode, active: Int = 0, route: RouteKind? = null) {
+        try { listener(EngineEvent(code, active, route = route)) } catch (_: Exception) { /* Observers cannot affect the listener. */ }
     }
 
     private fun EngineStats.asStopped() = copy(state = EngineState.STOPPED, port = 0, activeConnections = 0)
+
+    companion object {
+        fun isAvailable(): Boolean = RustProxyBridge.isAvailable()
+    }
 }
 
 private object RustProxyBridge {
@@ -107,11 +129,21 @@ private object RustProxyBridge {
     const val BYTES_DOWN = 3
     const val TELEGRAM_CONNECTIONS = 4
     const val RELAY_CONNECTIONS = 5
+    const val DENIED = 6
+    const val INVALID_HANDSHAKES = 7
+    const val UPSTREAM_FAILURES = 8
 
-    private val compatible by lazy {
-        System.loadLibrary("tgproxy_android")
-        nativeAbiVersion() == 1
+    private val compatible: Boolean by lazy {
+        try {
+            System.loadLibrary("tgproxy_android")
+            nativeAbiVersion() == 2
+        } catch (_: LinkageError) {
+            // Older/32-bit devices retain the Kotlin engine without a native library.
+            false
+        }
     }
+
+    fun isAvailable(): Boolean = compatible
 
     fun ensureLoaded() {
         if (!compatible) throw EngineException(EngineFailureCode.RUST_UNAVAILABLE)

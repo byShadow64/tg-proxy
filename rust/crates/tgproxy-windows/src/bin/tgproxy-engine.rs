@@ -35,6 +35,8 @@ mod control {
         telegram_websocket: bool,
         #[serde(default)]
         worker_domains: Vec<String>,
+        #[serde(default)]
+        test_data_centers: bool,
         fake_tls_domain: Option<String>,
         client_executable: Option<PathBuf>,
     }
@@ -125,7 +127,8 @@ mod control {
                            "accepted":stats.accepted,"active":stats.active,"denied":stats.denied,
                            "invalid_handshakes":stats.invalid_handshakes,
                            "upstream_failures":stats.upstream_failures,
-                           "bytes_up":stats.bytes_up,"bytes_down":stats.bytes_down})
+                           "bytes_up":stats.bytes_up,"bytes_down":stats.bytes_down,
+                           "tcp_connections":stats.tcp_connections})
                 }
             };
             emit(output, answer).map_err(|_| "output_failed")?;
@@ -136,7 +139,9 @@ mod control {
         if value.schema != SCHEMA {
             return Err(());
         }
-        let mut config = ProxyConfig::telegram_direct(value.bind, *value.secret).map_err(|_| ())?;
+        let mut config = ProxyConfig::telegram_direct(value.bind, *value.secret)
+            .map_err(|_| ())?
+            .with_test_data_centers(value.test_data_centers);
         if value.telegram_websocket {
             config = config.with_telegram_websocket();
         }

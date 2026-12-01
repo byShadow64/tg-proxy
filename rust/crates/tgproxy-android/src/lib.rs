@@ -1,4 +1,4 @@
-//! JNI entry points for the opt-in Android runtime and its instrumentation probe.
+//! JNI entry points for the Android runtime and its instrumentation probe.
 
 use std::ffi::c_void;
 use std::io;
@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tgproxy_core::{ProxyConfig, ProxyServer, ProxyStats};
 use tokio::runtime::{Builder, Handle};
@@ -18,6 +19,7 @@ const ALREADY_RUNNING: i32 = -2;
 const INVALID_CONFIGURATION: i32 = -3;
 const PORT_UNAVAILABLE: i32 = -4;
 const PROBE: i64 = 0;
+const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 struct RunningProxy {
     generation: i64,
@@ -65,6 +67,9 @@ fn bind(config: ProxyConfig, generation: i64) -> Result<(u16, RunningProxy), i32
                 runtime.block_on(server.run_with_network_changes(receiver, network_changes))
             }));
             finished.send_replace(true);
+            // Listener and session teardown is complete. System DNS calls may outlast
+            // their cancelled tasks, so they cannot keep the foreground service waiting.
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_GRACE);
             result.unwrap_or_else(|_| Err(io::Error::other("proxy worker stopped")))
         })
         .map_err(|_| FAILED)?;
@@ -118,6 +123,9 @@ fn metric(generation: i64, field: i32) -> i64 {
             5 => stats
                 .relay_connections
                 .saturating_add(stats.worker_connections),
+            6 => stats.denied,
+            7 => stats.invalid_handshakes,
+            8 => stats.upstream_failures,
             _ => return i64::from(FAILED),
         };
         i64::try_from(value).unwrap_or(i64::MAX)
@@ -218,7 +226,7 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     _env: *mut c_void,
     _bridge: *mut c_void,
 ) -> i32 {
-    1
+    2
 }
 
 #[unsafe(no_mangle)]

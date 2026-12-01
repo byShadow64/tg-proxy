@@ -8,9 +8,15 @@ import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.byshadow64.tgproxy.core.EngineConfig
+import io.github.byshadow64.tgproxy.core.EngineException
+import io.github.byshadow64.tgproxy.core.EngineFailureCode
+import io.github.byshadow64.tgproxy.core.RustProxyEngine
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -43,6 +49,7 @@ class DirectRuntimeInstrumentedTest {
         val rows = JSONArray()
         var restored = false
         var listenerClosed = false
+        var nativeService = false
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { it.stopService(Intent(it, ProxyService::class.java)) }
             waitUntil("DIRECT_STOP_BARRIER") { AppRuntime.state.value.hasSavedSettings && !AppRuntime.state.value.isSaving &&
@@ -53,6 +60,17 @@ class DirectRuntimeInstrumentedTest {
                 assertTrue("DIRECT_SAVED_HELPER_NOT_OFF", store.load()?.helperEnabled == false)
                 scenario.onActivity { ContextCompat.startForegroundService(it, Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START)) }
                 waitUntil("DIRECT_START_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                if (BuildConfig.RUST_PROXY) {
+                    val probePort = ServerSocket().use { socket ->
+                        socket.bind(InetSocketAddress("127.0.0.1", 0))
+                        socket.localPort
+                    }
+                    RustProxyEngine(EngineConfig(probePort, "17".repeat(16))).use { probe ->
+                        val busy = assertThrows(EngineException::class.java) { probe.start() }
+                        assertEquals(EngineFailureCode.ALREADY_RUNNING, busy.code)
+                    }
+                    nativeService = true
+                }
                 val attempts = if (InstrumentationRegistry.getArguments().getString("directDiagnosticReconnect") == "1") 2 else 1
                 val cases = if (InstrumentationRegistry.getArguments().getString("directAllDataCenters") == "1")
                     (1..5).flatMap { dc -> listOf(dc to false, dc to true) }
@@ -88,6 +106,7 @@ class DirectRuntimeInstrumentedTest {
                 assertTrue("DIRECT_RESTORE_CIPHER", prefs.edit().putString("encrypted_v1", cipher).commit())
                 restored = store.load()?.secretHex == before!!.secretHex
                 val result = JSONObject().put("actualProductionService", true).put("helperOff", true)
+                    .put("nativeService", nativeService)
                     .put("defaultAutomaticRoute", true).put("routeFactoryInjected", false).put("cases", rows)
                     .put("previousSettingsRestored", restored).put("stoppedListenerClosed", listenerClosed)
                     .put("accountOrCredentialsUsed", false)

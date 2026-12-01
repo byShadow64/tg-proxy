@@ -25,7 +25,7 @@ use crate::obfuscated::{self, Cipher, INIT_LEN};
 use crate::packets::{BufferBudget, Packets};
 use crate::routes::DirectRoutes;
 #[cfg(feature = "websocket")]
-use crate::websocket::{self, WebSocketKind, WebSocketRoute};
+use crate::websocket::{WebSocketKind, WebSocketRoute};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -143,6 +143,7 @@ impl ProxyConfig {
     pub fn with_android_websocket(mut self) -> Self {
         self.routes.enable_android();
         self.websocket.get_or_insert_with(WebSocketRoute::telegram);
+        self.packet_budget = Arc::new(BufferBudget::android());
         self
     }
 
@@ -249,6 +250,11 @@ impl ProxyStats {
     #[cfg(any(feature = "helper", feature = "websocket"))]
     pub(crate) fn add_download(&self, bytes: usize) {
         self.bytes_down.fetch_add(bytes as u64, Relaxed);
+    }
+
+    #[cfg(feature = "websocket")]
+    pub(crate) fn record_upstream_failure(&self) {
+        self.upstream_failures.fetch_add(1, Relaxed);
     }
 
     pub fn snapshot(&self) -> Statistics {
@@ -515,11 +521,34 @@ async fn relay_client(
     }
     #[cfg(feature = "websocket")]
     if let Some(websocket) = &config.websocket {
+        let key = config.routes.websocket_cache_key(handshake.data_center);
         let groups = config
             .routes
             .websocket_groups(handshake.data_center, websocket.rotation());
+        let mut buffered = Vec::new();
         for destinations in groups {
-            if let Some(mut opened) = websocket.open(&destinations, &relay).await? {
+            let opening = websocket.open(key, &destinations, &relay);
+            let selected = if key.is_some() {
+                tokio::pin!(opening);
+                let mut scratch = vec![0; COPY_BUFFER_SIZE];
+                loop {
+                    tokio::select! {
+                        biased;
+                        read = client.read(&mut scratch), if buffered.len() < 2 => {
+                            let read = read?;
+                            if read == 0 {
+                                return Ok(());
+                            }
+                            buffered.push(scratch[..read].to_vec());
+                        }
+                        selected = &mut opening => break selected?,
+                    }
+                }
+            } else {
+                opening.await?
+            };
+            if let Some(mut opened) = selected {
+                opened.buffered = buffered;
                 stats.websocket_connections.fetch_add(1, Relaxed);
                 match opened.kind {
                     WebSocketKind::Direct => {}
@@ -532,7 +561,8 @@ async fn relay_client(
                 }
                 let ciphers = handshake.ciphers(&config.secret, &relay);
                 let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
-                return websocket::relay(&mut client, &mut opened.socket, ciphers, packets, stats)
+                return websocket
+                    .relay(key, opened, &mut client, ciphers, packets, stats)
                     .await;
             }
         }

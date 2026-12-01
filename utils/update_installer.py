@@ -21,7 +21,8 @@ from pathlib import Path
 STAGING_PREFIX = ".tgproxy-update-"
 LOCK_NAME = ".tgproxy-update.lock"
 _FILES = frozenset({"plan.json", "state.json", "ack.json", "cancel",
-                    "helper.exe", "payload.exe", "previous.exe",
+                    "helper.exe", "payload.exe", "previous.exe", "release.json",
+                    "original.exe", "restore.exe",
                     "plan.json.tmp", "state.json.tmp", "ack.json.tmp"})
 _SHA256 = re.compile(r"(?:sha256:)?([0-9a-f]{64})", re.IGNORECASE)
 _STAGING = re.compile(r"\.tgproxy-update-[0-9a-f]{32}")
@@ -316,11 +317,42 @@ def _start_target(plan, *, rollback=False, launch=launch_executable):
     return process, identity, attempt
 
 
+def native_installer():
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return None
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle is None:
+        return None
+    executable = Path(bundle) / "tgproxy-native" / "tgproxy-updater.exe"
+    _ordinary(executable)
+    return executable if executable.is_file() else None
+
+
+def _apply_native(path, plan):
+    executable = native_installer()
+    if executable is None:
+        raise ValueError("The update helper has no native installer")
+    request = json.dumps({"plan": str(path), "token": plan["token"]}).encode("utf-8")
+    try:
+        code = subprocess.run(
+            [str(executable)], input=request, cwd=executable.parent,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=320,
+        ).returncode
+    except subprocess.TimeoutExpired as error:
+        _state(plan, "rollback_failed", error=type(error).__name__)
+        return 1
+    stage = {0: "complete", 1: "rolled_back", 2: "failed"}.get(code, "rollback_failed")
+    _state(plan, stage)
+    return int(code != 0)
+
+
 def run_update(path, token, *, launch=launch_executable, old_timeout=60, health_timeout=90):
     plan = load_plan(path, token)
     stage, target = plan["_stage"], plan["_target"]
     previous = stage / "previous.exe"
     replaced = False
+    delegated = False
     launched, launched_identity = None, None
     result = 1
     try:
@@ -334,6 +366,9 @@ def run_update(path, token, *, launch=launch_executable, old_timeout=60, health_
             raise UpdateBusyError("The installer no longer owns its lock")
         lock["owner"] = process_identity()
         write_json(stage.parent / LOCK_NAME, lock)
+        if (stage / "release.json").is_file():
+            delegated = True
+            return _apply_native(stage / "plan.json", plan)
         _state(plan, "ready")
         _wait_old(plan, old_timeout)
         # Recheck after waiting: another file cannot be substituted meanwhile.
@@ -348,7 +383,10 @@ def run_update(path, token, *, launch=launch_executable, old_timeout=60, health_
         _state(plan, "complete")
         result = 0
     except BaseException as exc:
-        if replaced or previous.exists():
+        if delegated:
+            # The Rust child exclusively owns the launched process and rollback.
+            _state(plan, "rollback_failed", error=type(exc).__name__)
+        elif replaced or previous.exists():
             try:
                 if launched is not None:
                     _stop_launched(launched, launched_identity, target)
@@ -381,9 +419,12 @@ def cleanup_update(path, token, *, timeout=30):
         if time.monotonic() >= deadline:
             return False
         time.sleep(.1)
-    if state.get("stage") == "rollback_failed":
+    phase = state.get("stage")
+    cancelled_before_replace = phase == "ready" and (stage / "cancel").is_file()
+    if not cancelled_before_replace and phase not in ("complete", "rolled_back", "cancelled", "failed"):
         return False  # Preserve the only good old executable for recovery.
-    if file_digest(plan["_target"]) not in (plan["old_digest"], plan["new_digest"]):
+    allowed = (plan["old_digest"],) if cancelled_before_replace else (plan["old_digest"], plan["new_digest"])
+    if file_digest(plan["_target"]) not in allowed:
         return False
     release_install_lock(plan)
     while True:

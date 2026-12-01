@@ -98,6 +98,11 @@ impl DirectRoutes {
     }
 
     #[cfg(feature = "websocket")]
+    pub(crate) fn websocket_cache_key(&self, dc: DataCenter) -> Option<DataCenter> {
+        (self.profile == RouteProfile::Android).then_some(dc)
+    }
+
+    #[cfg(feature = "websocket")]
     pub(crate) fn set_workers(&mut self, domains: &[String]) -> std::io::Result<()> {
         self.worker_domains = checked_hostnames(domains, 0)?;
         Ok(())

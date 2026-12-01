@@ -30,6 +30,8 @@ const LEGACY_FILES: &[&str] = &[
 
 mod legacy_startup;
 pub use legacy_startup::LegacyHandoff;
+#[cfg(feature = "updater-cli")]
+pub use legacy_startup::{StagedOutcome, install_staged_update};
 
 /// Same-volume staged update. Preparation does not replace the target.
 pub struct PreparedUpdate {
@@ -139,7 +141,7 @@ impl PreparedUpdate {
         startup: &mut impl UpdateStartup,
         now: OffsetDateTime,
     ) -> Result<ApplyReport, ApplyError> {
-        self.apply_with(startup, now, windows_rename::replace)
+        self.apply_with(startup, now, windows_rename::replace_with_retry)
     }
 
     fn apply_with(
@@ -476,13 +478,42 @@ fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
 #[allow(unsafe_code)]
 mod windows_rename {
     use std::{
-        io,
+        fs, io,
         os::windows::ffi::OsStrExt,
         path::Path,
         ptr::{null, null_mut},
+        thread,
+        time::{Duration, Instant},
     };
 
     use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+    pub(super) fn replace_with_retry(
+        target: &Path,
+        replacement: &Path,
+        previous: Option<&Path>,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match replace(target, replacement, previous) {
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                        && Instant::now() < deadline
+                        && fs::symlink_metadata(target)
+                            .is_ok_and(|info| super::ordinary(&info, false).is_ok())
+                        && fs::symlink_metadata(replacement)
+                            .is_ok_and(|info| super::ordinary(&info, false).is_ok())
+                        && previous.is_none_or(|path| {
+                            fs::symlink_metadata(path)
+                                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        }) =>
+                {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
 
     pub(super) fn replace(
         target: &Path,

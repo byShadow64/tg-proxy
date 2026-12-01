@@ -1,0 +1,348 @@
+use super::{tests::serve_test_socket, *};
+use crate::{Transport, packets::BufferBudget};
+use ctr::cipher::KeyIvInit;
+use tokio::time::advance;
+
+const KEY: DataCenter = DataCenter {
+    id: 2,
+    test: false,
+    media: false,
+};
+
+fn cipher() -> Cipher {
+    Cipher::new(&[5; 32].into(), &[6; 16].into())
+}
+
+fn encrypted_packet() -> Vec<u8> {
+    let mut request = vec![4, 0, 0, 0, 1, 2, 3, 4];
+    cipher().apply_keystream(&mut request);
+    request
+}
+
+#[tokio::test]
+async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application_bytes() {
+    timeout(Duration::from_secs(5), async {
+        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let routes = [
+            Destination::dns(
+                "kws2.example.org".into(),
+                "/apiws".into(),
+                WebSocketKind::Relay,
+            ),
+            active.clone(),
+        ];
+        let route = WebSocketRoute::with_roots(roots);
+        let opened = route
+            .open(Some(KEY), &[active], &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(128);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            Some(KEY),
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        let peer = async {
+            upstream.send(Message::Ping(vec![7].into())).await.unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap(),
+                Message::Pong(vec![7].into())
+            );
+            upstream
+                .send(Message::Binary(Vec::new().into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                route.candidates(Some(KEY), &routes),
+                vec![&routes[0], &routes[1]]
+            );
+
+            let request = encrypted_packet();
+            client.write_all(&request).await.unwrap();
+            assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
+            // Advertise a longer binary message, then supply just one byte.
+            upstream
+                .get_mut()
+                .write_all(&[0x82, 126, 0, 126, 42])
+                .await
+                .unwrap();
+            upstream.get_mut().flush().await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), 42);
+            assert_eq!(
+                route.candidates(Some(KEY), &routes),
+                vec![&routes[1], &routes[0]]
+            );
+            upstream.get_mut().write_all(&[43; 125]).await.unwrap();
+            upstream.get_mut().flush().await.unwrap();
+            let mut remainder = [0; 125];
+            client.read_exact(&mut remainder).await.unwrap();
+            assert_eq!(remainder, [43; 125]);
+            upstream.close(None).await.unwrap();
+            assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
+        };
+        let (result, ()) = tokio::join!(transfer, peer);
+        result.unwrap();
+        assert_eq!(stats.snapshot().bytes_up, 8);
+        assert_eq!(stats.snapshot().bytes_down, 126);
+        assert_eq!(stats.snapshot().upstream_failures, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
+    timeout(Duration::from_secs(5), async {
+        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback = Destination::fixed(
+            &active.domain,
+            &active.path,
+            unused.local_addr().unwrap(),
+            None,
+        );
+        let route = WebSocketRoute::with_roots(roots);
+        let routes = [active, fallback];
+        let opened = route
+            .open(Some(KEY), &routes, &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(128);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            Some(KEY),
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        let peer = async {
+            let request = encrypted_packet();
+            client.write_all(&request).await.unwrap();
+            assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
+            upstream.close(None).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(transfer, peer);
+        result.unwrap();
+        assert_eq!(route.candidates(Some(KEY), &routes), vec![&routes[1]]);
+        assert_eq!(stats.snapshot().upstream_failures, 1);
+        assert!(
+            timeout(Duration::from_millis(100), unused.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn streaming_parser_defers_coalesced_bytes_until_after_upgrade() {
+    let response = b"HTTP/1.1 101 WebSocket\r\n\r\n";
+    let raw = [response.as_slice(), &[0x82, 2, 17, 18]].concat();
+    let mut bounded = HeaderBound::new(raw.as_slice(), true);
+    let mut buffer = [0; 128];
+    let len = bounded.read(&mut buffer).await.unwrap();
+    assert_eq!(&buffer[..len], response);
+    let mut frames = android::Frames::new(bounded, 16);
+    assert!(matches!(
+        frames.next(&mut buffer).await.unwrap(),
+        android::Frame::Data(2)
+    ));
+    assert_eq!(&buffer[..2], &[17, 18]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
+    let wait = first_reply_deadline(true, replies);
+    tokio::pin!(wait);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    advance(Duration::from_secs(120)).await;
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    reply.send_replace(FirstReply::WaitingForReply(
+        Instant::now() + FIRST_REPLY_TIMEOUT,
+    ));
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    advance(FIRST_REPLY_TIMEOUT - Duration::from_secs(1)).await;
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    reply.send_replace(FirstReply::Confirmed);
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    advance(Duration::from_secs(120)).await;
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+
+    let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
+    let wait = first_reply_deadline(true, replies);
+    tokio::pin!(wait);
+    reply.send_replace(FirstReply::WaitingForReply(
+        Instant::now() + FIRST_REPLY_TIMEOUT,
+    ));
+    assert!(wait.as_mut().poll(&mut context).is_pending());
+    advance(FIRST_REPLY_TIMEOUT).await;
+    assert_eq!(wait.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_change() {
+    let routes = [
+        Destination::dns(
+            "kws2.web.telegram.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Direct,
+        ),
+        Destination::dns(
+            "kws2.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+    ];
+    let media = DataCenter { media: true, ..KEY };
+    let other = DataCenter { id: 3, ..KEY };
+    let planner = WebSocketRoute::telegram();
+    planner.confirm(KEY, &routes[1]);
+    assert_eq!(
+        planner.candidates(Some(KEY), &routes),
+        vec![&routes[1], &routes[0]]
+    );
+    for key in [media, other] {
+        assert_eq!(
+            planner.candidates(Some(key), &routes),
+            vec![&routes[0], &routes[1]]
+        );
+    }
+
+    planner.cool_down(Some(KEY), &routes[1]);
+    assert_eq!(planner.candidates(Some(KEY), &routes), vec![&routes[0]]);
+    advance(COOLDOWN).await;
+    assert_eq!(
+        planner.candidates(Some(KEY), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+    planner.confirm(KEY, &routes[1]);
+    planner.cool_down(Some(KEY), &routes[0]);
+    planner.reset();
+    assert_eq!(
+        planner.candidates(Some(KEY), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_is_unlimited_but_incomplete_frames_and_writes_have_deadlines() {
+    let (mut wire, read) = tokio::io::duplex(16);
+    let mut reader = android::Frames::new(read, 128);
+    let mut data = [0; 8];
+    assert!(
+        timeout(Duration::from_secs(300), reader.next(&mut data))
+            .await
+            .is_err()
+    );
+
+    wire.write_all(&[0x82, 4, 17]).await.unwrap();
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(1)
+    ));
+    assert_eq!(data[0], 17);
+    let started = Instant::now();
+    let Err(error) = reader.next(&mut data).await else {
+        panic!("incomplete frame was read");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), Duration::from_secs(120));
+
+    let (mut wire, read) = tokio::io::duplex(16);
+    let mut reader = android::Frames::new(read, 128);
+    wire.write_u8(0x82).await.unwrap();
+    let started = Instant::now();
+    let Err(error) = reader.next(&mut data).await else {
+        panic!("incomplete header was read");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), Duration::from_secs(120));
+
+    let (mut wire, _stalled) = tokio::io::duplex(16);
+    let started = Instant::now();
+    assert_eq!(
+        write_boundary(true, wire.write_all(&[0; 32]))
+            .await
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+}
+
+#[tokio::test]
+async fn streams_fragments_and_handles_control_between_them() {
+    let raw: &[u8] = &[
+        0x02, 4, 1, 2, 3, 4, 0x89, 1, 9, 0x80, 2, 5, 6, 0x88, 2, 3, 232,
+    ];
+    let mut reader = android::Frames::new(raw, 6);
+    let mut data = [0; 2];
+    for expected in [[1, 2], [3, 4]] {
+        assert!(matches!(
+            reader.next(&mut data).await.unwrap(),
+            android::Frame::Data(2)
+        ));
+        assert_eq!(data, expected);
+    }
+    assert!(
+        matches!(reader.next(&mut data).await.unwrap(), android::Frame::Ping(payload) if payload == [9])
+    );
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(2)
+    ));
+    assert_eq!(data, [5, 6]);
+    assert!(
+        matches!(reader.next(&mut data).await.unwrap(), android::Frame::Close(payload) if payload == [3, 232])
+    );
+}
+
+#[tokio::test]
+async fn rejects_masking_noncanonical_length_and_oversized_fragment_sum() {
+    let malformed: [&[u8]; 6] = [
+        &[0x82, 0x80],
+        &[0x82, 126, 0, 0],
+        &[0x8a, 126],
+        &[0x01, 0],
+        &[0x80, 0],
+        &[0x88, 2, 0, 0],
+    ];
+    let mut data = [0; 2];
+    for raw in malformed {
+        let Err(error) = android::Frames::new(raw, 4).next(&mut data).await else {
+            panic!("invalid header accepted");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    let oversized: &[u8] = &[0x02, 2, 1, 2, 0x80, 3];
+    let mut reader = android::Frames::new(oversized, 4);
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(2)
+    ));
+    let Err(error) = reader.next(&mut data).await else {
+        panic!("oversized frame accepted");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}

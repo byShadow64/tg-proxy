@@ -12,6 +12,7 @@ import io.github.byshadow64.tgproxy.core.EngineFailureCode
 import io.github.byshadow64.tgproxy.core.EngineState
 import io.github.byshadow64.tgproxy.core.EventCode
 import io.github.byshadow64.tgproxy.core.HelperSettings
+import io.github.byshadow64.tgproxy.core.ProxyEngine
 import io.github.byshadow64.tgproxy.core.RustProxyEngine
 import java.net.ConnectException
 import java.net.InetAddress
@@ -33,7 +34,7 @@ class RustRuntimeInstrumentedTest {
     private val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
 
     @Test fun connectionLimitNetworkChangeAndRestartUseNativeListener() {
-        requireRustDebugBuild()
+        requireRustBuild()
         val port = availablePort()
         val address = InetSocketAddress(loopback, port)
         val events = CopyOnWriteArrayList<EngineEvent>()
@@ -49,6 +50,7 @@ class RustRuntimeInstrumentedTest {
                 waitUntil { events.any { it.code == EventCode.CONNECTION_OPENED && it.activeConnections == 1 } }
                 connect(address).use { rejected -> assertEquals(-1, rejected.getInputStream().read()) }
                 assertEquals(1, engine.snapshot().activeConnections)
+                assertTrue(events.any { it.code == EventCode.CONNECTION_LIMIT })
                 engine.networkChanged()
                 assertEquals(-1, active.getInputStream().read())
                 waitUntil { engine.snapshot().activeConnections == 0 }
@@ -68,7 +70,7 @@ class RustRuntimeInstrumentedTest {
     }
 
     @Test fun enabledHelperFailsBeforeBindingThePort() {
-        requireRustDebugBuild()
+        requireRustBuild()
         val port = availablePort()
         val helper = HelperSettings("127.0.0.1", 8444, "00".repeat(32), "x".repeat(32))
         RustProxyEngine(EngineConfig(port, "17".repeat(16), helper)).use { engine ->
@@ -79,8 +81,8 @@ class RustRuntimeInstrumentedTest {
     }
 
     @Test fun sideBySidePackageKeepsPublicUpdatesDisabled() {
-        requireRustDebugBuild()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(context.packageName.endsWith(".rust"))
         ActivityScenario.launch(MainActivity::class.java).use {
             assertFalse(UpdateManager.isInitializedReady)
             assertFalse(UpdateManager.check())
@@ -93,9 +95,29 @@ class RustRuntimeInstrumentedTest {
         }
     }
 
-    private fun requireRustDebugBuild() {
-        assumeTrue("Explicit Rust runtime build only", BuildConfig.RUST_PROXY)
-        assertTrue(InstrumentationRegistry.getInstrumentation().targetContext.packageName.endsWith(".rust"))
+    @Test fun appFactoryUsesRustForDirectAndKeepsBothHelperModes() {
+        requireRustBuild()
+        val port = availablePort()
+        val direct = AppSettings(port, "17".repeat(16))
+        ProxyService.createEngine(direct) {}.use { assertTrue(it is RustProxyEngine) }
+        for (registered in listOf(false, true)) {
+            val helper = AppSettings(
+                port, direct.secretHex, helperEnabled = true, helperHost = "127.0.0.1",
+                helperFingerprint = "00".repeat(32), helperToken = if (registered) "" else "x".repeat(32),
+                helperRegistryManaged = registered,
+            )
+            ProxyService.createEngine(helper) {}.use { engine ->
+                assertTrue(engine is ProxyEngine)
+                engine.start()
+                assertEquals(EngineState.RUNNING, engine.snapshot().state)
+                assertEquals(port, engine.snapshot().port)
+            }
+        }
+    }
+
+    private fun requireRustBuild() {
+        assumeTrue("This build includes the Rust runtime", BuildConfig.RUST_PROXY)
+        assertTrue("The Rust runtime must load on this emulator", RustProxyEngine.isAvailable())
     }
 
     private fun availablePort() = ServerSocket(0, 1, loopback).use { it.localPort }

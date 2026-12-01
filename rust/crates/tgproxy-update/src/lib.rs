@@ -14,6 +14,8 @@ pub use install::{
     ApplyError, ApplyOutcome, ApplyReport, ApplyStep, LegacyHandoff, PreparedUpdate,
     StartupAttempt, UpdateStartup,
 };
+#[cfg(all(windows, feature = "updater-cli"))]
+pub use install::{StagedOutcome, install_staged_update};
 pub use manifest::{
     MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, VerifiedAsset, VerifiedManifest, verify_channel_manifest,
     verify_manifest,
