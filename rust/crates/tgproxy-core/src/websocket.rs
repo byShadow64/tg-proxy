@@ -133,7 +133,7 @@ impl WebSocketRoute {
 }
 
 pub(crate) async fn relay(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     socket: &mut Socket,
     [
         mut client_read,
@@ -144,7 +144,7 @@ pub(crate) async fn relay(
     mut packets: Packets,
     stats: &ProxyStats,
 ) -> io::Result<()> {
-    let (mut client_source, mut client_destination) = client.split();
+    let (mut client_source, mut client_destination) = tokio::io::split(client);
     let result = {
         let (mut to_relay, mut from_relay) = socket.split();
         let uplink = async {
@@ -186,6 +186,7 @@ pub(crate) async fn relay(
                             relay_read.apply_keystream(&mut payload);
                             client_write.apply_keystream(&mut payload);
                             client_destination.write_all(&payload).await?;
+                            client_destination.flush().await?;
                             stats.add_download(payload.len());
                         }
                     }

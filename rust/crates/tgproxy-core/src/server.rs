@@ -3,6 +3,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+#[cfg(feature = "fake-tls")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ctr::cipher::StreamCipher;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -14,6 +16,8 @@ use zeroize::Zeroizing;
 
 use crate::admission::{Admission, Permit};
 use crate::dial::Dialer;
+#[cfg(feature = "fake-tls")]
+use crate::fake_tls::{self, FakeTlsIo};
 #[cfg(feature = "helper")]
 use crate::helper::{self, HelperRoute};
 use crate::obfuscated::{self, Cipher, INIT_LEN};
@@ -40,6 +44,8 @@ pub struct ProxyConfig {
     client_limits: (usize, usize),
     client_policy: Option<ClientPolicy>,
     owner_checks: Arc<Semaphore>,
+    #[cfg(feature = "fake-tls")]
+    fake_tls_domain: Option<String>,
     #[cfg(any(feature = "websocket", feature = "helper"))]
     packet_budget: Arc<BufferBudget>,
     #[cfg(feature = "helper")]
@@ -65,6 +71,8 @@ impl ProxyConfig {
             client_limits: (MAX_CLIENTS, MAX_CLIENTS_PER_ADDRESS),
             client_policy: None,
             owner_checks: Arc::new(Semaphore::new(4)),
+            #[cfg(feature = "fake-tls")]
+            fake_tls_domain: None,
             #[cfg(any(feature = "websocket", feature = "helper"))]
             packet_budget: Arc::new(BufferBudget::default()),
             #[cfg(feature = "helper")]
@@ -77,6 +85,27 @@ impl ProxyConfig {
     pub fn with_test_data_centers(mut self, enabled: bool) -> Self {
         self.force_test_dc = enabled;
         self
+    }
+
+    #[cfg(feature = "fake-tls")]
+    pub fn with_fake_tls_domain(mut self, domain: String) -> io::Result<Self> {
+        let valid_label = |label: &str| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        };
+        if domain.len() > 253 || !domain.contains('.') || !domain.split('.').all(valid_label) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Fake TLS domain",
+            ));
+        }
+        self.fake_tls_domain = Some(domain.to_ascii_lowercase());
+        Ok(self)
     }
 
     pub fn with_connection_limits(mut self, total: usize, per_address: usize) -> io::Result<Self> {
@@ -120,15 +149,17 @@ impl ProxyConfig {
     }
 }
 
-#[derive(Default)]
 pub struct ProxyStats {
     accepted: AtomicU64,
-    active: AtomicU64,
+    active: watch::Sender<u64>,
     denied: AtomicU64,
     invalid_handshakes: AtomicU64,
     upstream_failures: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
+    tcp_connections: AtomicU64,
+    websocket_connections: AtomicU64,
+    helper_connections: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,9 +171,48 @@ pub struct Statistics {
     pub upstream_failures: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    pub tcp_connections: u64,
+    pub websocket_connections: u64,
+    pub helper_connections: u64,
+}
+
+pub struct ActivitySubscription(watch::Receiver<u64>);
+
+impl ActivitySubscription {
+    pub fn current(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    pub async fn changed(&mut self) -> Option<u64> {
+        self.0.changed().await.ok()?;
+        Some(*self.0.borrow_and_update())
+    }
+}
+
+impl Default for ProxyStats {
+    fn default() -> Self {
+        Self {
+            accepted: AtomicU64::default(),
+            active: watch::channel(0).0,
+            denied: AtomicU64::default(),
+            invalid_handshakes: AtomicU64::default(),
+            upstream_failures: AtomicU64::default(),
+            bytes_up: AtomicU64::default(),
+            bytes_down: AtomicU64::default(),
+            tcp_connections: AtomicU64::default(),
+            websocket_connections: AtomicU64::default(),
+            helper_connections: AtomicU64::default(),
+        }
+    }
 }
 
 impl ProxyStats {
+    /// Conflated session activity for native application lifecycles. Slow
+    /// readers get the current count without holding up CPU or network I/O.
+    pub fn subscribe_activity(&self) -> ActivitySubscription {
+        ActivitySubscription(self.active.subscribe())
+    }
+
     #[cfg(any(feature = "helper", feature = "websocket"))]
     pub(crate) fn add_upload(&self, bytes: usize) {
         self.bytes_up.fetch_add(bytes as u64, Relaxed);
@@ -156,12 +226,15 @@ impl ProxyStats {
     pub fn snapshot(&self) -> Statistics {
         Statistics {
             accepted: self.accepted.load(Relaxed),
-            active: self.active.load(Relaxed),
+            active: *self.active.borrow(),
             denied: self.denied.load(Relaxed),
             invalid_handshakes: self.invalid_handshakes.load(Relaxed),
             upstream_failures: self.upstream_failures.load(Relaxed),
             bytes_up: self.bytes_up.load(Relaxed),
             bytes_down: self.bytes_down.load(Relaxed),
+            tcp_connections: self.tcp_connections.load(Relaxed),
+            websocket_connections: self.websocket_connections.load(Relaxed),
+            helper_connections: self.helper_connections.load(Relaxed),
         }
     }
 }
@@ -173,7 +246,7 @@ struct ConnectionGuard {
 
 impl ConnectionGuard {
     fn new(stats: Arc<ProxyStats>, permit: Permit) -> Self {
-        stats.active.fetch_add(1, Relaxed);
+        stats.active.send_modify(|value| *value += 1);
         Self {
             stats,
             _permit: permit,
@@ -183,7 +256,7 @@ impl ConnectionGuard {
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.stats.active.fetch_sub(1, Relaxed);
+        self.stats.active.send_modify(|value| *value -= 1);
     }
 }
 
@@ -322,6 +395,22 @@ async fn session(
             return Ok(());
         }
     }
+    #[cfg(feature = "fake-tls")]
+    if let Some(domain) = &config.fake_tls_domain {
+        return match timeout(
+            HANDSHAKE_TIMEOUT,
+            accept_masked(client, &config.secret, domain),
+        )
+        .await
+        {
+            Ok(Ok(Some((client, init)))) => relay_client(client, init, config, dialer, stats).await,
+            Ok(Ok(None)) => Ok(()),
+            _ => {
+                stats.invalid_handshakes.fetch_add(1, Relaxed);
+                Ok(())
+            }
+        };
+    }
     let mut init = [0; INIT_LEN];
     if !matches!(
         timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut init)).await,
@@ -330,6 +419,50 @@ async fn session(
         stats.invalid_handshakes.fetch_add(1, Relaxed);
         return Ok(());
     }
+    relay_client(client, init, config, dialer, stats).await
+}
+
+#[cfg(feature = "fake-tls")]
+async fn accept_masked(
+    mut client: TcpStream,
+    secret: &[u8; 16],
+    redirect_domain: &str,
+) -> io::Result<Option<(FakeTlsIo<TcpStream>, [u8; INIT_LEN])>> {
+    let mut first = [0];
+    if client.peek(&mut first).await? == 0 {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    if first[0] != 0x16 {
+        let response = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{redirect_domain}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(response.as_bytes()).await?;
+        return Ok(None);
+    }
+    let hello = fake_tls::read_client_hello(&mut client).await?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let hello = fake_tls::verify_client_hello(&hello, secret, now)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    let reply = fake_tls::server_hello(secret, &hello)?;
+    client.write_all(&reply).await?;
+    let mut client = FakeTlsIo::new(client);
+    let mut init = [0; INIT_LEN];
+    client.read_exact(&mut init).await?;
+    Ok(Some((client, init)))
+}
+
+async fn relay_client(
+    client: impl AsyncRead + AsyncWrite + Unpin + Send,
+    init: [u8; INIT_LEN],
+    config: &ProxyConfig,
+    dialer: &Dialer,
+    stats: &ProxyStats,
+) -> io::Result<()> {
+    #[cfg(any(feature = "helper", feature = "websocket"))]
+    let mut client = client;
     let Ok(handshake) = obfuscated::inspect(&init, &config.secret, config.force_test_dc) else {
         stats.invalid_handshakes.fetch_add(1, Relaxed);
         return Ok(());
@@ -345,6 +478,7 @@ async fn session(
         && let Some(domain) = config.routes.helper_domain(handshake.data_center)
         && let Ok(mut socket) = helper.open(domain, &relay).await
     {
+        stats.helper_connections.fetch_add(1, Relaxed);
         let ciphers = handshake.ciphers(&config.secret, &relay);
         let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
         return helper::relay(&mut client, &mut socket, ciphers, packets, stats).await;
@@ -353,6 +487,7 @@ async fn session(
     if let Some(websocket) = &config.websocket {
         let destinations = config.routes.websocket_destinations(handshake.data_center);
         if let Some(mut socket) = websocket.open(&destinations, &relay).await {
+            stats.websocket_connections.fetch_add(1, Relaxed);
             let ciphers = handshake.ciphers(&config.secret, &relay);
             let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
             return websocket::relay(&mut client, &mut socket, ciphers, packets, stats).await;
@@ -373,8 +508,9 @@ async fn session(
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     };
+    stats.tcp_connections.fetch_add(1, Relaxed);
 
-    let (client_reader, client_writer) = client.split();
+    let (client_reader, client_writer) = tokio::io::split(client);
     let (relay_reader, relay_writer) = upstream.split();
     let [client_read, relay_write, relay_read, client_write] =
         handshake.ciphers(&config.secret, &relay);
@@ -401,6 +537,7 @@ async fn forward(
         decode.apply_keystream(payload);
         encode.apply_keystream(payload);
         destination.write_all(payload).await?;
+        destination.flush().await?;
         counter.fetch_add(received as u64, Relaxed);
     }
 }

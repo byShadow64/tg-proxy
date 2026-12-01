@@ -677,6 +677,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "rcgen",
+ "ring",
  "sha2",
  "subtle",
  "tokio",
@@ -709,6 +710,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "tgproxy-core",
+ "tokio",
  "windows-sys 0.61.2",
  "zeroize",
 ]

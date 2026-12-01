@@ -2,6 +2,8 @@
 
 mod admission;
 mod dial;
+#[cfg(feature = "fake-tls")]
+mod fake_tls;
 #[cfg(feature = "helper")]
 mod helper;
 mod obfuscated;
@@ -13,4 +15,4 @@ mod server;
 mod websocket;
 
 pub use obfuscated::{DataCenter, HandshakeError, Transport};
-pub use server::{ProxyConfig, ProxyServer, ProxyStats, Statistics};
+pub use server::{ActivitySubscription, ProxyConfig, ProxyServer, ProxyStats, Statistics};

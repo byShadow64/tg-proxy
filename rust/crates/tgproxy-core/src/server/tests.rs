@@ -76,6 +76,9 @@ async fn relays_encrypted_traffic_both_ways_and_closes_on_stop() {
                 upstream_failures: 0,
                 bytes_up: 79,
                 bytes_down: response.len() as u64,
+                tcp_connections: 1,
+                websocket_connections: 0,
+                helper_connections: 0,
             }
         );
         assert!(TcpStream::connect(listen).await.is_err());
@@ -159,16 +162,16 @@ async fn network_change_disconnects_old_clients_and_keeps_the_same_port() {
         let server = ProxyServer::bind(config).await.unwrap();
         let listen = server.local_addr().unwrap();
         let stats = server.stats();
+        let mut activity = stats.subscribe_activity();
         let (stop, signal) = watch::channel(false);
         let (network, generation) = watch::channel(0);
         let run = tokio::spawn(server.run_with_network_changes(signal, generation));
 
         let mut old = TcpStream::connect(listen).await.unwrap();
-        while stats.snapshot().active != 1 {
-            tokio::task::yield_now().await;
-        }
+        assert_eq!(activity.changed().await, Some(1));
         network.send(1).unwrap();
         assert_eq!(old.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(activity.changed().await, Some(0));
 
         let mut new = TcpStream::connect(listen).await.unwrap();
         while stats.snapshot().accepted != 2 {
@@ -209,4 +212,92 @@ async fn respects_a_stricter_configured_client_limit() {
     })
     .await
     .unwrap();
+}
+
+#[cfg(feature = "fake-tls")]
+mod masking {
+    use super::*;
+    use ring::hmac;
+
+    fn signed_hello(secret: &[u8; 16]) -> [u8; 76] {
+        let mut hello = [0; 76];
+        hello[..11].copy_from_slice(&[0x16, 3, 1, 0, 71, 1, 0, 0, 67, 3, 3]);
+        hello[43] = 32;
+        hello[44..].fill(0x33);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), &hello);
+        hello[11..43].copy_from_slice(digest.as_ref());
+        for (byte, timestamp) in hello[39..43].iter_mut().zip(now.to_le_bytes()) {
+            *byte ^= timestamp;
+        }
+        hello
+    }
+
+    #[tokio::test]
+    async fn authenticates_the_outer_and_inner_handshakes_before_forwarding() {
+        timeout(TEST_LIMIT, async {
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
+                .unwrap()
+                .with_fake_tls_domain("example.org".to_owned())
+                .unwrap();
+            config.routes.local_fixture = Some(upstream.local_addr().unwrap());
+            let server = ProxyServer::bind(config).await.unwrap();
+            let listen = server.local_addr().unwrap();
+            let stats = server.stats();
+            let (stop, signal) = watch::channel(false);
+            let run = tokio::spawn(server.run(signal));
+
+            let mut invalid = TcpStream::connect(listen).await.unwrap();
+            invalid.write_all(&signed_hello(&[0; 16])).await.unwrap();
+            assert_eq!(invalid.read(&mut [0]).await.unwrap(), 0);
+            assert!(
+                timeout(Duration::from_millis(100), upstream.accept())
+                    .await
+                    .is_err()
+            );
+
+            let mut tcp = TcpStream::connect(listen).await.unwrap();
+            tcp.write_all(&signed_hello(&SECRET)).await.unwrap();
+            for kind in [0x16, 0x14, 0x17] {
+                let mut header = [0; 5];
+                tcp.read_exact(&mut header).await.unwrap();
+                assert_eq!(header[0], kind);
+                let mut body = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
+                tcp.read_exact(&mut body).await.unwrap();
+            }
+            let mut client = FakeTlsIo::new(tcp);
+            let (init, mut to_proxy, mut from_proxy) = client_init(&SECRET, 2);
+            client.write_all(&init).await.unwrap();
+            client.flush().await.unwrap();
+            let (mut relay, _) = upstream.accept().await.unwrap();
+            let mut init = [0; INIT_LEN];
+            relay.read_exact(&mut init).await.unwrap();
+            let (mut from_relay, mut to_relay) = relay_peer(&init);
+            let mut send = *b"synthetic upload";
+            to_proxy.apply_keystream(&mut send);
+            client.write_all(&send).await.unwrap();
+            client.flush().await.unwrap();
+            let mut read = [0; 16];
+            relay.read_exact(&mut read).await.unwrap();
+            from_relay.apply_keystream(&mut read);
+            assert_eq!(&read, b"synthetic upload");
+
+            let mut send = *b"synthetic reply";
+            to_relay.apply_keystream(&mut send);
+            relay.write_all(&send).await.unwrap();
+            let mut read = [0; 15];
+            client.read_exact(&mut read).await.unwrap();
+            from_proxy.apply_keystream(&mut read);
+            assert_eq!(&read, b"synthetic reply");
+            stop.send(true).unwrap();
+            run.await.unwrap().unwrap();
+            assert_eq!(stats.snapshot().invalid_handshakes, 1);
+        })
+        .await
+        .unwrap();
+    }
 }

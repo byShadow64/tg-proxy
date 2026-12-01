@@ -182,7 +182,7 @@ async fn read_length<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<
 }
 
 pub(crate) async fn relay(
-    client: &mut TcpStream,
+    client: &mut (impl AsyncRead + AsyncWrite + Unpin),
     socket: &mut TlsStream<TcpStream>,
     [
         mut client_read,
@@ -193,7 +193,7 @@ pub(crate) async fn relay(
     mut packets: Packets,
     stats: &ProxyStats,
 ) -> io::Result<()> {
-    let (mut client_source, mut client_destination) = client.split();
+    let (mut client_source, mut client_destination) = tokio::io::split(client);
     let result = {
         let (mut from_helper, mut to_helper) = tokio::io::split(&mut *socket);
         let upload = async {
@@ -234,6 +234,7 @@ pub(crate) async fn relay(
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
                     client_destination.write_all(payload).await?;
+                    client_destination.flush().await?;
                     stats.add_download(read);
                 }
             }
