@@ -11,8 +11,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.UpdatePhase
@@ -23,9 +25,14 @@ import java.util.TimeZone
 
 @Composable
 internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings: Boolean = false) {
-    Card(Modifier.fillMaxWidth().testTag("update_card")) {
+    GlassPanel(Modifier.fillMaxWidth().testTag("update_card")) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.update_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.update_title),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.semantics { heading() },
+            )
             val text = when (state.phase) {
                 UpdatePhase.IDLE -> stringResource(if (state.automatic) R.string.update_intro else R.string.update_intro_manual)
                 UpdatePhase.CHECKING -> stringResource(R.string.update_checking)
@@ -53,8 +60,13 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 Text(stringResource(R.string.update_size, String.format(Locale.getDefault(), "%.1f", state.bytes / 1048576.0),
                     String.format(Locale.getDefault(), "%.1f", state.total / 1048576.0)), style = MaterialTheme.typography.bodySmall)
             } else if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (state.notes.isNotBlank() && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY))
-                Text(state.notes, style = MaterialTheme.typography.bodySmall)
+            if (state.notes.isNotBlank() && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) {
+                Text(
+                    state.notes,
+                    Modifier.fillMaxWidth().glassSurface(radius = 14.dp, inset = true).padding(12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             when (state.phase) {
                 UpdatePhase.AVAILABLE -> Button(onClick = actions.onDownloadUpdate, modifier = Modifier.fillMaxWidth().testTag("update_download")) {
                     Text(stringResource(R.string.update_download))

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import time
+from math import pi, sin
 from typing import Callable
+
+from PIL import Image
 
 from proxy import __version__
 from proxy.stats import stats
 from proxy.utils import human_bytes
-from ui.ctk_theme import CtkTheme
+from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, glass_panel
 from ui.i18n import get_language, t
 from ui.icons import icon_image
 from ui.branding import brand_image
@@ -20,7 +23,26 @@ from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
-UPLOAD_ACCENT = ("#386AA1", "#9CBFFD")
+UPLOAD_ACCENT = ("#35679C", "#A9BDFA")
+
+
+def _rim_image(color):
+    """A clipped highlight fading into the material at both ends."""
+    width, height = 300, 28
+    alpha = Image.frombytes("L", (width, height), bytes(
+        round(240 * sin(pi * x / (width - 1)) ** 2 * (1 - y / height) ** 3)
+        for y in range(height) for x in range(width)
+    ))
+    layer = Image.new("RGBA", (width, height), color)
+    layer.putalpha(alpha)
+    return layer
+
+
+def _ambient_image(color):
+    falloff = Image.radial_gradient("L").point(lambda edge: round(124 * (1 - edge / 255) ** 2))
+    layer = Image.new("RGBA", falloff.size, color)
+    layer.putalpha(falloff)
+    return layer
 
 
 class DashboardView:
@@ -44,6 +66,11 @@ class DashboardView:
         self._language = get_language()
         self._translated_widgets = []
         self.history = TrafficHistory()
+        self._specular = ctk.CTkImage(
+            light_image=_rim_image(theme.glass_highlight[0]),
+            dark_image=_rim_image(theme.glass_highlight[1]),
+            size=(150, 14),
+        )
         root.title(t("dashboard.title"))
         root.minsize(860, 640)
         root.resizable(True, True)
@@ -52,68 +79,75 @@ class DashboardView:
         root.grid_rowconfigure(0, weight=1)
         root.grid_columnconfigure(1, weight=1)
 
-        sidebar = ctk.CTkFrame(root, width=190, fg_color=theme.sidebar_bg, corner_radius=0)
-        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar = self._surface(root, color=theme.sidebar_bg, width=190)
+        sidebar.grid(row=0, column=0, sticky="nsew", padx=(14, 0), pady=14)
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
         sidebar.grid_rowconfigure(4, weight=1)
         brand = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand.grid(row=0, column=0, sticky="ew", padx=18, pady=(24, 26))
-        ctk.CTkLabel(brand, text="", image=brand_image(), width=48, height=48).pack(
+        brand.grid(row=0, column=0, sticky="ew", padx=17, pady=(22, 24))
+        ctk.CTkLabel(brand, text="", image=brand_image(44), width=44, height=44).pack(
             side="left", padx=(0, 10))
         ctk.CTkLabel(brand, text="TG Proxy", font=(theme.ui_font_family, 18, "bold"),
                      text_color=theme.text_primary).pack(side="left")
-        navigation = ctk.CTkFrame(sidebar, fg_color=theme.field_bg, corner_radius=15,
-                                  border_width=1, border_color=theme.field_border)
+        navigation = glass_panel(ctk, sidebar, theme, tint=theme.field_bg, radius=16)
         navigation.grid(row=1, column=0, sticky="ew", padx=12)
         self.overview_button = self._nav(navigation, "dashboard.overview", "overview", self.show_overview)
         self.logs_button = self._nav(navigation, "logs.title", "activity", self.show_logs)
-        ctk.CTkFrame(sidebar, height=1, fg_color=theme.field_border, corner_radius=0).grid(
-            row=2, column=0, sticky="ew", padx=24, pady=18)
+        ctk.CTkFrame(sidebar, height=1, fg_color=theme.glass_edge, corner_radius=0).grid(
+            row=2, column=0, sticky="ew", padx=23, pady=13)
         preferences = ctk.CTkFrame(sidebar, fg_color="transparent")
         preferences.grid(row=3, column=0, sticky="ew", padx=12)
         self.settings_button = self._nav(preferences, "settings.title", "settings", on_settings)
-        sidebar_footer = ctk.CTkFrame(sidebar, fg_color="transparent")
-        sidebar_footer.grid(row=5, column=0, sticky="ew", padx=24, pady=24)
+        sidebar_wash = ctk.CTkFrame(sidebar, width=1, height=1, fg_color="transparent")
+        sidebar_wash.grid(row=4, column=0, sticky="nsew", padx=8)
+        ctk.CTkLabel(sidebar_wash, text="", image=ctk.CTkImage(
+            light_image=_ambient_image(theme.glass_glow[0]),
+            dark_image=_ambient_image(theme.glass_glow[1]),
+            size=(168, 220),
+        )).place(relx=0.5, rely=0.5, anchor="center")
+        sidebar_footer = glass_panel(ctk, sidebar, theme, tint=theme.surface_alt, radius=15)
+        sidebar_footer.grid(row=5, column=0, sticky="ew", padx=10, pady=(8, 11))
         self.updates = SidebarUpdates(ctk, sidebar_footer, theme, on_update=on_update)
-        self.updates.frame.pack(fill="x", pady=(0, 12))
+        self.updates.frame.pack(fill="x", padx=12, pady=(11, 6))
         ctk.CTkLabel(sidebar_footer, text=f"v{__version__}", anchor="w",
-                     font=(theme.mono_font_family, 11), text_color=theme.text_muted).pack(fill="x")
+                     font=(theme.mono_font_family, 10), text_color=theme.text_muted).pack(
+            fill="x", padx=12, pady=(0, 7))
 
         main = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
-        main.grid(row=0, column=1, sticky="nsew", padx=24, pady=(24, 20))
+        main.grid(row=0, column=1, sticky="nsew", padx=(16, 14), pady=14)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
-        header = ctk.CTkFrame(main, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 16))
+        header = self._surface(main)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 13))
         header.grid_columnconfigure(0, weight=1)
         self.page_title = ctk.CTkLabel(
-            header, text="", anchor="w", font=(theme.ui_font_family, 28, "bold"),
+            header, text="", anchor="w", font=(theme.ui_font_family, 26, "bold"),
             text_color=theme.text_primary,
         )
-        self.page_title.grid(row=0, column=0, sticky="w")
+        self.page_title.grid(row=0, column=0, sticky="w", padx=18, pady=(10, 11))
         self.status = ctk.CTkLabel(
-            header, text="", corner_radius=15, padx=13, height=32,
+            header, text="", corner_radius=15, padx=11, height=32, compound="left",
             font=(theme.ui_font_family, 11, "bold"),
         )
-        self.status.grid(row=0, column=1, sticky="e", padx=(10, 0))
+        self.status.grid(row=0, column=1, sticky="e", padx=(8, 15))
         body = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
         self.overview = ctk.CTkScrollableFrame(
             body, fg_color="transparent", corner_radius=0,
-            scrollbar_button_color=theme.field_border,
+            scrollbar_button_color=theme.glass_edge,
             scrollbar_button_hover_color=theme.text_muted,
         )
         self.overview.grid(row=0, column=0, sticky="nsew")
         self.overview.grid_columnconfigure(0, weight=1)
 
-        hero = self._surface(self.overview)
-        hero.grid(row=0, column=0, sticky="ew", pady=(0, 14))
+        hero = self._surface(self.overview, color=theme.glass_glow)
+        hero.grid(row=0, column=0, sticky="ew", pady=(0, 13))
         hero.grid_columnconfigure(0, weight=1)
         intro = ctk.CTkFrame(hero, fg_color="transparent")
-        intro.grid(row=0, column=0, sticky="nsew", padx=20, pady=18)
+        intro.grid(row=0, column=0, sticky="nsew", padx=20, pady=(17, 16))
         intro_label = ctk.CTkFrame(intro, fg_color="transparent")
         intro_label.pack(anchor="w")
         ctk.CTkLabel(intro_label, text="", height=21, width=15,
@@ -145,7 +179,7 @@ class DashboardView:
         connection_actions = ctk.CTkFrame(intro, fg_color="transparent")
         connection_actions.pack(anchor="w", pady=(13, 0))
         self.telegram_button = self._localized(ctk.CTkButton(
-            connection_actions, height=40, corner_radius=10, font=(theme.ui_font_family, 12, "bold"),
+            connection_actions, height=40, corner_radius=13, font=(theme.ui_font_family, 12, "bold"),
             fg_color=theme.accent, hover_color=theme.accent_hover, text_color=theme.on_accent,
             image=icon_image("arrow-right", theme, 16, color="on_accent"),
             compound="right", command=on_telegram,
@@ -153,19 +187,20 @@ class DashboardView:
         self.telegram_button.pack(side="left")
         self.stop_button = ctk.CTkButton(
             connection_actions, text=t("dashboard.stop_proxy"), height=40, width=154,
-            corner_radius=10, font=(theme.ui_font_family, 12, "bold"),
-            fg_color="transparent", hover_color=theme.surface_alt,
-            border_width=1, border_color=theme.field_border,
+            corner_radius=13, font=(theme.ui_font_family, 12, "bold"),
+            fg_color=theme.surface, hover_color=theme.surface_alt,
+            border_width=1, border_color=theme.glass_edge,
             text_color=theme.danger, text_color_disabled=theme.text_muted,
             image=icon_image("stop", theme, 15, color="danger"), command=self.stop_proxy,
         )
         self.stop_button.pack(side="left", padx=(10, 0))
-        endpoint = ctk.CTkFrame(hero, width=178, fg_color=theme.code_bg, corner_radius=14,
-                               border_color=theme.field_border, border_width=1)
+        endpoint = glass_panel(ctk, hero, theme, tint=theme.field_bg, radius=16, width=178)
         endpoint.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=12)
         endpoint.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(endpoint, text="", image=icon_image("connection", theme, 24, color="accent"),
-                     anchor="w").grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
+        ctk.CTkLabel(
+            endpoint, text="", image=icon_image("connection", theme, 20, color="accent"),
+            width=34, height=34, fg_color=theme.glass_glow, corner_radius=11,
+        ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
         self.endpoint = ctk.CTkLabel(
             endpoint, text="", width=1, wraplength=145, justify="left", anchor="w",
             font=(theme.mono_font_family, 15, "bold"),
@@ -178,15 +213,15 @@ class DashboardView:
         )
         self.endpoint_port.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 8))
         self.copy_button = self._localized(ctk.CTkButton(
-            endpoint, width=135, height=30, corner_radius=8,
-            fg_color="transparent", hover_color=theme.field_border, text_color=theme.text_secondary,
+            endpoint, width=135, height=30, corner_radius=10,
+            fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
             anchor="w", image=icon_image("copy", theme, 14), font=(theme.ui_font_family, 11),
             command=on_copy or self._copy_link,
         ), "dashboard.copy_link")
-        self.copy_button.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 10))
+        self.copy_button.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
 
         traffic = self._surface(self.overview)
-        traffic.grid(row=1, column=0, sticky="ew", pady=(0, 14))
+        traffic.grid(row=1, column=0, sticky="ew", pady=(0, 13))
         traffic_header = ctk.CTkFrame(traffic, fg_color="transparent")
         traffic_header.pack(fill="x", padx=17, pady=(14, 8))
         ctk.CTkLabel(
@@ -203,11 +238,11 @@ class DashboardView:
         speed_panels.pack(fill="x", padx=13, pady=(0, 13))
         speed_panels.grid_columnconfigure((0, 1), weight=1, uniform="speed")
         self.speed_rates, self.speed_totals, self.charts = {}, {}, {}
-        for column, (key, caption, arrow, color, series) in enumerate((
-            ("down", "dashboard.download_speed", "arrow-down", theme.accent, 2),
-            ("up", "dashboard.upload_speed", "arrow-up", UPLOAD_ACCENT, 1),
+        for column, (key, caption, arrow, color, surface, series) in enumerate((
+            ("down", "dashboard.download_speed", "arrow-down", theme.accent, theme.glass_glow, 2),
+            ("up", "dashboard.upload_speed", "arrow-up", UPLOAD_ACCENT, theme.surface_alt, 1),
         )):
-            panel = ctk.CTkFrame(speed_panels, width=1, fg_color=theme.surface_alt, corner_radius=14)
+            panel = glass_panel(ctk, speed_panels, theme, tint=surface, radius=16, width=1)
             panel.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
             panel_title = ctk.CTkFrame(panel, fg_color="transparent")
             panel_title.pack(fill="x", padx=14, pady=(10, 0))
@@ -227,7 +262,9 @@ class DashboardView:
                 text_color=theme.text_secondary, anchor="w",
             )
             self.speed_totals[key].pack(fill="x", padx=14)
-            self.charts[key] = TrafficChart(ctk, panel, theme, self.history, series=series, accent=color)
+            self.charts[key] = TrafficChart(
+                ctk, panel, theme, self.history, series=series, accent=color, background=surface,
+            )
             self.charts[key].frame.pack(fill="x", padx=9, pady=(3, 6))
 
         self.connection_diagnostics = ConnectionDiagnostics(
@@ -236,27 +273,28 @@ class DashboardView:
             running=self.running, on_restart=on_restart,
             on_routes=on_routes or on_settings, on_telegram=on_telegram,
         )
-        self.connection_diagnostics.frame.grid(row=2, column=0, sticky="ew", pady=(0, 14))
+        self.connection_diagnostics.frame.configure(corner_radius=20, border_color=theme.glass_edge)
+        self.connection_diagnostics.frame.grid(row=2, column=0, sticky="ew", pady=(0, 13))
 
-        routing = ctk.CTkFrame(self.overview, fg_color="transparent")
-        routing.grid(row=3, column=0, sticky="ew", pady=(0, 4), padx=2)
+        routing = glass_panel(ctk, self.overview, theme, radius=16)
+        routing.grid(row=3, column=0, sticky="ew", pady=(0, 4))
         routing.grid_columnconfigure(0, weight=1)
         self.routes = ctk.CTkLabel(
             routing, text="", width=1, anchor="w", justify="left", wraplength=500,
             font=(theme.ui_font_family, 11), text_color=theme.text_secondary,
         )
-        self.routes.grid(row=0, column=0, sticky="ew")
+        self.routes.grid(row=0, column=0, sticky="ew", padx=(14, 0), pady=(9, 0))
         self.restart_button = self._localized(ctk.CTkButton(
             routing, width=140, height=30, corner_radius=8,
-            fg_color="transparent", hover_color=theme.surface_alt, text_color=theme.text_secondary,
+            fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
             image=icon_image("restart", theme, 15), font=(theme.ui_font_family, 11), command=on_restart,
         ), "dashboard.restart")
-        self.restart_button.grid(row=0, column=1, padx=(10, 0))
+        self.restart_button.grid(row=0, column=1, padx=(10, 10), pady=(9, 0))
         self.diagnostics = ctk.CTkLabel(
             routing, text="", width=1, anchor="w", justify="left", wraplength=630,
             font=(theme.ui_font_family, 10), text_color=theme.text_muted,
         )
-        self.diagnostics.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(7, 0))
+        self.diagnostics.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(6, 12))
         routing.bind("<Configure>", self._fit_footer, add="+")
         self.log_viewer = LogViewer(ctk, body, theme, log_source, self.show_overview,
                                    show_back=False, show_header=False)
@@ -270,9 +308,11 @@ class DashboardView:
         self._page_labels()
         self.refresh()
 
-    def _surface(self, parent):
-        return self.ctk.CTkFrame(parent, fg_color=self.theme.surface, corner_radius=18,
-                                border_width=1, border_color=self.theme.field_border)
+    def _surface(self, parent, *, color=None, **options):
+        frame = glass_panel(self.ctk, parent, self.theme, tint=color, radius=20, **options)
+        self.ctk.CTkLabel(frame, text="", width=150, height=14, image=self._specular).place(
+            x=16, y=2, anchor="nw")
+        return frame
 
     def _localized(self, widget, key):
         self._translated_widgets.append((widget, key))
@@ -281,12 +321,13 @@ class DashboardView:
 
     def _nav(self, parent, key, icon, callback):
         button = self._localized(self.ctk.CTkButton(
-            parent, height=41, corner_radius=11, anchor="w", border_spacing=12,
+            parent, height=41, corner_radius=13, anchor="w", border_spacing=12,
             image=icon_image(icon, self.theme, 18), font=(self.theme.ui_font_family, 12),
             fg_color="transparent", hover_color=self.theme.surface_alt,
             text_color=self.theme.text_secondary, command=callback,
         ), key)
-        button.pack(fill="x", padx=4, pady=3)
+        enable_ctk_button_keyboard(button, focus_color=self.theme.accent)
+        button.pack(fill="x", padx=7, pady=5)
         return button
 
     def _page_labels(self):
@@ -297,8 +338,8 @@ class DashboardView:
 
     def _fit_footer(self, event):
         width = max(200, int(event.width / self.routes._get_widget_scaling()))
-        self.routes.configure(wraplength=max(160, width - 165))
-        self.diagnostics.configure(wraplength=width)
+        self.routes.configure(wraplength=max(160, width - 178))
+        self.diagnostics.configure(wraplength=max(160, width - 28))
 
     def _copy_link(self):
         from proxy.utils import get_link_host
@@ -353,13 +394,15 @@ class DashboardView:
         if state == self._proxy_controls_state:
             return
         self._proxy_controls_state = state
+        status_color = "warning" if self._stopping else "accent" if alive else "text_secondary"
         self.status.configure(
             text=t("dashboard.stopping" if self._stopping else
                    "dashboard.running" if alive else "dashboard.stopped"),
+            image=icon_image("activity" if self._stopping else "check" if alive else "stop",
+                             self.theme, 13, color=status_color),
             fg_color=self.theme.warning_bg if self._stopping else
             self.theme.accent_soft if alive else self.theme.surface_alt,
-            text_color=self.theme.warning if self._stopping else
-            self.theme.accent if alive else self.theme.text_secondary,
+            text_color=getattr(self.theme, status_color),
         )
         self.connection_title.configure(text=t("dashboard.ready" if alive else "dashboard.offline"))
         self.telegram_button.configure(

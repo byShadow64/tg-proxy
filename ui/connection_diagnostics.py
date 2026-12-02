@@ -6,6 +6,7 @@ import queue
 import threading
 from tkinter import TclError
 
+from ui.ctk_theme import glass_panel
 from ui.i18n import get_language, t
 from ui.icons import icon_image
 from utils import connection_diagnostics as diagnostics
@@ -71,8 +72,7 @@ class ConnectionDiagnostics:
         self._copied = False
         self._language = get_language()
         self._appearance = ctk.get_appearance_mode().lower()
-        self.frame = ctk.CTkFrame(parent, fg_color=theme.surface, corner_radius=15,
-                                border_width=1, border_color=theme.field_border)
+        self.frame = glass_panel(ctk, parent, theme, radius=20)
         self.frame.grid_columnconfigure(0, weight=1)
         self.title = ctk.CTkLabel(self.frame, text="", width=1, anchor="w",
                                 font=(theme.ui_font_family, 13, "bold"))
@@ -105,7 +105,7 @@ class ConnectionDiagnostics:
         self.result_text = ctk.CTkTextbox(
             self.frame, height=210, corner_radius=9, fg_color=theme.code_bg,
             font=(theme.ui_font_family, 11), wrap="word", state="disabled",
-            border_width=0, activate_scrollbars=True,
+            border_width=1, border_color=theme.glass_edge, activate_scrollbars=True,
         )
         self.result_text.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 10))
         self._wheel_tag = f"DiagnosticsWheel:{self.result_text}"

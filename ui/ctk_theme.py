@@ -79,21 +79,24 @@ FIRST_RUN_FRAME_PAD: Tuple[int, int] = (24, 20)
 class CtkTheme:
     """TG Proxy's shared light/dark palette. Pairs follow CTk appearance mode."""
 
-    bg: tuple = ("#F4F6F5", "#101A1A")
-    surface: tuple = ("#FFFFFF", "#162222")
-    surface_alt: tuple = ("#EDF2F0", "#1C2B29")
-    sidebar_bg: tuple = ("#E8EEEB", "#0C1515")
-    field_bg: tuple = ("#F8FAF9", "#12201F")
-    field_border: tuple = ("#D6E1DC", "#2A3D39")
-    code_bg: tuple = ("#EBF0ED", "#0D1716")
+    bg: tuple = ("#EEF2F1", "#141B1D")
+    surface: tuple = ("#F7FAF9", "#20292B")
+    surface_alt: tuple = ("#E7EFEB", "#2A3537")
+    sidebar_bg: tuple = ("#E2EBE7", "#192527")
+    field_bg: tuple = ("#F0F5F3", "#1B2527")
+    field_border: tuple = ("#CDDBD5", "#3A4C4D")
+    code_bg: tuple = ("#EAF1EE", "#182124")
+    glass_edge: tuple = ("#D5E2DC", "#405253")
+    glass_highlight: tuple = ("#FFFFFF", "#344749")
+    glass_glow: tuple = ("#D9EEE5", "#263D3B")
 
-    accent: tuple = ("#0D7163", "#69E4C7")
-    accent_hover: tuple = ("#095D52", "#84EDD5")
-    accent_soft: tuple = ("#DCEFE7", "#203D35")
-    on_accent: tuple = ("#FFFFFF", "#102D25")
-    text_primary: tuple = ("#152B27", "#EDF5F0")
-    text_secondary: tuple = ("#536B62", "#A5B9B1")
-    text_muted: tuple = ("#5D7268", "#7D958B")
+    accent: tuple = ("#0B7364", "#7ADCC4")
+    accent_hover: tuple = ("#095F54", "#96E6D1")
+    accent_soft: tuple = ("#D7EDE4", "#29443E")
+    on_accent: tuple = ("#FFFFFF", "#132D27")
+    text_primary: tuple = ("#152927", "#EFF5F3")
+    text_secondary: tuple = ("#4B635D", "#AEBFBA")
+    text_muted: tuple = ("#586E67", "#91A7A1")
 
     success: tuple = ("#247C59", "#78D7AD")
     warning: tuple = ("#9C6E1E", "#E8BC6B")
@@ -139,11 +142,11 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
         "CTk": {"fg_color": theme.bg},
         "CTkToplevel": {"fg_color": theme.bg},
         "CTkFrame": {
-            "corner_radius": 14, "fg_color": theme.surface,
-            "top_fg_color": theme.surface_alt, "border_color": theme.field_border,
+            "corner_radius": 16, "fg_color": theme.surface,
+            "top_fg_color": theme.surface_alt, "border_color": theme.glass_edge,
         },
         "CTkButton": {
-            "corner_radius": 10, "fg_color": theme.accent,
+            "corner_radius": 12, "fg_color": theme.accent,
             "hover_color": theme.accent_hover, "text_color": theme.on_accent,
             "border_color": theme.field_border, "text_color_disabled": theme.text_muted,
         },
@@ -192,10 +195,10 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
             "button_color": theme.field_border, "button_hover_color": theme.text_muted,
         },
         "CTkSegmentedButton": {
-            "corner_radius": 10, "border_width": 3, "fg_color": theme.surface_alt,
-            "selected_color": theme.accent_soft, "selected_hover_color": theme.field_border,
-            "unselected_color": theme.surface_alt,
-            "unselected_hover_color": theme.field_border,
+            "corner_radius": 14, "border_width": 4, "fg_color": theme.field_bg,
+            "selected_color": theme.glass_glow, "selected_hover_color": theme.accent_soft,
+            "unselected_color": theme.field_bg,
+            "unselected_hover_color": theme.surface_alt,
             "text_color": theme.text_primary, "text_color_disabled": theme.text_muted,
         },
         "CTkTextbox": {
@@ -213,6 +216,43 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
     }
     for widget, options in definitions.items():
         ctk.ThemeManager.theme[widget].update(options)
+
+
+def glass_panel(
+    ctk: Any, parent: Any, theme: CtkTheme, *,
+    tint: Optional[tuple] = None, radius: int = 18, **options: Any,
+) -> Any:
+    """Make an appearance-aware, framed surface on any desktop Tk backend."""
+    return ctk.CTkFrame(
+        parent, fg_color=theme.surface if tint is None else tint, corner_radius=radius,
+        border_width=1, border_color=theme.glass_edge, **options,
+    )
+
+
+def glass_highlight(ctk: Any, panel: Any, theme: CtkTheme, *, inset: int = 16) -> None:
+    """Draw a short falloff in the upper rim without compositing desktop pixels."""
+    from PIL import Image, ImageOps
+
+    ramp = Image.frombytes("L", (160, 1), bytes(
+        round(255 * max(0, 1 - abs(index / 159 - .31) / .31) ** 2)
+        for index in range(160)
+    ))
+    fill = panel.cget("fg_color")
+    image = ctk.CTkImage(
+        light_image=ImageOps.colorize(ramp, fill[0], theme.glass_highlight[0]),
+        dark_image=ImageOps.colorize(ramp, fill[1], theme.glass_highlight[1]),
+        size=(1, 2),
+    )
+    line = ctk.CTkLabel(panel, text="", image=image, width=0, height=2)
+    line.pack(fill="x", padx=inset, pady=(2, 0))
+
+    def fit(event: Any) -> None:
+        width = max(1, round(event.width / line._get_widget_scaling()))
+        if image.cget("size") != (width, 2):
+            image.configure(size=(width, 2))
+
+    tkinter.Misc.bind(line, "<Configure>", fit, add="+")
+
 
 def center_ctk_geometry(root: Any, width: int, height: int) -> None:
     sw = root.winfo_screenwidth()
@@ -407,20 +447,31 @@ def fit_ctk_label(label: Any, container: Any, *, inset: int = 0) -> None:
     tkinter.Misc.bind(container, "<Configure>", fit, add="+")
 
 
-def enable_ctk_button_keyboard(button: Any, *, focus_color: tuple) -> None:
-    """Add native Tab, Space and Enter behavior to an action button."""
+def enable_ctk_button_keyboard(
+    button: Any, *, focus_color: tuple, action: Optional[Callable[[], None]] = None,
+) -> None:
+    """Add native Tab, Space and Enter behavior to CTk actions and toggles."""
     normal_border = button.cget("border_color")
+    normal_width = button.cget("border_width")
+    command = button.invoke if action is None else action
 
     def can_focus(_path: str) -> bool:
         return button.cget("state") != tkinter.DISABLED
 
     def activate(_event: Any) -> str:
-        button.invoke()
+        if can_focus(""):
+            command()
         return "break"
+
+    def focus_changed(focused: bool) -> None:
+        button.configure(
+            border_color=focus_color if focused else normal_border,
+            border_width=max(1, normal_width) if focused else normal_width,
+        )
 
     # CTk's binding surface is its canvas. Tk focus traversal needs its Frame.
     tkinter.Frame.configure(button, takefocus=button.register(can_focus))
     for sequence in ("<Return>", "<space>"):
         tkinter.Misc.bind(button, sequence, activate, add="+")
-    tkinter.Misc.bind(button, "<FocusIn>", lambda _: button.configure(border_color=focus_color), add="+")
-    tkinter.Misc.bind(button, "<FocusOut>", lambda _: button.configure(border_color=normal_border), add="+")
+    tkinter.Misc.bind(button, "<FocusIn>", lambda _: focus_changed(True), add="+")
+    tkinter.Misc.bind(button, "<FocusOut>", lambda _: focus_changed(False), add="+")

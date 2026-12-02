@@ -20,9 +20,9 @@ from ui.connectivity import (
 )
 from ui.ctk_controls import (
     create_entry, create_checkbox, create_label, create_labeled_entry,
-    create_config_section, create_combobox,
+    create_action_button, create_config_section, create_combobox,
 )
-from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label
+from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label, glass_highlight, glass_panel
 from ui.icons import icon_image
 from ui.ctk_tooltip import attach_ctk_tooltip, attach_tooltip_to_widgets
 from ui.settings import validate_settings
@@ -119,17 +119,19 @@ def install_tray_config_form(
             else:
                 page.grid_remove()
 
+    rail = glass_panel(ctk, frame, theme, tint=theme.field_bg, radius=17)
+    rail.pack(fill="x", pady=(10, 12))
     navigation = ctk.CTkSegmentedButton(
-        frame, values=[t(f"settings.tab.{key}") for key in tab_keys],
-        command=select_page, height=42, corner_radius=13, border_width=4,
+        rail, values=[t(f"settings.tab.{key}") for key in tab_keys],
+        command=select_page, height=40, corner_radius=13, border_width=4,
         font=(theme.ui_font_family, 12, "bold"),
-        fg_color=theme.field_bg, selected_color=theme.accent_soft,
+        fg_color=theme.field_bg, selected_color=theme.glass_glow,
         selected_hover_color=theme.accent_soft,
         unselected_color=theme.field_bg,
-        unselected_hover_color=theme.field_border,
+        unselected_hover_color=theme.surface_alt,
         text_color=theme.text_primary, text_color_disabled=theme.text_secondary,
     )
-    navigation.pack(fill="x", pady=(12, 12))
+    navigation.pack(fill="x", padx=2, pady=2)
     for tab in navigation.winfo_children():
         if isinstance(tab, ctk.CTkButton):
             enable_ctk_button_keyboard(tab, focus_color=theme.accent)
@@ -144,7 +146,7 @@ def install_tray_config_form(
             scrollbar_button_hover_color=theme.text_secondary,
         )
         page.grid(row=0, column=0, sticky="nsew")
-        hint_panel = ctk.CTkFrame(page, fg_color=theme.surface_alt, corner_radius=12)
+        hint_panel = glass_panel(ctk, page, theme, tint=theme.surface_alt, radius=14)
         hint_panel.pack(fill="x", pady=(0, 12))
         hint = create_label(
             ctk, hint_panel, theme, t(f"settings.{key}_hint"),
@@ -219,14 +221,12 @@ def install_tray_config_form(
 
 
 def _create_header(ctk, frame, theme):
-    panel = ctk.CTkFrame(
-        frame, fg_color=theme.surface, corner_radius=18,
-        border_width=1, border_color=theme.field_border,
-    )
+    panel = glass_panel(ctk, frame, theme, tint=theme.glass_glow, radius=20)
     panel.pack(fill="x")
+    glass_highlight(ctk, panel, theme)
     header = ctk.CTkFrame(panel, fg_color="transparent")
-    header.pack(fill="x", padx=14, pady=(12, 0))
-    icon_tile = ctk.CTkFrame(header, fg_color=theme.accent_soft, corner_radius=13)
+    header.pack(fill="x", padx=14, pady=(9, 0))
+    icon_tile = glass_panel(ctk, header, theme, tint=theme.accent_soft, radius=13)
     icon_tile.pack(side="left", padx=(0, 10))
     ctk.CTkLabel(
         icon_tile, text="", image=icon_image("logo", theme, 28, color="accent"), width=44, height=44,
@@ -239,7 +239,7 @@ def _create_header(ctk, frame, theme):
         font=(theme.ui_font_family, 23, "bold"),
         text_color=theme.text_primary, anchor="w",
     ).pack(anchor="w")
-    version_plate = ctk.CTkFrame(header, fg_color=theme.field_bg, corner_radius=8)
+    version_plate = glass_panel(ctk, header, theme, tint=theme.field_bg, radius=8)
     version_plate.pack(side="right", padx=(8, 0))
     ctk.CTkLabel(
         version_plate, text=f"v{__version__}",
@@ -347,11 +347,11 @@ def _create_connection(ctk, frame, theme, cfg, default_config):
         secret_entry.configure(show="•")
         reveal_button.configure(text=t("button.show"))
 
-    ctk.CTkButton(
-        secret_heading, text=t("settings.regenerate"), width=118, height=28,
+    create_action_button(
+        ctk, secret_heading, theme, text=t("settings.regenerate"), width=118, height=28,
         image=icon_image("refresh", theme, 16), compound="left",
         font=(theme.ui_font_family, 12), corner_radius=10,
-        fg_color="transparent", hover_color=theme.field_bg,
+        fg_color="transparent", hover_color=theme.field_bg, border_width=0,
         text_color=theme.text_secondary,
         command=regenerate_secret,
     ).pack(side="right")
@@ -366,11 +366,9 @@ def _create_connection(ctk, frame, theme, cfg, default_config):
         secret_entry.configure(show="" if secret_visible else "•")
         reveal_button.configure(text=t("button.hide" if secret_visible else "button.show"))
 
-    reveal_button = ctk.CTkButton(
-        secret_input, text=t("button.show"), width=84, height=42, corner_radius=10,
-        font=(theme.ui_font_family, 12), fg_color=theme.field_bg,
-        hover_color=theme.field_border, text_color=theme.text_primary,
-        border_width=1, border_color=theme.field_border, command=toggle_secret,
+    reveal_button = create_action_button(
+        ctk, secret_input, theme, text=t("button.show"), width=84,
+        font=(theme.ui_font_family, 12), command=toggle_secret,
     )
     reveal_button.pack(side="right")
     attach_tooltip_to_widgets([secret_label, secret_entry], t("tip.secret"))
@@ -397,11 +395,9 @@ def _create_telegram_client(ctk, frame, theme, cfg):
         (t("button.browse"), 96, choose_client),
         (t("button.clear"), 86, lambda: path_var.set("")),
     )):
-        ctk.CTkButton(
-            row, text=text, width=width, height=42, corner_radius=10,
-            font=(theme.ui_font_family, 12), fg_color=theme.field_bg,
-            hover_color=theme.field_border, text_color=theme.text_primary,
-            border_width=1, border_color=theme.field_border, command=command,
+        create_action_button(
+            ctk, row, theme, text=text, width=width,
+            font=(theme.ui_font_family, 12), command=command,
         ).pack(side="left", padx=(0, 8) if index == 0 else 0)
     create_label(
         ctk, section, theme, t("settings.telegram_client_hint"),
@@ -417,7 +413,7 @@ def _create_dc(ctk, frame, theme, cfg, default_config):
     dc_textbox = ctk.CTkTextbox(
         dc_inner, width=_INNER_W, height=88,
         font=(theme.mono_font_family, 12), corner_radius=10,
-        fg_color=theme.bg, border_color=theme.field_border,
+        fg_color=theme.code_bg, border_color=theme.field_border,
         border_width=1, text_color=theme.text_primary,
     )
     dc_textbox.pack(fill="x")

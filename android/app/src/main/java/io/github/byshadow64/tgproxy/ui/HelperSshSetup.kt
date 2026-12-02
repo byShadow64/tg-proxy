@@ -1,6 +1,7 @@
 package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -8,7 +9,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -31,20 +35,29 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
     val stopped = state.status in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)
     LaunchedEffect(ssh.phase) { if (ssh.phase != SshSetupPhase.READY) password = "" }
     Column(Modifier.fillMaxWidth().testTag("ssh_setup"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(stringResource(R.string.ssh_setup_title), style = MaterialTheme.typography.titleMedium)
+        Text(
+            stringResource(R.string.ssh_setup_title),
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() },
+        )
         Text(stringResource(R.string.ssh_setup_body), style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(value = if (endpointEditable) ip else ssh.host,
             onValueChange = { ip = it.take(128) }, enabled = endpointEditable && !state.isSaving,
             label = { Text(stringResource(R.string.registry_ip)) }, singleLine = true,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
-            modifier = Modifier.fillMaxWidth().testTag("ssh_host"))
+            modifier = Modifier.fillMaxWidth().testTag("ssh_host"),
+            shape = RoundedCornerShape(14.dp), colors = glassFieldColors())
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(value = if (endpointEditable) port else ssh.port.toString(), onValueChange = { port = it.take(5) },
                 enabled = endpointEditable && !state.isSaving, label = { Text(stringResource(R.string.ssh_port)) }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f).testTag("ssh_port"))
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f).testTag("ssh_port"),
+                shape = RoundedCornerShape(14.dp), colors = glassFieldColors())
             OutlinedTextField(value = if (endpointEditable) user else ssh.user, onValueChange = { user = it.take(32) },
                 enabled = endpointEditable && !state.isSaving, label = { Text(stringResource(R.string.ssh_user)) }, singleLine = true,
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii), modifier = Modifier.weight(1f).testTag("ssh_user"))
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Ascii),
+                modifier = Modifier.weight(1f).testTag("ssh_user"),
+                shape = RoundedCornerShape(14.dp), colors = glassFieldColors())
         }
         if (endpointEditable) {
             Button(onClick = { actions.onProbeHelperSsh(ip.trim(), port, user.trim()) }, enabled = stopped && !state.isSaving,
@@ -53,9 +66,14 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
             }
         }
         if (ssh.phase == SshSetupPhase.CONFIRM_HOST_KEY || ssh.phase == SshSetupPhase.READY) {
-            Text(stringResource(R.string.ssh_key_verification), style = MaterialTheme.typography.bodySmall)
-            Text(ssh.keyType + "\n" + ssh.fingerprint, fontFamily = FontFamily.Monospace,
-                modifier = Modifier.testTag("ssh_fingerprint"), style = MaterialTheme.typography.bodySmall)
+            Column(
+                Modifier.fillMaxWidth().glassSurface(radius = 16.dp, inset = true).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(stringResource(R.string.ssh_key_verification), style = MaterialTheme.typography.bodySmall)
+                Text(ssh.keyType + "\n" + ssh.fingerprint, fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.testTag("ssh_fingerprint"), style = MaterialTheme.typography.bodySmall)
+            }
         }
         if (ssh.phase == SshSetupPhase.CONFIRM_HOST_KEY) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -71,7 +89,8 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
             OutlinedTextField(value = password, onValueChange = { password = it.take(1024) },
                 enabled = stopped && !state.isSaving, label = { Text(stringResource(R.string.ssh_password)) }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth().testTag("ssh_password"))
+                modifier = Modifier.fillMaxWidth().testTag("ssh_password"),
+                shape = RoundedCornerShape(14.dp), colors = glassFieldColors())
             Text(stringResource(R.string.ssh_password_memory), style = MaterialTheme.typography.bodySmall)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(registeredAccess, { registeredAccess = it }, modifier = Modifier.testTag("ssh_registered_access"))

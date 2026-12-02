@@ -32,9 +32,10 @@ class SidebarUpdates:
         self._animating = False
         self._closed = False
         self.button = ctk.CTkButton(
-            self.frame, text="", height=48, width=142, corner_radius=10,
+            self.frame, text="", height=48, width=142, corner_radius=12,
             font=(theme.ui_font_family, 11, "bold"),
             fg_color=theme.accent_soft, hover_color=theme.field_border,
+            border_width=1, border_color=theme.glass_edge,
             text_color=theme.accent, text_color_disabled=theme.text_muted,
             image=icon_image("restart", theme, 16, color="accent"),
             command=self.check,
@@ -53,7 +54,7 @@ class SidebarUpdates:
         self.progress_frame = ctk.CTkFrame(self.frame, fg_color="transparent", corner_radius=0)
         self.progress_bar = ctk.CTkProgressBar(
             self.progress_frame, width=142, height=5, corner_radius=3,
-            fg_color=theme.field_border, progress_color=theme.accent,
+            fg_color=theme.field_bg, progress_color=theme.accent,
             mode="determinate", indeterminate_speed=0.8,
         )
         self.progress_bar.pack(fill="x", pady=(5, 0))
