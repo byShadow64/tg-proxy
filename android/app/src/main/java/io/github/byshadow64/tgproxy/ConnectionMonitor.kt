@@ -1,12 +1,17 @@
 package io.github.byshadow64.tgproxy
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.RouteInfo
 import android.os.Build
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.InetAddress
@@ -33,6 +38,8 @@ internal interface DefaultNetworkSource {
         fun onPathChanged(network: Any, path: DefaultNetworkPath) {}
         fun onTransportsChanged(network: Any, transports: Set<Int>) {}
         fun onValidationChanged(network: Any, validated: Boolean) {}
+        fun onBlockedStatusChanged(network: Any, blocked: Boolean) {}
+        fun onLegacyIdleChanged(idle: Boolean) {}
     }
     fun current(): Any?
     fun register(listener: Listener)
@@ -106,8 +113,15 @@ internal class ConnectionMonitor internal constructor(private val source: Defaul
     }
 }
 
-internal class AndroidDefaultNetworkSource(private val manager: ConnectivityManager) : DefaultNetworkSource {
-    private val callbacks = IdentityHashMap<DefaultNetworkSource.Listener, ConnectivityManager.NetworkCallback>()
+internal class AndroidDefaultNetworkSource(
+    private val manager: ConnectivityManager,
+    private val legacyIdleContext: Context? = null,
+) : DefaultNetworkSource {
+    private class Registration(val networkCallback: ConnectivityManager.NetworkCallback) {
+        var idleReceiver: BroadcastReceiver? = null
+    }
+
+    private val callbacks = IdentityHashMap<DefaultNetworkSource.Listener, Registration>()
     override fun current(): Any? = manager.activeNetwork
 
     @Synchronized override fun register(listener: DefaultNetworkSource.Listener) {
@@ -134,19 +148,48 @@ internal class AndroidDefaultNetworkSource(private val manager: ConnectivityMana
                 listener.onTransportsChanged(network, routingTransports.filter(capabilities::hasTransport).toSet())
                 listener.onValidationChanged(network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
             }
+
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (listener.observesPath) listener.onBlockedStatusChanged(network, blocked)
+            }
         }
-        callbacks[listener] = callback
+        val registration = Registration(callback)
+        callbacks[listener] = registration
         try { manager.registerDefaultNetworkCallback(callback) }
         catch (failure: Exception) {
             callbacks.remove(listener)
             runCatching { manager.unregisterNetworkCallback(callback) }
             throw failure
         }
+        val context = legacyIdleContext ?: return
+        val power = context.getSystemService(PowerManager::class.java) ?: return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) {
+                    listener.onLegacyIdleChanged(power.isDeviceIdleMode)
+                }
+            }
+        }
+        try {
+            ContextCompat.registerReceiver(
+                context, receiver, IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        } catch (_: Exception) {
+            // An unavailable idle broadcast must not disable default-network monitoring.
+            return
+        }
+        registration.idleReceiver = receiver
+        listener.onLegacyIdleChanged(power.isDeviceIdleMode)
     }
 
     @Synchronized override fun unregister(listener: DefaultNetworkSource.Listener) {
-        val callback = callbacks.remove(listener) ?: return
-        manager.unregisterNetworkCallback(callback)
+        val registration = callbacks.remove(listener) ?: return
+        try {
+            manager.unregisterNetworkCallback(registration.networkCallback)
+        } finally {
+            registration.idleReceiver?.let { legacyIdleContext?.unregisterReceiver(it) }
+        }
     }
 
     private companion object {

@@ -148,6 +148,66 @@ class ServiceNetworkMonitorTest {
         assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
     }
 
+    @Test fun networkAccessRecoveryRetiresOldSessionsOnlyAfterAnObservedBlock() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
+        val callback = source.callback
+        callback.onBlockedStatusChanged(network, false)
+        callback.onBlockedStatusChanged(network, true)
+        callback.onBlockedStatusChanged(network, true)
+        callback.onBlockedStatusChanged(Any(), false)
+        assertTrue(changes.isEmpty())
+
+        repeat(5) { callback.onBlockedStatusChanged(network, false) }
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+    }
+
+    @Test fun oldBlockDoesNotCarryAcrossNetworkChangesOrRegistrations() {
+        val source = Source()
+        val network = source.network!!
+        val replacement = Any()
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes.add(it) }
+        monitor.start()
+        val old = source.callback
+        old.onBlockedStatusChanged(network, true)
+        old.onAvailable(replacement)
+        old.onBlockedStatusChanged(network, false)
+        old.onBlockedStatusChanged(replacement, false)
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+
+        old.onBlockedStatusChanged(replacement, true)
+        monitor.stop()
+        source.network = replacement
+        monitor.start()
+        old.onBlockedStatusChanged(replacement, false)
+        source.callback.onBlockedStatusChanged(replacement, false)
+        assertEquals(1, changes.size)
+    }
+
+    @Test fun legacyIdleRecoveryRetiresOldSessionsOnceAndIgnoresRetiredCallbacks() {
+        val source = Source()
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes.add(it) }
+        monitor.start()
+        val old = source.callback
+        old.onLegacyIdleChanged(false)
+        old.onLegacyIdleChanged(true)
+        old.onLegacyIdleChanged(true)
+        assertTrue(changes.isEmpty())
+        repeat(5) { old.onLegacyIdleChanged(false) }
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+
+        old.onLegacyIdleChanged(true)
+        monitor.stop()
+        monitor.start()
+        old.onLegacyIdleChanged(false)
+        source.callback.onLegacyIdleChanged(false)
+        assertEquals(1, changes.size)
+    }
+
     @Test fun sameHandleTransportChangeIsKeptSeparateFromUnrelatedOrStaleCallbacks() {
         val source = Source()
         val old = source.network!!

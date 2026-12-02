@@ -38,4 +38,8 @@ class SecureSettingsStore(context: Context, private val alias: String = "tgproxy
             if (!prefs.edit().putString("encrypted_v1", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()) throw StoreException()
         } catch (_: Exception) { throw StoreException() }
     }
+
+    @Synchronized internal fun clear() {
+        if (!prefs.edit().remove("encrypted_v1").commit()) throw StoreException()
+    }
 }
