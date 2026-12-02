@@ -1,6 +1,7 @@
 # TG Proxy for Linux
 
-This fork publishes a Windows executable and an Ubuntu helper archive. Linux tray/CLI entry points remain available from source; fork-specific `.deb`, `.rpm` and AUR packages are not published.
+Run the Linux tray app and console proxy from source. An Ubuntu installer archive
+is available for the separate Helper service on a VPS.
 
 ```bash
 git clone https://github.com/byShadow64/tg-proxy.git

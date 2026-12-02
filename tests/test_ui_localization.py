@@ -491,6 +491,8 @@ class NativeSettingsAndOnboardingTest(NativeUiTest):
             ctk_tray_ui.install_tray_config_buttons(
                 self.ctk, footer, self.theme, on_save=saved, on_cancel=cancelled)
             self.show(root, "560x560")
+            save_button = self.button(footer, "button.save")
+            cancel_button = self.button(footer, "button.cancel")
             navigation = next(widget for widget in descendants(root)
                               if isinstance(widget, self.ctk.CTkSegmentedButton))
             self.assertInside(navigation, root)
@@ -506,7 +508,7 @@ class NativeSettingsAndOnboardingTest(NativeUiTest):
                          and widget._parent_frame.winfo_ismapped()]
                 self.assertEqual(len(pages), 1)
                 self.assertInside(pages[0]._parent_canvas, root)
-                for action in (self.button(root, "button.save"), self.button(root, "button.cancel")):
+                for action in (save_button, cancel_button):
                     self.assertInside(action, root)
             self.assertEqual(form.secret_var.get(), "a" * 32)
             secret_entry = next(widget for widget in descendants(root)
@@ -524,8 +526,8 @@ class NativeSettingsAndOnboardingTest(NativeUiTest):
             self.assertIsInstance(validated, dict)
             self.assertEqual(validated["secret"], "a" * 32)
             self.assertEqual(validated["language"], language)
-            self.button(root, "button.save").invoke()
-            self.button(root, "button.cancel").invoke()
+            save_button.invoke()
+            cancel_button.invoke()
             saved.assert_called_once()
             cancelled.assert_called_once()
             root.destroy()

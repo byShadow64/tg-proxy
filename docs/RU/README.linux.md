@@ -1,6 +1,7 @@
 # TG Proxy для Linux
 
-Этот fork публикует готовый Windows EXE и архив Ubuntu helper. Linux tray/CLI entry point сохранены в исходниках; пакеты `.deb`, `.rpm` и AUR этой версии fork не публикуются.
+Панель TG Proxy в системном трее и консольный прокси на Linux запускаются из
+исходников. Для отдельного Helper на VPS есть архив с установщиком Ubuntu.
 
 ## Запуск из исходников
 

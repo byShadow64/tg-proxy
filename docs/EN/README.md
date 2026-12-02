@@ -24,11 +24,14 @@ Disable the proxy in Telegram before exiting TG Proxy.
 
 ## Platforms
 
-- **Windows 10/11 x64.** System tray, connection log, startup at login and
-  portable mode. You can restrict local proxy connections to a selected
-  `Telegram.exe`.
-- **Android 8.0+ · dev.** Background operation, a Stop action in the
-  notification, a log and in-app help. [Guide and screenshots (Russian)](../../android/README.md#интерфейс).
+- **Windows 10/11 x64.** A tray dashboard with speed graphs, a connection log,
+  startup at login and portable mode. You can restrict local proxy connections
+  to a selected `Telegram.exe`.
+- **Android 8.0+ · dev.** Speed graphs, tap and swipe navigation, background
+  operation, a Stop action in the notification, a log and in-app help.
+  [Guide and screenshots (Russian)](../../android/README.md#интерфейс).
+- **Linux and macOS.** Tray and console operation from source.
+  [Linux](README.linux.md) · [macOS](README.macos.md).
 
 Both clients support Russian and English, light and dark themes.
 

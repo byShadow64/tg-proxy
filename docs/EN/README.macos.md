@@ -1,6 +1,7 @@
 # TG Proxy for macOS
 
-The original Flowseal macOS entry point remains in source. This fork currently publishes Windows 10/11 x64 binaries; a fork-specific DMG is not available.
+Run TG Proxy on macOS from source using the original Flowseal menu bar
+entry point or the console proxy.
 
 Use a Python build with Tk support. CustomTkinter and PyObjC are installed from the project metadata.
 
@@ -12,4 +13,6 @@ python3 -m venv .venv
 .venv/bin/tg-ws-proxy-tray-macos
 ```
 
-Configure Telegram Desktop with an MTProto proxy at `127.0.0.1:1443` and the secret from settings. See [building from source](BuildFromSource.md).
+Use `.venv/bin/tg-ws-proxy` for the console proxy. Configure Telegram Desktop
+with an MTProto proxy at `127.0.0.1:1443` and the secret from settings.
+See [building from source](BuildFromSource.md).

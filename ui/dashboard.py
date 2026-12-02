@@ -20,6 +20,9 @@ from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
+UPLOAD_ACCENT = ("#386AA1", "#9CBFFD")
+
+
 class DashboardView:
     def __init__(self, ctk, root, theme: CtkTheme, config: dict, *,
                  running, on_telegram, on_settings, on_restart,
@@ -60,7 +63,8 @@ class DashboardView:
             side="left", padx=(0, 10))
         ctk.CTkLabel(brand, text="TG Proxy", font=(theme.ui_font_family, 18, "bold"),
                      text_color=theme.text_primary).pack(side="left")
-        navigation = ctk.CTkFrame(sidebar, fg_color="transparent")
+        navigation = ctk.CTkFrame(sidebar, fg_color=theme.field_bg, corner_radius=15,
+                                  border_width=1, border_color=theme.field_border)
         navigation.grid(row=1, column=0, sticky="ew", padx=12)
         self.overview_button = self._nav(navigation, "dashboard.overview", "overview", self.show_overview)
         self.logs_button = self._nav(navigation, "logs.title", "activity", self.show_logs)
@@ -77,27 +81,22 @@ class DashboardView:
                      font=(theme.mono_font_family, 11), text_color=theme.text_muted).pack(fill="x")
 
         main = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
-        main.grid(row=0, column=1, sticky="nsew", padx=28, pady=(25, 22))
+        main.grid(row=0, column=1, sticky="nsew", padx=24, pady=(24, 20))
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
         header = ctk.CTkFrame(main, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 20))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 16))
         header.grid_columnconfigure(0, weight=1)
         self.page_title = ctk.CTkLabel(
-            header, text="", anchor="w", font=(theme.ui_font_family, 25, "bold"),
+            header, text="", anchor="w", font=(theme.ui_font_family, 28, "bold"),
             text_color=theme.text_primary,
         )
         self.page_title.grid(row=0, column=0, sticky="w")
-        self.page_subtitle = ctk.CTkLabel(
-            header, text="", anchor="w", font=(theme.ui_font_family, 12),
-            text_color=theme.text_secondary,
-        )
-        self.page_subtitle.grid(row=1, column=0, sticky="w", pady=(3, 0))
         self.status = ctk.CTkLabel(
-            header, text="", corner_radius=9, padx=12, height=30,
+            header, text="", corner_radius=15, padx=13, height=32,
             font=(theme.ui_font_family, 11, "bold"),
         )
-        self.status.grid(row=0, column=1, rowspan=2, sticky="e", padx=(10, 0))
+        self.status.grid(row=0, column=1, sticky="e", padx=(10, 0))
         body = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
@@ -111,24 +110,40 @@ class DashboardView:
         self.overview.grid_columnconfigure(0, weight=1)
 
         hero = self._surface(self.overview)
-        hero.grid(row=0, column=0, sticky="ew", pady=(0, 16))
+        hero.grid(row=0, column=0, sticky="ew", pady=(0, 14))
         hero.grid_columnconfigure(0, weight=1)
         intro = ctk.CTkFrame(hero, fg_color="transparent")
-        intro.grid(row=0, column=0, sticky="nsew", padx=22, pady=21)
+        intro.grid(row=0, column=0, sticky="nsew", padx=20, pady=18)
+        intro_label = ctk.CTkFrame(intro, fg_color="transparent")
+        intro_label.pack(anchor="w")
+        ctk.CTkLabel(intro_label, text="", height=21, width=15,
+                     image=icon_image("connection", theme, 15, color="accent")).pack(side="left", padx=(0, 5))
         self._localized(ctk.CTkLabel(
-            intro, height=14, anchor="w", font=(theme.ui_font_family, 10, "bold"), text_color=theme.accent,
-        ), "dashboard.local_channel").pack(anchor="w")
+            intro_label, height=21, anchor="w",
+            font=(theme.ui_font_family, 10, "bold"), text_color=theme.accent,
+        ), "dashboard.local_channel").pack(side="left")
         self.connection_title = ctk.CTkLabel(
             intro, text="", height=36, anchor="w", font=(theme.ui_font_family, 25, "bold"),
             text_color=theme.text_primary,
         )
-        self.connection_title.pack(anchor="w", pady=(9, 3))
+        self.connection_title.pack(anchor="w", pady=(4, 1))
+        connections = ctk.CTkFrame(intro, fg_color="transparent")
+        connections.pack(anchor="w")
+        self.metrics, self.metric_details = {}, {}
+        self.metrics["connections"] = ctk.CTkLabel(
+            connections, text="0", height=22, fg_color=theme.accent_soft, corner_radius=6, padx=7,
+            font=(theme.mono_font_family, 12, "bold"), text_color=theme.accent,
+        )
+        self.metrics["connections"].pack(side="left", padx=(0, 7))
         self._localized(ctk.CTkLabel(
-            intro, height=24, anchor="w", justify="left", wraplength=310,
-            font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
-        ), "dashboard.connect_hint").pack(fill="x")
+            connections, height=22, font=(theme.ui_font_family, 11), text_color=theme.text_secondary,
+        ), "dashboard.connections").pack(side="left")
+        self.metric_details["connections"] = ctk.CTkLabel(
+            connections, height=22, font=(theme.ui_font_family, 10), text_color=theme.text_muted,
+        )
+        self.metric_details["connections"].pack(side="left", padx=(10, 0))
         connection_actions = ctk.CTkFrame(intro, fg_color="transparent")
-        connection_actions.pack(anchor="w", pady=(18, 0))
+        connection_actions.pack(anchor="w", pady=(13, 0))
         self.telegram_button = self._localized(ctk.CTkButton(
             connection_actions, height=40, corner_radius=10, font=(theme.ui_font_family, 12, "bold"),
             fg_color=theme.accent, hover_color=theme.accent_hover, text_color=theme.on_accent,
@@ -145,8 +160,9 @@ class DashboardView:
             image=icon_image("stop", theme, 15, color="danger"), command=self.stop_proxy,
         )
         self.stop_button.pack(side="left", padx=(10, 0))
-        endpoint = ctk.CTkFrame(hero, width=178, fg_color=theme.surface_alt, corner_radius=12)
-        endpoint.grid(row=0, column=1, sticky="nsew", padx=(0, 16), pady=16)
+        endpoint = ctk.CTkFrame(hero, width=178, fg_color=theme.code_bg, corner_radius=14,
+                               border_color=theme.field_border, border_width=1)
+        endpoint.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=12)
         endpoint.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(endpoint, text="", image=icon_image("connection", theme, 24, color="accent"),
                      anchor="w").grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
@@ -169,56 +185,50 @@ class DashboardView:
         ), "dashboard.copy_link")
         self.copy_button.grid(row=3, column=0, sticky="w", padx=8, pady=(0, 10))
 
-        metrics = self._surface(self.overview)
-        metrics.grid(row=1, column=0, sticky="ew", pady=(0, 16))
-        self.metrics, self.metric_details = {}, {}
-        for index, (name, key) in enumerate((
-            ("connections", "dashboard.connections"),
-            ("down", "dashboard.downloaded"), ("up", "dashboard.uploaded"),
-        )):
-            metrics.grid_columnconfigure(index * 2, weight=1, uniform="metric")
-            column = ctk.CTkFrame(metrics, fg_color="transparent", width=1)
-            column.grid(row=0, column=index * 2, sticky="nsew", padx=20, pady=15)
-            self._localized(ctk.CTkLabel(
-                column, height=18, anchor="w", font=(theme.ui_font_family, 11), text_color=theme.text_secondary,
-            ), key).pack(anchor="w")
-            self.metrics[name] = ctk.CTkLabel(
-                column, text="0", height=34, anchor="w", font=(theme.ui_font_family, 25, "bold"),
-                text_color=theme.text_primary,
-            )
-            self.metrics[name].pack(anchor="w", pady=(5, 0))
-            self.metric_details[name] = ctk.CTkLabel(
-                column, text="", height=16, anchor="w", font=(theme.ui_font_family, 10), text_color=theme.text_muted,
-            )
-            self.metric_details[name].pack(anchor="w")
-            if index < 2:
-                ctk.CTkFrame(metrics, width=1, height=46, corner_radius=0,
-                             fg_color=theme.field_border).grid(row=0, column=index * 2 + 1)
-
         traffic = self._surface(self.overview)
-        traffic.grid(row=2, column=0, sticky="ew", pady=(0, 16))
+        traffic.grid(row=1, column=0, sticky="ew", pady=(0, 14))
         traffic_header = ctk.CTkFrame(traffic, fg_color="transparent")
-        traffic_header.pack(fill="x", padx=20, pady=(15, 0))
+        traffic_header.pack(fill="x", padx=17, pady=(14, 8))
+        ctk.CTkLabel(
+            traffic_header, text="", height=22, width=18, image=icon_image("activity", theme, 18, color="accent"),
+        ).pack(side="left", padx=(0, 6))
         self._localized(ctk.CTkLabel(
-            traffic_header, height=22, font=(theme.ui_font_family, 13, "bold"), text_color=theme.text_primary,
-        ), "dashboard.traffic").pack(side="left")
-        self.rate_label = ctk.CTkLabel(
-            traffic_header, text="", height=22, font=(theme.mono_font_family, 11), text_color=theme.accent,
-        )
-        self.rate_label.pack(side="right")
-        self.chart = TrafficChart(ctk, traffic, theme, self.history)
-        self.chart.frame.pack(fill="x", padx=20, pady=(5, 0))
-        legend = ctk.CTkFrame(traffic, fg_color="transparent")
-        legend.pack(fill="x", padx=20, pady=(0, 14))
+            traffic_header, height=22,
+            font=(theme.ui_font_family, 15, "bold"), text_color=theme.text_primary,
+        ), "dashboard.network_speed").pack(side="left")
         self._localized(ctk.CTkLabel(
-            legend, height=16, font=(theme.ui_font_family, 10), text_color=theme.text_muted,
-        ), "dashboard.last_minute").pack(side="left")
-        self._localized(ctk.CTkLabel(
-            legend, height=16, font=(theme.ui_font_family, 10), text_color=theme.accent,
-        ), "dashboard.download_legend").pack(side="right")
-        self._localized(ctk.CTkLabel(
-            legend, height=16, font=(theme.ui_font_family, 10), text_color=theme.text_muted,
-        ), "dashboard.upload_legend").pack(side="right", padx=(0, 14))
+            traffic_header, height=22, font=(theme.ui_font_family, 10), text_color=theme.text_muted,
+        ), "dashboard.last_minute").pack(side="right")
+        speed_panels = ctk.CTkFrame(traffic, fg_color="transparent")
+        speed_panels.pack(fill="x", padx=13, pady=(0, 13))
+        speed_panels.grid_columnconfigure((0, 1), weight=1, uniform="speed")
+        self.speed_rates, self.speed_totals, self.charts = {}, {}, {}
+        for column, (key, caption, arrow, color, series) in enumerate((
+            ("down", "dashboard.download_speed", "arrow-down", theme.accent, 2),
+            ("up", "dashboard.upload_speed", "arrow-up", UPLOAD_ACCENT, 1),
+        )):
+            panel = ctk.CTkFrame(speed_panels, width=1, fg_color=theme.surface_alt, corner_radius=14)
+            panel.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
+            panel_title = ctk.CTkFrame(panel, fg_color="transparent")
+            panel_title.pack(fill="x", padx=14, pady=(10, 0))
+            ctk.CTkLabel(panel_title, text="", height=20, width=15,
+                         image=icon_image(arrow, theme, 15, color=color)).pack(side="left", padx=(0, 5))
+            self._localized(ctk.CTkLabel(
+                panel_title, height=20,
+                font=(theme.ui_font_family, 11, "bold"), text_color=theme.text_secondary, anchor="w",
+            ), caption).pack(side="left")
+            self.speed_rates[key] = ctk.CTkLabel(
+                panel, text="", height=34, font=(theme.mono_font_family, 24, "bold"),
+                text_color=theme.text_primary, anchor="w",
+            )
+            self.speed_rates[key].pack(fill="x", padx=14)
+            self.speed_totals[key] = ctk.CTkLabel(
+                panel, text="", height=18, font=(theme.ui_font_family, 11),
+                text_color=theme.text_secondary, anchor="w",
+            )
+            self.speed_totals[key].pack(fill="x", padx=14)
+            self.charts[key] = TrafficChart(ctk, panel, theme, self.history, series=series, accent=color)
+            self.charts[key].frame.pack(fill="x", padx=9, pady=(3, 6))
 
         self.connection_diagnostics = ConnectionDiagnostics(
             ctk, self.overview, theme,
@@ -226,10 +236,10 @@ class DashboardView:
             running=self.running, on_restart=on_restart,
             on_routes=on_routes or on_settings, on_telegram=on_telegram,
         )
-        self.connection_diagnostics.frame.grid(row=3, column=0, sticky="ew", pady=(0, 16))
+        self.connection_diagnostics.frame.grid(row=2, column=0, sticky="ew", pady=(0, 14))
 
         routing = ctk.CTkFrame(self.overview, fg_color="transparent")
-        routing.grid(row=4, column=0, sticky="ew", pady=(0, 4), padx=2)
+        routing.grid(row=3, column=0, sticky="ew", pady=(0, 4), padx=2)
         routing.grid_columnconfigure(0, weight=1)
         self.routes = ctk.CTkLabel(
             routing, text="", width=1, anchor="w", justify="left", wraplength=500,
@@ -261,7 +271,7 @@ class DashboardView:
         self.refresh()
 
     def _surface(self, parent):
-        return self.ctk.CTkFrame(parent, fg_color=self.theme.surface, corner_radius=15,
+        return self.ctk.CTkFrame(parent, fg_color=self.theme.surface, corner_radius=18,
                                 border_width=1, border_color=self.theme.field_border)
 
     def _localized(self, widget, key):
@@ -271,18 +281,16 @@ class DashboardView:
 
     def _nav(self, parent, key, icon, callback):
         button = self._localized(self.ctk.CTkButton(
-            parent, height=42, corner_radius=10, anchor="w", border_spacing=12,
+            parent, height=41, corner_radius=11, anchor="w", border_spacing=12,
             image=icon_image(icon, self.theme, 18), font=(self.theme.ui_font_family, 12),
             fg_color="transparent", hover_color=self.theme.surface_alt,
             text_color=self.theme.text_secondary, command=callback,
         ), key)
-        button.pack(fill="x", pady=3)
+        button.pack(fill="x", padx=4, pady=3)
         return button
 
     def _page_labels(self):
         self.page_title.configure(text=t("logs.title" if self.logs_visible else "dashboard.overview"))
-        self.page_subtitle.configure(text=t("dashboard.logs_subtitle" if self.logs_visible
-                                           else "dashboard.subtitle"))
         for button, active in ((self.overview_button, not self.logs_visible), (self.logs_button, self.logs_visible)):
             button.configure(fg_color=self.theme.accent_soft if active else "transparent",
                              text_color=self.theme.accent if active else self.theme.text_secondary)
@@ -385,12 +393,12 @@ class DashboardView:
             self.metrics["connections"].configure(text=str(stats.connections_active))
             self.metric_details["connections"].configure(text=t(
                 "dashboard.total_connections", count=f"{stats.connections_total:,}".replace(",", " ")))
-            for key, amount in (("up", stats.bytes_up), ("down", stats.bytes_down)):
-                self.metrics[key].configure(text=human_bytes(amount))
-                self.metric_details[key].configure(text=t("dashboard.since_start"))
-            up, down = self.history.sample(stats.bytes_up, stats.bytes_down, now)
-            self.rate_label.configure(text=t("dashboard.rate", down=human_bytes(down), up=human_bytes(up)))
-            self.chart.refresh()
+            uploaded, downloaded = stats.bytes_up, stats.bytes_down
+            up, down = self.history.sample(uploaded, downloaded, now)
+            for key, rate, total in (("down", down, downloaded), ("up", up, uploaded)):
+                self.speed_rates[key].configure(text=t("dashboard.speed_value", value=human_bytes(rate)))
+                self.speed_totals[key].configure(text=t("dashboard.traffic_total", value=human_bytes(total)))
+                self.charts[key].refresh()
             self.routes.configure(text=t(
                 "dashboard.route_counts", helper=stats.connections_helper,
                 websocket=stats.connections_ws, cloudflare=stats.connections_cfproxy,

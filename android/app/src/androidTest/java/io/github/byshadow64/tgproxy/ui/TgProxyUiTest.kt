@@ -26,10 +26,12 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
@@ -42,6 +44,9 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Density
@@ -151,6 +156,73 @@ class TgProxyUiTest {
         val metrics = compose.onNodeWithTag("session_metrics").getUnclippedBoundsInRoot()
         assertTrue("Connection actions must precede statistics", copy.bottom <= metrics.top)
         captureReview("connection-actions-first", "Fake running profile: connection actions before statistics")
+    }
+
+    @Test
+    fun horizontalSwipesAndTapsSelectTheSameTabs() {
+        var starts = 0
+        render(actions = TgProxyActions(onStart = { starts++ }))
+        val pages = compose.onNodeWithTag("tab_pages")
+        pages.performTouchInput { swipeLeft(startX = width * .8f, endX = width * .2f) }
+        compose.onNodeWithTag("nav_1").assertIsSelected()
+        compose.onNodeWithTag("routes_content").assertIsDisplayed()
+        pages.performTouchInput { swipeLeft(startX = width * .8f, endX = width * .2f) }
+        compose.onNodeWithTag("nav_2").assertIsSelected()
+        compose.onNodeWithTag("journal_content").assertIsDisplayed()
+        pages.performTouchInput { swipeRight(startX = width * .2f, endX = width * .8f) }
+        compose.onNodeWithTag("nav_1").assertIsSelected()
+        compose.onNodeWithTag("nav_3").performClick().assertIsSelected()
+        compose.onNodeWithTag("help_content").assertIsDisplayed()
+        compose.onNodeWithTag("nav_0").performClick().assertIsSelected()
+        compose.onNodeWithTag("overview_content").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(0, starts) }
+    }
+
+    @Test
+    fun leavingRoutesReleasesEditorFocusButKeepsTheDraft() {
+        render()
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "field_localPort")
+        val field = compose.onNodeWithTag("field_localPort")
+        field.performClick().assertIsFocused()
+        field.performTextReplacement("2443")
+        compose.onNodeWithTag("nav_2").performClick().assertIsSelected()
+        field.assertDoesNotExist()
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "field_localPort")
+        field.assertTextContains("2443")
+    }
+
+    @Test
+    fun downloadAndUploadRatesRenderFromSeparateProxyMeasurements() {
+        var state by mutableStateOf(TgProxyUiState(
+            status = ProxyStatus.RUNNING, runningPort = 1443,
+            metrics = UiMetrics(bytesReceived = 6L shl 20, bytesSent = 2L shl 20,
+                trafficHistory = listOf(TrafficRate(18L shl 10, 7L shl 10))),
+        ))
+        compose.setContent { TgProxyApp(state, TgProxyActions()) }
+        scrollTo("overview_content", "network_speed")
+        compose.onNodeWithTag("download_rate").assertTextContains("18", substring = true)
+        compose.onNodeWithTag("upload_rate").assertTextContains("7", substring = true)
+        compose.onNodeWithTag("download_total").assertTextContains("6", substring = true)
+        compose.onNodeWithTag("upload_total").assertTextContains("2", substring = true)
+        compose.runOnIdle { state = state.copy(metrics = UiMetrics()) }
+        compose.onNodeWithTag("download_rate").assertTextContains("0", substring = true)
+        compose.onNodeWithTag("upload_rate").assertTextContains("0", substring = true)
+    }
+
+    @Test
+    fun backgroundHelpButtonsHaveRoomBetweenTheirTouchTargets() {
+        render()
+        compose.onNodeWithTag("nav_3").performClick()
+        scrollTo("help_content", "help_background_toggle")
+        compose.onNodeWithTag("help_background_toggle").performClick()
+        scrollTo("help_content", "help_battery")
+        val notifications = compose.onNodeWithTag("help_notifications").getUnclippedBoundsInRoot()
+        val battery = compose.onNodeWithTag("help_battery").getUnclippedBoundsInRoot()
+        assertTrue("Background actions need a visible gap", battery.top - notifications.bottom >= 8.dp)
+        assertTrue("Notifications needs a full touch target", notifications.bottom - notifications.top >= 48.dp)
+        assertTrue("Battery settings needs a full touch target", battery.bottom - battery.top >= 48.dp)
     }
 
     @Test
@@ -445,7 +517,8 @@ class TgProxyUiTest {
         compose.runOnIdle { assertEquals(1, probes); assertEquals(0, deployments) }
         compose.onNodeWithTag("ssh_password").assertDoesNotExist()
         scrollTo("routes_content", "ssh_confirm_key"); compose.onNodeWithTag("ssh_confirm_key").assertIsNotEnabled()
-        scrollTo("routes_content", "ssh_key_checked"); compose.onNodeWithTag("ssh_key_checked").performClick()
+        scrollTo("routes_content", "ssh_key_checked"); compose.onNodeWithTag("ssh_key_checked").performClick().assertIsOn()
+        compose.onNodeWithTag("nav_1").assertIsSelected()
         scrollTo("routes_content", "ssh_confirm_key"); compose.onNodeWithTag("ssh_confirm_key").performClick()
         scrollTo("routes_content", "ssh_password")
         compose.onNodeWithTag("ssh_password").assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password)).performTextReplacement(fakePassword)
@@ -814,8 +887,7 @@ class TgProxyUiTest {
         compose.onNodeWithTag("nav_3").performClick()
         // Help is informational: opening it must not enroll a device or start a proxy.
         compose.runOnIdle { assertEquals(0, connections) }
-        scrollTo("help_content", "help_helper_toggle")
-        compose.onNodeWithTag("help_helper_toggle").performClick()
+        // The pager retains an opened topic when we return to Help.
         scrollTo("help_content", "import_link_help")
         compose.onNodeWithTag("import_link_help").performClick()
         compose.onNodeWithTag("link_dialog").assertIsDisplayed()
@@ -1031,8 +1103,19 @@ class TgProxyUiTest {
     }
 
     private fun scrollTo(containerTag: String, targetTag: String) {
-        compose.onNodeWithTag(containerTag).performScrollToNode(hasTestTag(targetTag))
-        compose.onNodeWithTag(targetTag).performScrollTo()
+        val container = compose.onNodeWithTag(containerTag)
+        val target = compose.onNodeWithTag(targetTag)
+        container.performScrollToNode(hasTestTag(targetTag))
+        target.performScrollTo()
+        // A lazy list draws below the floating rail. A physical click must land above it.
+        val bounds = target.getUnclippedBoundsInRoot()
+        val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
+        val overlap = (bounds.top + bounds.bottom) / 2 - safeBottom
+        if (overlap > 0.dp) {
+            container.performSemanticsAction(SemanticsActions.ScrollBy) { action ->
+                action(0f, with(compose.density) { overlap.toPx() })
+            }
+        }
     }
 
     private fun assertNoLegacyHelperEditors() {
