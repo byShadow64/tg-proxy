@@ -5,6 +5,7 @@ from tkinter import TclError
 from unittest import mock
 
 from ui.ctk_controls import _focus_border
+from ui.ctk_theme import enable_ctk_button_keyboard
 
 
 class FocusBorderTest(unittest.TestCase):
@@ -39,6 +40,40 @@ class FocusBorderTest(unittest.TestCase):
         self.widget.configure.side_effect = RuntimeError("Synthetic programming error")
         with self.assertRaises(RuntimeError):
             self.handlers["<FocusIn>"]()
+
+
+class ButtonFocusTest(unittest.TestCase):
+    def setUp(self):
+        self.handlers = {}
+        self.button = mock.Mock()
+        self.button.winfo_exists.return_value = True
+        self.border = ("light-border", "dark-border")
+        self.focus = ("light-focus", "dark-focus")
+        self.button.cget.side_effect = {
+            "border_color": self.border, "border_width": 0, "state": "normal",
+        }.__getitem__
+
+        def capture_binding(_widget, event, handler, *, add):
+            self.assertEqual(add, "+")
+            self.handlers[event] = handler
+
+        with mock.patch("tkinter.Frame.configure"), mock.patch(
+            "tkinter.Misc.bind", side_effect=capture_binding,
+        ):
+            enable_ctk_button_keyboard(self.button, focus_color=self.focus)
+
+    def test_focus_accepts_both_tk_callback_forms(self):
+        for arguments in ((), (SimpleNamespace(widget=self.button),)):
+            with self.subTest(arguments=len(arguments)):
+                self.handlers["<FocusIn>"](*arguments)
+                self.button.configure.assert_called_with(border_color=self.focus, border_width=1)
+                self.handlers["<FocusOut>"](*arguments)
+                self.button.configure.assert_called_with(border_color=self.border, border_width=0)
+
+    def test_pending_focus_out_can_run_after_destroy(self):
+        self.button.winfo_exists.return_value = False
+        self.handlers["<FocusOut>"]()
+        self.button.configure.assert_not_called()
 
 
 if __name__ == "__main__":
