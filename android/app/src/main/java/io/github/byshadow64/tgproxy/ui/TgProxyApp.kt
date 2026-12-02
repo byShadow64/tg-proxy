@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -118,6 +119,7 @@ import java.text.NumberFormat
 fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: Int = 0) {
     TgProxyTheme {
         val pager = rememberPagerState(pageCount = { 4 })
+        val pageDragging by pager.interactionSource.collectIsDraggedAsState()
         val focus = LocalFocusManager.current
         val view = LocalView.current
         val inputMethod = LocalContext.current.getSystemService(InputMethodManager::class.java)
@@ -228,6 +230,8 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                     lensBackdrop = { GlassBackdropSample(backdrop, it, refract = true) },
                     railBackdrop = { GlassBackdropSample(backdrop, it, refract = false) },
                     pagePosition = { pager.currentPage + pager.currentPageOffsetFraction },
+                    isPageScrolling = { pager.isScrollInProgress },
+                    pageDragging = pageDragging,
                 ) { index -> Glyph(icons[index]) }
             },
         ) { padding ->

@@ -60,6 +60,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.BuildConfig
+import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -69,6 +70,7 @@ import org.junit.runner.RunWith
 import org.json.JSONObject
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 /** Fake state and callbacks only: these tests never start a service or open a network connection. */
 @OptIn(ExperimentalTestApi::class)
@@ -181,6 +183,57 @@ class TgProxyUiTest {
         compose.onNodeWithTag("nav_0").performClick().assertIsSelected()
         compose.onNodeWithTag("overview_content").assertIsDisplayed()
         compose.runOnIdle { assertEquals(0, starts) }
+    }
+
+    @Test
+    fun tappingDistantTabsMovesAndDeformsTheLensWithoutSnapping() {
+        var page by mutableStateOf(0)
+        val labels = listOf("Overview", "Routes", "Journal", "Help")
+        val select: (Int) -> Unit = { page = it }
+        compose.setContent {
+            TgProxyTheme {
+                GlassTabBar(labels, page, select, select, pagePosition = { page.toFloat() }) {}
+            }
+        }
+
+        fun tapTab(index: Int) = compose.onNodeWithTag("nav_$index").performTouchInput {
+            down(center)
+            up()
+        }
+
+        val lens = compose.onNodeWithTag("glass_tab_lens", useUnmergedTree = true)
+        val start = lens.fetchSemanticsNode().boundsInRoot
+        val lastTab = compose.onNodeWithTag("nav_3").fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        try {
+            tapTab(3)
+            compose.mainClock.advanceTimeBy(112)
+            val travelling = lens.fetchSemanticsNode().boundsInRoot
+            compose.mainClock.advanceTimeBy(144)
+            val landing = lens.fetchSemanticsNode().boundsInRoot
+            compose.mainClock.advanceTimeBy(900)
+            val settled = lens.fetchSemanticsNode().boundsInRoot
+            val progress = (travelling.center.x - start.center.x) / (settled.center.x - start.center.x)
+            assertTrue("The lens must visibly cross intermediate positions", progress in 0.05f..0.95f)
+            assertTrue("The lens must change shape while moving", abs(travelling.width - settled.width) > 1f)
+            assertTrue("The lens should widen from its landing width as it settles", settled.width - landing.width > 1f)
+            assertTrue(settled.center.x in lastTab.left..lastTab.right)
+            compose.onNodeWithTag("nav_3").assertIsSelected()
+
+            tapTab(0)
+            compose.mainClock.advanceTimeBy(112)
+            val beforeRetarget = lens.fetchSemanticsNode().boundsInRoot.center.x
+            tapTab(3)
+            compose.mainClock.advanceTimeByFrame()
+            val afterRetarget = lens.fetchSemanticsNode().boundsInRoot.center.x
+            assertTrue("A new tap should start from the visible lens",
+                abs(afterRetarget - beforeRetarget) < lastTab.width * 0.45f)
+            compose.mainClock.advanceTimeBy(900)
+            assertEquals(settled.center.x, lens.fetchSemanticsNode().boundsInRoot.center.x, 1f)
+            compose.onNodeWithTag("nav_3").assertIsSelected()
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
     }
 
     @Test
