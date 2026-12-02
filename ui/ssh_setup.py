@@ -7,6 +7,7 @@ from tkinter import Misc, TclError, messagebox
 
 from ui.background_task import BackgroundTask
 from ui.ctk_controls import create_entry, create_label
+from ui.ctk_theme import glass_panel
 from ui.i18n import t
 from ui.icons import icon_image
 
@@ -56,7 +57,7 @@ class SSHSetup:
         self._progress_job = None
         self._stages = queue.Queue(maxsize=8)
         self._status_key, self._status_color = None, theme.text_secondary
-        self.frame = ctk.CTkFrame(parent, fg_color=theme.surface_alt, corner_radius=12)
+        self.frame = glass_panel(ctk, parent, theme, tint=theme.surface_alt, radius=13)
         self.header_button = ctk.CTkButton(
             self.frame, text=t("ssh.title"), height=38, corner_radius=10,
             anchor="w", font=(theme.ui_font_family, 12, "bold"),

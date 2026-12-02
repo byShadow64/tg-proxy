@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 from tkinter import TclError
 
-from ui.ctk_theme import CtkTheme
+from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, glass_panel
 from ui.ctk_tooltip import attach_tooltip_to_widgets
 
 
@@ -39,7 +39,7 @@ def create_entry(ctk, parent, theme, *, var=None, width=0, height=42, radius=10,
 
 
 def create_checkbox(ctk, parent, theme, text, variable):
-    return ctk.CTkCheckBox(
+    widget = ctk.CTkCheckBox(
         parent, text=text, variable=variable,
         font=(theme.ui_font_family, 13), text_color=theme.text_primary,
         fg_color=theme.accent, hover_color=theme.accent_hover,
@@ -47,6 +47,24 @@ def create_checkbox(ctk, parent, theme, text, variable):
         checkbox_width=22, checkbox_height=22, height=28,
         corner_radius=6, border_width=2, border_color=theme.field_border,
     )
+    enable_ctk_button_keyboard(widget, focus_color=theme.accent, action=widget.toggle)
+    return widget
+
+
+def create_action_button(ctk, parent, theme, *, primary=False, **options):
+    styles = {
+        "height": 42, "corner_radius": 12, "border_width": 1,
+        "font": (theme.ui_font_family, 13, "bold" if primary else "normal"),
+        "fg_color": theme.accent if primary else theme.field_bg,
+        "hover_color": theme.accent_hover if primary else theme.surface_alt,
+        "text_color": theme.on_accent if primary else theme.text_primary,
+        "border_color": theme.accent if primary else theme.field_border,
+        "text_color_disabled": theme.text_muted,
+    }
+    styles.update(options)
+    button = ctk.CTkButton(parent, **styles)
+    enable_ctk_button_keyboard(button, focus_color=theme.text_primary if primary else theme.accent)
+    return button
 
 
 def create_label(ctk, parent, theme, text, *, size=12, bold=False, secondary=True, **kw):
@@ -83,17 +101,12 @@ def create_config_section(
     *,
     bottom_spacer: int = 16,
 ) -> Any:
-    wrap = ctk.CTkFrame(parent, fg_color="transparent")
-    wrap.pack(fill="x", pady=(0, bottom_spacer))
-    create_label(ctk, wrap, theme, title, size=13, secondary=False, bold=True).pack(
-        anchor="w", padx=2, pady=(0, 8))
-    card = ctk.CTkFrame(
-        wrap, fg_color=theme.surface, corner_radius=14,
-        border_width=1, border_color=theme.field_border,
-    )
-    card.pack(fill="x")
+    card = glass_panel(ctk, parent, theme)
+    card.pack(fill="x", pady=(0, bottom_spacer))
     inner = ctk.CTkFrame(card, fg_color="transparent")
-    inner.pack(fill="x", padx=16, pady=14)
+    inner.pack(fill="x", padx=16, pady=13)
+    create_label(ctk, inner, theme, title, size=14, secondary=False, bold=True).pack(
+        anchor="w", pady=(0, 10))
     return inner
 
 

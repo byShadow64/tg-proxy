@@ -5,6 +5,7 @@ import time
 from collections import deque
 from tkinter import Misc, TclError
 
+from ui.ctk_theme import enable_ctk_button_keyboard, glass_panel
 from ui.i18n import get_language, t
 
 
@@ -72,10 +73,7 @@ class LogViewer:
             text_color=theme.text_primary,
         ), "logs.title").grid(row=0, column=1, sticky="ew")
 
-        panel = ctk.CTkFrame(
-            self.frame, fg_color=theme.surface, corner_radius=14,
-            border_width=1, border_color=theme.field_border,
-        )
+        panel = glass_panel(ctk, self.frame, theme, radius=20)
         panel.grid(row=1, column=0, sticky="nsew")
         panel.grid_columnconfigure(0, weight=1)
         panel.grid_rowconfigure(2, weight=1)
@@ -152,6 +150,8 @@ class LogViewer:
             font=(theme.ui_font_family, 11), command=self.clear_filters,
         ), "logs.clear_filters")
         self.clear_button.grid(row=0, column=3, padx=(8, 0))
+        for button in (self.end_button, self.copy_button, self.clear_button):
+            enable_ctk_button_keyboard(button, focus_color=theme.accent)
         self._search_trace = self.search_var.trace_add("write", self._schedule_search)
         self.search_entry.bind(
             "<Escape>", lambda event=None: self.clear_filters() if event is not None else None, add="+")
@@ -159,7 +159,7 @@ class LogViewer:
         # Bind the actual widget so pending search work is cancelled on close.
         Misc.bind(self.frame, "<Destroy>", self._destroy, add="+")
 
-        viewport = ctk.CTkFrame(panel, fg_color=theme.code_bg, corner_radius=10)
+        viewport = glass_panel(ctk, panel, theme, tint=theme.code_bg, radius=13)
         viewport.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 8))
         viewport.grid_columnconfigure(0, weight=1)
         viewport.grid_rowconfigure(0, weight=1)
@@ -171,7 +171,7 @@ class LogViewer:
             scrollbar_button_hover_color=theme.text_muted,
             spacing1=4, spacing3=5, state="disabled",
         )
-        self.text.grid(row=0, column=0, sticky="nsew")
+        self.text.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
         self.text.bind("<Control-KeyPress>", self._keyboard, add="+")
 
         self.empty_state = ctk.CTkFrame(viewport, fg_color=theme.code_bg, corner_radius=0)

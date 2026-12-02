@@ -110,6 +110,11 @@ if __name__ == "__main__" and "--native-settings" in sys.argv:
     from ui.i18n import t
     from ui.settings_form import install_tray_config_form
 
+    def descendants(parent):
+        for child in parent.winfo_children():
+            yield child
+            yield from descendants(child)
+
     try:
         app = ctk.CTk()
     except TclError:
@@ -132,7 +137,7 @@ if __name__ == "__main__" and "--native-settings" in sys.argv:
             node = widgets.dc_textbox
             while not isinstance(node, ctk.CTkScrollableFrame):
                 node = node.master
-            navigation = next(w for w in frame.winfo_children() if isinstance(w, ctk.CTkSegmentedButton))
+            navigation, = (w for w in descendants(frame) if isinstance(w, ctk.CTkSegmentedButton))
             assert (node._parent_frame.winfo_manager() == "grid") is routes_visible, page
             assert navigation.get() == (t("settings.tab.routes") if routes_visible else t("settings.tab.connection"))
             window.destroy()

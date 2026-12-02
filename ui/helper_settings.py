@@ -5,8 +5,8 @@ import tkinter.messagebox as messagebox
 from tkinter import StringVar
 from typing import Callable, Optional
 
-from ui.ctk_theme import CtkTheme
-from ui.ctk_controls import create_config_section, create_entry, create_label
+from ui.ctk_theme import CtkTheme, glass_highlight, glass_panel
+from ui.ctk_controls import create_action_button, create_config_section, create_entry, create_label
 from ui.icons import icon_image
 from ui.i18n import t
 from utils.secure_storage import protect_token
@@ -31,8 +31,11 @@ def build_helper_settings(ctk, root, theme: CtkTheme, config: dict, *,
         scrollbar_button_hover_color=theme.text_secondary,
     )
     frame.grid(row=0, column=0, sticky="nsew")
-    header = ctk.CTkFrame(frame, fg_color="transparent")
-    header.pack(fill="x", pady=(0, 14))
+    hero = glass_panel(ctk, frame, theme, tint=theme.glass_glow, radius=20)
+    hero.pack(fill="x", pady=(0, 14))
+    glass_highlight(ctk, hero, theme)
+    header = ctk.CTkFrame(hero, fg_color="transparent")
+    header.pack(fill="x", padx=16, pady=(13, 6))
     ctk.CTkLabel(
         header, text="", image=icon_image("shield", theme, 30, color="accent"), width=36,
     ).pack(side="left", padx=(0, 12))
@@ -41,7 +44,8 @@ def build_helper_settings(ctk, root, theme: CtkTheme, config: dict, *,
     create_label(ctk, heading, theme, "TG Proxy", size=11).pack(anchor="w")
     create_label(ctk, heading, theme, t("helper.heading"), size=22, bold=True,
                  secondary=False).pack(anchor="w")
-    create_label(ctk, frame, theme, t("helper.subtitle"), size=12).pack(fill="x", pady=(0, 16))
+    create_label(ctk, hero, theme, t("helper.subtitle"), size=12,
+                 wraplength=355, justify="left").pack(fill="x", padx=16, pady=(0, 14))
     hint = ctk.CTkLabel(
         frame,
         text=t("helper.tls_hint"),
@@ -176,13 +180,10 @@ def build_helper_settings(ctk, root, theme: CtkTheme, config: dict, *,
         except Exception as exc:
             messagebox.showerror(t("helper.title"), t("helper.save_failed", error=exc), parent=root)
 
-    ctk.CTkButton(footer, text=t("helper.save_restart"), height=42, corner_radius=10,
-                  fg_color=theme.accent, hover_color=theme.accent_hover,
-                  text_color=theme.accent_text, font=(theme.ui_font_family, 12, "bold"),
-                  command=submit).pack(side="left", fill="x", expand=True, padx=(0, 8))
-    ctk.CTkButton(footer, text=t("button.cancel"), height=42, corner_radius=10, fg_color=theme.field_bg,
-                  hover_color=theme.field_border, text_color=theme.text_primary,
-                  font=(theme.ui_font_family, 12),
-                  border_width=1, border_color=theme.field_border,
-                  command=close).pack(side="right", fill="x", expand=True)
+    create_action_button(
+        ctk, footer, theme, primary=True, text=t("helper.save_restart"), command=submit,
+    ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    create_action_button(
+        ctk, footer, theme, text=t("button.cancel"), command=close,
+    ).pack(side="right", fill="x", expand=True)
     root.protocol("WM_DELETE_WINDOW", close)

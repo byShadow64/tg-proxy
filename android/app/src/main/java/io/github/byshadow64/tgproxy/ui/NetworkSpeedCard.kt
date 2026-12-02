@@ -1,7 +1,6 @@
 package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -10,16 +9,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -53,10 +48,9 @@ internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier)
     // Both graphs use the same scale within the displayed time window.
     val peak = maxOf(1L, upload.maxOrNull() ?: 0L, download.maxOrNull() ?: 0L)
 
-    Card(
+    GlassPanel(
         modifier = modifier.fillMaxWidth().testTag("network_speed"),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        radius = 26.dp,
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -108,8 +102,7 @@ private fun SpeedPanel(
     val unitStyle = MaterialTheme.typography.labelLarge
     val body = MaterialTheme.typography.labelMedium
     Column(
-        modifier.testTag("${direction}_speed").clip(RoundedCornerShape(18.dp))
-            .background(colors.surfaceContainerHigh),
+        modifier.testTag("${direction}_speed").glassSurface(radius = 18.dp, tint = color, inset = true),
     ) {
         Column(
             Modifier.fillMaxWidth().padding(start = 12.dp, top = 12.dp, end = 12.dp),

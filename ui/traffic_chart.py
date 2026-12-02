@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from collections import deque
 
-from PIL import Image, ImageColor, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
+
+
+_CHART_HEIGHT = 52
 
 
 class TrafficHistory:
@@ -29,14 +32,15 @@ class TrafficHistory:
 
 
 class TrafficChart:
-    def __init__(self, ctk, parent, theme, history, *, series, accent):
+    def __init__(self, ctk, parent, theme, history, *, series, accent, background=None):
         self.ctk, self.theme, self.history = ctk, theme, history
         self.series, self.accent = series, accent
-        self.frame = ctk.CTkFrame(parent, height=52, fg_color=theme.surface_alt, corner_radius=0)
+        self.background = background or theme.surface_alt
+        self.frame = ctk.CTkFrame(parent, height=_CHART_HEIGHT, fg_color=self.background, corner_radius=0)
         self.frame.pack_propagate(False)
         self.label = ctk.CTkLabel(self.frame, text="", height=1, width=1)
         self.label.pack(fill="both", expand=True)
-        self._width, self._image = 0, None
+        self._width, self._image, self._render_key = 0, None, None
         self.frame.bind("<Configure>", self._resize, add="+")
 
     def _resize(self, event):
@@ -52,14 +56,18 @@ class TrafficChart:
     def refresh(self):
         if self._width < 1:
             return
-        width, height, scale = self._width, 52, 2
-        points = tuple(self.history.points)
-        ceiling = max(1.0, 1.2 * max((moment[self.series] for moment in points), default=0))
+        width, height, scale = self._width, _CHART_HEIGHT, 2
+        points = tuple((moment[0], moment[self.series]) for moment in self.history.points)
+        peak = max((sample for _, sample in points), default=0)
+        render_key = (width, self.history.duration, points if peak else ())
+        if render_key == self._render_key:
+            return
+        ceiling = max(1.0, 1.2 * peak)
 
         def render(mode):
             def color(token):
                 return self._color(token, mode)
-            background = color(self.theme.surface_alt)
+            background = color(self.background)
             image = Image.new("RGB", (width * scale, height * scale), background)
             draw = ImageDraw.Draw(image)
             left, right = 0, image.width - 1
@@ -67,13 +75,13 @@ class TrafficChart:
             for ratio in (0.5, 1):
                 y = top + (bottom - top) * ratio
                 draw.line((left, y, right, y), fill=color(self.theme.field_border), width=scale)
-            if len(points) < 2:
+            if len(points) < 2 or not peak:
                 return image
             end = points[-1][0]
             coordinates = [
                 (left + (stamp - end + self.history.duration) / self.history.duration * (right - left),
                  bottom - (sample / ceiling) * (bottom - top))
-                for stamp, sample in ((point[0], point[self.series]) for point in points)
+                for stamp, sample in points
             ]
             curve = [coordinates[0]]
             # Interpolate between measured samples without introducing false peaks.
@@ -82,12 +90,14 @@ class TrafficChart:
                     ease = fraction * fraction * (3 - 2 * fraction)
                     curve.append((x1 + (x2 - x1) * fraction, y1 + (y2 - y1) * ease))
             line_color = color(self.accent)
-            base_color = ImageColor.getrgb(background)
-            accent_color = ImageColor.getrgb(line_color)
-            fill = tuple(round(base * 0.82 + ink * 0.18) for base, ink in zip(base_color, accent_color))
-            draw.polygon([(curve[0][0], bottom), *curve, (curve[-1][0], bottom)], fill=fill)
+            area = Image.new("L", image.size)
+            ImageDraw.Draw(area).polygon([(curve[0][0], bottom), *curve, (curve[-1][0], bottom)], fill=255)
+            fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize(image.size)
+            fade = fade.point(lambda value: round(18 + value * 0.25))
+            image.paste(line_color, (0, 0, image.width, image.height), ImageChops.multiply(area, fade))
             draw.line(curve, fill=line_color, width=2 * scale, joint="curve")
             return image
 
         self._image = self.ctk.CTkImage(light_image=render(0), dark_image=render(1), size=(width, height))
         self.label.configure(image=self._image)
+        self._render_key = render_key

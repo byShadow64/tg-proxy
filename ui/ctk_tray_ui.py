@@ -4,9 +4,9 @@ from typing import Any, Callable, Tuple
 from tkinter import Misc, TclError
 
 from proxy import get_link_host
-from ui.ctk_controls import create_entry, create_label
+from ui.ctk_controls import create_action_button, create_entry, create_label
 from ui.ctk_theme import (
-    FIRST_RUN_FRAME_PAD, CtkTheme, enable_ctk_button_keyboard, fit_ctk_label,
+    FIRST_RUN_FRAME_PAD, CtkTheme, fit_ctk_label, glass_highlight, glass_panel,
     main_content_frame,
 )
 from ui.ctk_tooltip import attach_ctk_tooltip
@@ -40,10 +40,7 @@ def install_tray_config_buttons(
     on_cancel: Callable[[], None],
     busy_var: Any = None,
 ) -> None:
-    panel = ctk.CTkFrame(
-        frame, fg_color=theme.surface, corner_radius=16,
-        border_width=1, border_color=theme.field_border,
-    )
+    panel = glass_panel(ctk, frame, theme, radius=18)
     panel.pack(fill="x", pady=(10, 0))
     btn_frame = ctk.CTkFrame(panel, fg_color="transparent")
     btn_frame.pack(fill="x", padx=12, pady=10)
@@ -55,26 +52,17 @@ def install_tray_config_buttons(
     )
     hint.pack(fill="x")
     fit_ctk_label(hint, hint_frame)
-    save_btn = ctk.CTkButton(
-        btn_frame, text=t("button.save"), width=126, height=42,
+    save_btn = create_action_button(
+        ctk, btn_frame, theme, primary=True, text=t("button.save"), width=126,
         image=icon_image("check", theme, 16, color="accent_text"), compound="left",
-        font=(theme.ui_font_family, 13, "bold"), corner_radius=11,
-        fg_color=theme.accent, hover_color=theme.accent_hover,
-        text_color=theme.accent_text, border_width=1, border_color=theme.accent,
         command=on_save)
     save_btn.pack(side="right", padx=(10, 0))
     attach_ctk_tooltip(save_btn, t("tip.save"))
-    cancel_btn = ctk.CTkButton(
-        btn_frame, text=t("button.cancel"), width=100, height=42,
-        font=(theme.ui_font_family, 13), corner_radius=11,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
-        text_color=theme.text_primary, border_width=1,
-        border_color=theme.field_border,
+    cancel_btn = create_action_button(
+        ctk, btn_frame, theme, text=t("button.cancel"), width=100,
         command=on_cancel)
     cancel_btn.pack(side="right")
     attach_ctk_tooltip(cancel_btn, t("tip.cancel"))
-    enable_ctk_button_keyboard(save_btn, focus_color=theme.text_primary)
-    enable_ctk_button_keyboard(cancel_btn, focus_color=theme.accent)
     if busy_var is not None:
         def sync_busy(*_):
             state = "disabled" if busy_var.get() else "normal"
@@ -112,21 +100,16 @@ def populate_first_run_window(
         scrollbar_button_color=theme.field_border,
         scrollbar_button_hover_color=theme.text_secondary,
     )
-    footer = ctk.CTkFrame(
-        frame, fg_color=theme.surface, corner_radius=16,
-        border_width=1, border_color=theme.field_border,
-    )
+    footer = glass_panel(ctk, frame, theme)
     footer.pack(side="bottom", fill="x", pady=(10, 0))
     content.pack(fill="both", expand=True)
 
-    hero = ctk.CTkFrame(
-        content, fg_color=theme.surface, corner_radius=20,
-        border_width=1, border_color=theme.field_border,
-    )
+    hero = glass_panel(ctk, content, theme, tint=theme.glass_glow, radius=21)
     hero.pack(fill="x", pady=(0, 12))
+    glass_highlight(ctk, hero, theme)
     brand = ctk.CTkFrame(hero, fg_color="transparent")
-    brand.pack(fill="x", padx=16, pady=(14, 8))
-    icon_tile = ctk.CTkFrame(brand, fg_color=theme.accent_soft, corner_radius=13)
+    brand.pack(fill="x", padx=16, pady=(10, 8))
+    icon_tile = glass_panel(ctk, brand, theme, tint=theme.accent_soft, radius=13)
     icon_tile.pack(side="left", padx=(0, 10))
     ctk.CTkLabel(
         icon_tile, text="", image=icon_image("logo", theme, 28, color="accent"), width=44, height=44,
@@ -145,10 +128,7 @@ def populate_first_run_window(
     subtitle.pack(fill="x", padx=16, pady=(4, 14))
     fit_ctk_label(heading, hero, inset=32)
     fit_ctk_label(subtitle, hero, inset=32)
-    connection = ctk.CTkFrame(
-        content, fg_color=theme.surface_alt, corner_radius=16,
-        border_width=1, border_color=theme.field_border,
-    )
+    connection = glass_panel(ctk, content, theme, tint=theme.surface_alt)
     connection.pack(fill="x", pady=(0, 12))
     ctk.CTkLabel(
         connection, text="", image=icon_image("network", theme, 22, color="accent"),
@@ -169,10 +149,7 @@ def populate_first_run_window(
     )
     tray_hint.pack(fill="x", padx=3, pady=(0, 12))
     fit_ctk_label(tray_hint, content, inset=6)
-    manual = ctk.CTkFrame(
-        content, fg_color=theme.surface, corner_radius=16,
-        border_width=1, border_color=theme.field_border,
-    )
+    manual = glass_panel(ctk, content, theme)
     manual_fields = ctk.CTkFrame(manual, fg_color="transparent")
     manual_fields.pack(fill="x", padx=12, pady=12)
     manual_hint = create_label(
@@ -198,32 +175,24 @@ def populate_first_run_window(
             manual.pack_forget()
         manual_button.configure(image=icon_image("arrow-down" if expanded else "arrow-right", theme, 16, color="accent"))
 
-    manual_button = ctk.CTkButton(
-        content, text=t("first_run.manual_toggle"), height=40, anchor="w",
+    manual_button = create_action_button(
+        ctk, content, theme, text=t("first_run.manual_toggle"), height=40, anchor="w",
         image=icon_image("arrow-right", theme, 16, color="accent"), compound="left",
-        fg_color=theme.field_bg, hover_color=theme.surface_alt,
-        border_width=1, border_color=theme.field_border, corner_radius=11,
-        text_color=theme.text_primary, font=(theme.ui_font_family, 12), command=toggle_manual,
+        font=(theme.ui_font_family, 12), command=toggle_manual,
     )
     manual_button.pack(fill="x")
-    enable_ctk_button_keyboard(manual_button, focus_color=theme.accent)
-    connect_button = ctk.CTkButton(
-        footer, text=t("first_run.connect"), height=44, corner_radius=11,
+    connect_button = create_action_button(
+        ctk, footer, theme, primary=True, text=t("first_run.connect"), height=44,
         image=icon_image("arrow-right", theme, 18, color="accent_text"), compound="right",
-        font=(theme.ui_font_family, 14, "bold"), fg_color=theme.accent,
-        hover_color=theme.accent_hover, text_color=theme.accent_text,
-        border_width=1, border_color=theme.accent,
+        font=(theme.ui_font_family, 14, "bold"),
         command=lambda: on_done(True),
     )
     connect_button.pack(fill="x", padx=10, pady=(10, 0))
-    later_button = ctk.CTkButton(
-        footer, text=t("first_run.later"), height=36, corner_radius=11,
+    later_button = create_action_button(
+        ctk, footer, theme, text=t("first_run.later"), height=38,
         font=(theme.ui_font_family, 12), fg_color=theme.surface,
-        border_width=1, border_color=theme.field_border,
-        hover_color=theme.field_bg, text_color=theme.text_secondary,
+        text_color=theme.text_secondary,
         command=lambda: on_done(False),
     )
     later_button.pack(fill="x", padx=10, pady=(8, 10))
-    enable_ctk_button_keyboard(connect_button, focus_color=theme.text_primary)
-    enable_ctk_button_keyboard(later_button, focus_color=theme.accent)
     root.protocol("WM_DELETE_WINDOW", lambda: on_done(False))

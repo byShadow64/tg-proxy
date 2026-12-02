@@ -67,9 +67,11 @@ from ui.ctk_tray_ui import (
 )
 from ui.ctk_theme import (
     CONFIG_DIALOG_FRAME_PAD, CONFIG_DIALOG_SIZE, FIRST_RUN_SIZE,
-    create_ctk_toplevel, ctk_theme_for_platform, main_content_frame,
+    create_ctk_toplevel, ctk_theme_for_platform, fit_ctk_label,
+    glass_highlight, glass_panel, main_content_frame,
     install_window_icon, present_ctk_dialog,
 )
+from ui.ctk_controls import create_action_button
 from ui.i18n import t
 from ui.settings_dialog import SettingsDialog
 from ui.dashboard import build_dashboard
@@ -202,16 +204,22 @@ def update_ctk_form(
             ctk,
             title=title,
             width=520 if notes else 410,
-            height=365 if notes else 178,
+            height=365 if notes else 218,
             theme=theme,
             topmost=True,
             resizable=bool(notes),
         )
         if notes:
-            root.minsize(380, 280)
-        frame = main_content_frame(ctk, root, theme, padx=20, pady=16)
+            root.minsize(380, 300)
+        surface = glass_panel(ctk, root, theme, tint=theme.glass_glow, radius=22)
+        surface.pack(fill="both", expand=True, padx=12, pady=12)
+        glass_highlight(ctk, surface, theme)
+        frame = ctk.CTkFrame(surface, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=16, pady=10)
+        frame.grid_columnconfigure(0, weight=1)
+        frame.grid_rowconfigure(2, weight=1)
 
-        ctk.CTkLabel(
+        heading = ctk.CTkLabel(
             frame,
             text=text,
             justify="left",
@@ -219,26 +227,28 @@ def update_ctk_form(
             wraplength=355,
             font=(theme.ui_font_family, 15, "bold"),
             text_color=theme.text_primary,
-        ).pack(fill="x", pady=(0, 10))
+        )
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        fit_ctk_label(heading, frame)
 
         ctk.CTkLabel(
             frame, text=t("update.notes_title"), anchor="w",
             font=(theme.ui_font_family, 12, "bold"), text_color=theme.text_primary,
-        ).pack(fill="x", pady=(0, 3))
+        ).grid(row=1, column=0, sticky="ew", pady=(0, 3))
         if notes:
             details = ctk.CTkTextbox(
-                frame, height=150, wrap="word", border_width=1, corner_radius=8,
-                fg_color=theme.field_bg, border_color=theme.field_border,
+                frame, height=150, wrap="word", border_width=1, corner_radius=12,
+                fg_color=theme.field_bg, border_color=theme.glass_edge,
                 text_color=theme.text_primary, font=(theme.ui_font_family, 13),
             )
             details.insert("1.0", notes)
             details.configure(state="disabled")
-            details.pack(fill="both", expand=True)
+            details.grid(row=2, column=0, sticky="nsew")
         else:
             ctk.CTkLabel(
                 frame, text=t("update.notes_empty"), anchor="w",
                 font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
-            ).pack(fill="x")
+            ).grid(row=2, column=0, sticky="new")
 
         status_label = ctk.CTkLabel(
             frame, text="" if asset else t("update.install_unavailable"),
@@ -246,10 +256,11 @@ def update_ctk_form(
             height=22,
             font=(theme.ui_font_family, 11), text_color=theme.text_secondary,
         )
-        status_label.pack(fill="x", pady=(5, 6))
+        status_label.grid(row=3, column=0, sticky="ew", pady=(5, 6))
+        fit_ctk_label(status_label, frame)
 
         row = ctk.CTkFrame(frame, fg_color="transparent")
-        row.pack(fill="x")
+        row.grid(row=4, column=0, sticky="ew")
 
         btns: list = []
 
@@ -276,19 +287,15 @@ def update_ctk_form(
                     root.after(0, _resume_controls)
             threading.Thread(target=_run, daemon=True).start()
 
-        btn_cl = ctk.CTkButton(
-            row, text=t("button.close"), width=96, height=34,
-            font=(theme.ui_font_family, 13),
-            fg_color=theme.field_bg, hover_color=theme.field_border,
-            text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
-            command=_close,
+        btn_cl = create_action_button(
+            ctk, row, theme, text=t("button.close"), width=96, height=36, command=_close,
         )
         btn_cl.pack(side="right")
         btns.append(btn_cl)
         if asset:
-            btn_upd = ctk.CTkButton(
-                row, text=t("button.update"), width=96, height=34,
-                font=(theme.ui_font_family, 13), command=_on_update,
+            btn_upd = create_action_button(
+                ctk, row, theme, primary=True, text=t("button.update"),
+                width=96, height=36, command=_on_update,
             )
             btn_upd.pack(side="right", padx=(0, 8))
             btns.append(btn_upd)
