@@ -18,6 +18,7 @@ interface ProxyEngineController : AutoCloseable {
     fun start()
     fun stop()
     fun networkChanged()
+    fun refreshRoutes()
     fun snapshot(): EngineStats
     override fun close() = stop()
 }

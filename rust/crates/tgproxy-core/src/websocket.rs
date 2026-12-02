@@ -116,6 +116,7 @@ type Socket = WebSocketStream<Wire>;
 pub(crate) struct OpenWebSocket {
     socket: Socket,
     destination: Destination,
+    generation: u64,
     pub(crate) kind: WebSocketKind,
     pub(crate) buffered: Vec<Vec<u8>>,
 }
@@ -126,17 +127,29 @@ struct RouteHealth {
     preferred: Option<Destination>,
 }
 
+#[derive(Default)]
+struct RouteState {
+    generation: u64,
+    health: HashMap<Option<DataCenter>, RouteHealth>,
+}
+
 pub(crate) struct WebSocketRoute {
     tls: Arc<ClientConfig>,
     verifier: Arc<WebPkiServerVerifier>,
     dial_slots: Semaphore,
-    state: Mutex<HashMap<Option<DataCenter>, RouteHealth>>,
+    state: Mutex<RouteState>,
     rotation: AtomicUsize,
 }
 
 impl WebSocketRoute {
     pub(crate) fn reset(&self) {
-        self.state.lock().expect("WebSocket route state").clear();
+        let mut state = self.state.lock().expect("WebSocket route state");
+        state.generation = state.generation.wrapping_add(1);
+        state.health.clear();
+    }
+
+    fn generation(&self) -> u64 {
+        self.state.lock().expect("WebSocket route state").generation
     }
 
     pub(crate) fn rotation(&self) -> usize {
@@ -179,11 +192,13 @@ impl WebSocketRoute {
         relay_init: &[u8; INIT_LEN],
     ) -> io::Result<Option<OpenWebSocket>> {
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let Some((target, mut socket)) = self.race(key, destinations, deadline).await else {
+        let generation = self.generation();
+        let Some((target, mut socket)) = self.race(key, destinations, deadline, generation).await
+        else {
             return Ok(None);
         };
         if Instant::now() >= deadline {
-            self.cool_down(key, target);
+            self.cool_down(key, target, generation);
             return Ok(None);
         }
         let sent = timeout_at(
@@ -194,12 +209,13 @@ impl WebSocketRoute {
         .map_err(timed_out)
         .and_then(|result| result.map_err(ws_error));
         if sent.is_err() || Instant::now() >= deadline {
-            self.cool_down(key, target);
+            self.cool_down(key, target, generation);
             return Err(sent.err().unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
         Ok(Some(OpenWebSocket {
             socket,
             destination: target.clone(),
+            generation,
             kind: target.kind,
             buffered: Vec::new(),
         }))
@@ -211,7 +227,7 @@ impl WebSocketRoute {
         destinations: &'a [Destination],
     ) -> Vec<&'a Destination> {
         let mut state = self.state.lock().expect("WebSocket route state");
-        let health = state.entry(key).or_default();
+        let health = state.health.entry(key).or_default();
         let now = Instant::now();
         health.cooldowns.retain(|_, cooldown| now < *cooldown);
         let mut healthy: Vec<_> = destinations
@@ -227,9 +243,12 @@ impl WebSocketRoute {
         healthy
     }
 
-    fn cool_down(&self, key: Option<DataCenter>, destination: &Destination) {
+    fn cool_down(&self, key: Option<DataCenter>, destination: &Destination, generation: u64) {
         let mut state = self.state.lock().expect("WebSocket route state");
-        let health = state.entry(key).or_default();
+        if state.generation != generation {
+            return;
+        }
+        let health = state.health.entry(key).or_default();
         health
             .cooldowns
             .insert(destination.clone(), Instant::now() + COOLDOWN);
@@ -238,9 +257,12 @@ impl WebSocketRoute {
         }
     }
 
-    fn confirm(&self, key: DataCenter, destination: &Destination) {
+    fn confirm(&self, key: DataCenter, destination: &Destination, generation: u64) {
         let mut state = self.state.lock().expect("WebSocket route state");
-        let health = state.entry(Some(key)).or_default();
+        if state.generation != generation {
+            return;
+        }
+        let health = state.health.entry(Some(key)).or_default();
         health.cooldowns.remove(destination);
         health.preferred = Some(destination.clone());
     }
@@ -257,6 +279,7 @@ impl WebSocketRoute {
         let OpenWebSocket {
             socket,
             destination,
+            generation,
             buffered,
             ..
         } = opened;
@@ -264,6 +287,7 @@ impl WebSocketRoute {
             route: self,
             key,
             destination: &destination,
+            generation,
         });
         transfer(socket, client, ciphers, packets, stats, feedback, buffered).await
     }
@@ -273,6 +297,7 @@ impl WebSocketRoute {
         key: Option<DataCenter>,
         destinations: &'a [Destination],
         deadline: Instant,
+        generation: u64,
     ) -> Option<(&'a Destination, Socket)> {
         let attempts: Vec<_> = self
             .candidates(key, destinations)
@@ -296,7 +321,7 @@ impl WebSocketRoute {
                 _ = sleep_until(deadline) => {
                     for (target, connecting) in &attempts {
                         if connecting.load(Ordering::Relaxed) {
-                            self.cool_down(key, target);
+                            self.cool_down(key, target, generation);
                         }
                     }
                     return None;
@@ -304,7 +329,7 @@ impl WebSocketRoute {
                 Some((target, result)) = active.next() => {
                     match result {
                         Ok(socket) => return Some((target, socket)),
-                        Err(_) => self.cool_down(key, target),
+                        Err(_) => self.cool_down(key, target, generation),
                     }
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
@@ -524,6 +549,7 @@ struct RouteFeedback<'a> {
     route: &'a WebSocketRoute,
     key: DataCenter,
     destination: &'a Destination,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -776,7 +802,9 @@ async fn transfer(
                         }
                     })
                 {
-                    feedback.route.confirm(feedback.key, feedback.destination);
+                    feedback
+                        .route
+                        .confirm(feedback.key, feedback.destination, feedback.generation);
                 }
                 for segment in bytes.chunks(COPY_BUFFER_SIZE) {
                     let mut payload = segment.to_vec();
@@ -821,9 +849,11 @@ async fn transfer(
         && phase != FirstReply::Confirmed
         && (upstream_ended || matches!(phase, FirstReply::WaitingForReply(_)))
     {
-        feedback
-            .route
-            .cool_down(Some(feedback.key), feedback.destination);
+        feedback.route.cool_down(
+            Some(feedback.key),
+            feedback.destination,
+            feedback.generation,
+        );
         stats.record_upstream_failure();
     }
     if let Some(mut socket) = socket {
@@ -1219,7 +1249,12 @@ mod tests {
             let dialer = WebSocketRoute::telegram();
             let _retained = dialer.dial_slots.acquire_many(7).await.unwrap();
             let (outcome, ()) = tokio::join!(
-                dialer.race(None, &routes, Instant::now() + Duration::from_millis(650)),
+                dialer.race(
+                    None,
+                    &routes,
+                    Instant::now() + Duration::from_millis(650),
+                    dialer.generation(),
+                ),
                 async {
                     let (mut socket, _) = stalled.accept().await.unwrap();
                     assert_eq!(socket.read_u8().await.unwrap(), 0x16);

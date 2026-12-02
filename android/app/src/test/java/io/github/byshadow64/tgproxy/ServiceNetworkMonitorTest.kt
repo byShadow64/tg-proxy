@@ -101,11 +101,11 @@ class ServiceNetworkMonitorTest {
         assertEquals(1, changes)
     }
 
-    @Test fun sameNetworkPathChangesRetireSessionsWithoutResettingIdenticalSamples() {
+    @Test fun sameWifiPathChangesRefreshRoutesButOnlyInterfaceChangeReconnects() {
         val source = Source()
         val network = source.network!!
-        var changes = 0
-        ServiceNetworkMonitor(source) { changes++ }.start()
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
         val callback = source.callback
         assertTrue(callback.observesPath)
         val path = DefaultNetworkPath("wlan0", emptySet(), listOf(
@@ -115,39 +115,62 @@ class ServiceNetworkMonitorTest {
         callback.onPathChanged(network, path)
         callback.onAvailable(network)
         callback.onPathChanged(network, path.copy())
-        assertEquals(0, changes)
+        assertTrue(changes.isEmpty())
 
         val reordered = path.copy(dnsServers = path.dnsServers.reversed())
         callback.onPathChanged(network, reordered)
         repeat(30) { callback.onPathChanged(network, reordered) }
-        assertEquals(1, changes)
-        callback.onPathChanged(network, reordered.copy(interfaceName = "tun0", privateDnsActive = true))
-        assertEquals(2, changes)
+        val ipv6 = InetAddress.getByAddress(ByteArray(16).apply { this[0] = 0x20; this[1] = 1; this[15] = 2 })
+        val updated = reordered.copy(addresses = setOf(ipv6 to 64), privateDnsActive = true)
+        callback.onPathChanged(network, updated)
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.REFRESH_ROUTES), changes)
+        callback.onPathChanged(network, updated.copy(interfaceName = "tun0"))
+        assertEquals(NetworkChange.RECONNECT_SESSIONS, changes.last())
+        assertEquals(3, changes.size)
+    }
+
+    @Test fun wifiBecomingValidatedOnTheSameHandleRetriesRoutesOnce() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes.add(it) }
+        monitor.start()
+        val callback = source.callback
+        callback.onValidationChanged(network, false)
+        callback.onValidationChanged(Any(), true)
+        assertTrue(changes.isEmpty())
+        repeat(5) { callback.onValidationChanged(network, true) }
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
+        callback.onLost(network)
+        callback.onValidationChanged(network, false)
+        callback.onValidationChanged(network, true)
+        monitor.stop()
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
     }
 
     @Test fun sameHandleTransportChangeIsKeptSeparateFromUnrelatedOrStaleCallbacks() {
         val source = Source()
         val old = source.network!!
         val current = Any()
-        var changes = 0
-        val monitor = ServiceNetworkMonitor(source) { changes++ }
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes.add(it) }
         monitor.start()
         val callback = source.callback
         val vpnWifi = setOf(NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_WIFI)
         val vpnCell = setOf(NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_CELLULAR)
         callback.onTransportsChanged(old, vpnWifi)
         callback.onTransportsChanged(Any(), vpnCell)
-        assertEquals(0, changes)
+        assertTrue(changes.isEmpty())
         callback.onTransportsChanged(old, vpnCell)
         callback.onTransportsChanged(old, vpnCell)
-        assertEquals(1, changes)
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
 
         callback.onAvailable(current)
         callback.onTransportsChanged(old, vpnWifi)
         callback.onTransportsChanged(current, vpnWifi)
-        assertEquals(2, changes)
+        assertEquals(2, changes.size)
         monitor.stop()
         callback.onTransportsChanged(current, vpnCell)
-        assertEquals(2, changes)
+        assertEquals(2, changes.size)
     }
 }

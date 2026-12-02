@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -115,6 +116,11 @@ class NetworkRecoveryTest {
                 old.soTimeout = 1_000
                 old.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2))
                 await { events.count { it.code == EventCode.ROUTE_CONNECTED } == 1 }
+                engine.refreshRoutes()
+                old.soTimeout = 200
+                assertThrows(SocketTimeoutException::class.java) { old.getInputStream().read() }
+                assertEquals(1, engine.snapshot().activeConnections)
+                old.soTimeout = 1_000
                 engine.networkChanged()
                 assertEquals(-1, old.getInputStream().read())
                 await { engine.snapshot().activeConnections == 0 }

@@ -85,6 +85,11 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
         current.networkChanged()
     }
 
+    override fun refreshRoutes() {
+        val current = synchronized(lock) { run } ?: return
+        current.refreshRoutes()
+    }
+
     override fun snapshot() = EngineStats(
         state = if (run == null) EngineState.STOPPED else EngineState.RUNNING,
         port = if (run == null) 0 else config.port,
@@ -118,13 +123,18 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
         fun networkChanged() {
             val obsolete = synchronized(this) {
                 if (closing) return
-                BoundedDns.networkChanged()
-                directRoutes.networkChanged()
+                refreshRoutes()
                 sessions.toList()
             }
             // Sessions accepted after the snapshot use the new caches and stay alive.
             // finish is idempotent with the worker/Stop cleanup, including its slot release.
             obsolete.forEach(::finish)
+        }
+
+        @Synchronized fun refreshRoutes() {
+            if (closing) return
+            BoundedDns.networkChanged()
+            directRoutes.networkChanged()
         }
 
         fun start() {

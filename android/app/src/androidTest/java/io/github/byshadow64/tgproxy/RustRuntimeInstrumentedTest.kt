@@ -19,6 +19,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertEquals
@@ -51,6 +52,11 @@ class RustRuntimeInstrumentedTest {
                 connect(address).use { rejected -> assertEquals(-1, rejected.getInputStream().read()) }
                 assertEquals(1, engine.snapshot().activeConnections)
                 assertTrue(events.any { it.code == EventCode.CONNECTION_LIMIT })
+                engine.refreshRoutes()
+                active.soTimeout = 350
+                assertThrows(SocketTimeoutException::class.java) { active.getInputStream().read() }
+                assertEquals(1, engine.snapshot().activeConnections)
+                active.soTimeout = 2_000
                 engine.networkChanged()
                 assertEquals(-1, active.getInputStream().read())
                 waitUntil { engine.snapshot().activeConnections == 0 }

@@ -32,6 +32,7 @@ internal interface DefaultNetworkSource {
         fun onLost(network: Any)
         fun onPathChanged(network: Any, path: DefaultNetworkPath) {}
         fun onTransportsChanged(network: Any, transports: Set<Int>) {}
+        fun onValidationChanged(network: Any, validated: Boolean) {}
     }
     fun current(): Any?
     fun register(listener: Listener)
@@ -129,7 +130,9 @@ internal class AndroidDefaultNetworkSource(private val manager: ConnectivityMana
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                if (listener.observesPath) listener.onTransportsChanged(network, routingTransports.filter(capabilities::hasTransport).toSet())
+                if (!listener.observesPath) return
+                listener.onTransportsChanged(network, routingTransports.filter(capabilities::hasTransport).toSet())
+                listener.onValidationChanged(network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
             }
         }
         callbacks[listener] = callback
