@@ -80,7 +80,12 @@ import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private data class LensTravel(val page: Float, val speed: Float = 0f, val followingTouch: Boolean = false)
+private data class LensTravel(
+    val page: Float,
+    val speed: Float = 0f,
+    val followingTouch: Boolean = false,
+    val destination: Int? = null,
+)
 
 private data class LensGeometry(val center: Float, val width: Float, val height: Float, val energy: Float)
 
@@ -134,7 +139,11 @@ internal fun GlassTabBar(
         }
         val stretch = if (pose.followingTouch) maxOf(moving, 0.34f) else moving
         val energy = maxOf(stretch, press * 0.63f)
-        val width = ((1.035f + 0.21f * stretch - 0.055f * press) / labels.size).coerceAtMost(1f)
+        val proximity = pose.destination?.let { 1f - (abs(it - pose.page) / 0.58f).coerceIn(0f, 1f) } ?: 0f
+        val landing = proximity * proximity * (3f - 2f * proximity)
+        // The leading edge stretches during travel, then compresses on arrival and releases at rest.
+        val width = ((1.035f + stretch * (0.21f - 0.37f * landing) - 0.055f * press) / labels.size)
+            .coerceAtMost(1f)
         val lead = (pose.speed / 8f).coerceIn(-1f, 1f) * 0.055f
         LensGeometry(
             center = ((page + 0.5f + lead) / labels.size).coerceIn(width / 2f, 1f - width / 2f),
@@ -147,13 +156,13 @@ internal fun GlassTabBar(
     val settleLens: (Int, LensTravel) -> Unit = { target, from ->
         settleJob?.cancel()
         // Own the lens transition. The pager can skip intermediate pages on a long jump.
-        travel = from.copy(followingTouch = false)
+        travel = from.copy(followingTouch = false, destination = target)
         settleJob = animation.launch {
             Animatable(from.page).animateTo(
                 target.toFloat(),
                 spring(dampingRatio = 0.76f, stiffness = 204f, visibilityThreshold = 0.003f),
                 initialVelocity = from.speed.coerceIn(-9f, 9f),
-            ) { travel = LensTravel(value, velocity) }
+            ) { travel = LensTravel(value, velocity, destination = target) }
             snapshotFlow { pageScrolling?.invoke() == true }.first { !it }
             travel = null
         }
