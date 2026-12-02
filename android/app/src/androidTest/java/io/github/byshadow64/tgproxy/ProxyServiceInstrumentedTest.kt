@@ -34,6 +34,7 @@ class ProxyServiceInstrumentedTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val originalSettings = SecureSettingsStore(context).load()
+        val recovery = SecureSettingsStore(context, prefsName = "tgproxy.private.running")
         val privatePrefs = context.getSharedPreferences("tgproxy.private.settings", 0)
         val originalCiphertext = privatePrefs.getString("encrypted_v1", null)
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
@@ -47,6 +48,7 @@ class ProxyServiceInstrumentedTest {
             fun stop() = scenario.onActivity { it.startService(Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_STOP)) }
             try {
                 start(); waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                assertEquals(port, recovery.load()?.port)
                 scenario.onActivity { ContextCompat.startForegroundService(it,
                     Intent(it, ProxyService::class.java).setAction("obsolete-internal-command")) }
                 Thread.sleep(300)
@@ -87,6 +89,7 @@ class ProxyServiceInstrumentedTest {
                         assertTrue(button.performClick())
                     }
                     waitUntil { AppRuntime.state.value.status == ProxyStatus.STOPPED }
+                    assertNull(recovery.load())
                     waitUntil { !networkWakeHeld() }
                     assertEquals(-1, pending.getInputStream().read())
                 } finally { pending.close() }

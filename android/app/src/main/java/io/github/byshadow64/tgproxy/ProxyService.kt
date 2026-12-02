@@ -27,6 +27,9 @@ class ProxyService : Service() {
     // onStartCommand and completion below run on Main. Ignored/duplicate commands
     // still advance Android's startId and must not keep an already stopped service alive.
     private var latestStartId = 0
+    // Main-thread state. Only Android can request recreation with a null Intent.
+    private var restartRequested = false
+    private val resumeSettings by lazy { SecureSettingsStore(this, prefsName = "tgproxy.private.running") }
     private val wakePolicy = NetworkWakePolicy(SystemClock::elapsedRealtime)
     private var networkWakeLock: PowerManager.WakeLock? = null
     private var wakeRenewedAt = 0L
@@ -65,6 +68,7 @@ class ProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         val action = intent?.action
+        val restoring = intent == null
         val reconnectSettings = if (action == ACTION_RECONNECT) AppRuntime.runningSettings() else null
         // Every foreground start must be promoted promptly, even if its queued
         // request became obsolete before Android delivered it to this service.
@@ -73,25 +77,33 @@ class ProxyService : Service() {
                 val message = if (AppRuntime.state.value.status == ProxyStatus.RUNNING) R.string.service_notification else R.string.ui_status_starting
                 if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification(message), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 else startForeground(NOTIFICATION, notification(message))
-            } catch (_: Exception) { AppRuntime.failure(null); stopSelf(startId); return START_NOT_STICKY }
+            } catch (_: Exception) {
+                restartRequested = false
+                AppRuntime.failure(null); stopSelf(startId); return START_NOT_STICKY
+            }
         }
-        if (action !in setOf(ACTION_START, ACTION_RESTART, ACTION_RECONNECT, ACTION_STOP) ||
-            (action != ACTION_STOP && !AppRuntime.canStart()) || (action == ACTION_RECONNECT && reconnectSettings == null)) {
+        if (!restoring && (action !in setOf(ACTION_START, ACTION_RESTART, ACTION_RECONNECT, ACTION_STOP) ||
+            (action != ACTION_STOP && !AppRuntime.canStart()) || (action == ACTION_RECONNECT && reconnectSettings == null))) {
             // Obsolete commands must not stop an earlier, still queued start.
             if (engine.get() == null && (generation.get() == 0 || AppRuntime.state.value.status !in setOf(ProxyStatus.STARTING, ProxyStatus.STOPPING))) {
                 stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(startId)
             }
-            return START_NOT_STICKY
+            return if (restartRequested) START_STICKY else START_NOT_STICKY
         }
-        if (action == ACTION_START && engine.get() != null && AppRuntime.state.value.status == ProxyStatus.RUNNING) return START_NOT_STICKY
+        if (restartRequested && (restoring ||
+                action == ACTION_START && AppRuntime.state.value.status in setOf(ProxyStatus.STARTING, ProxyStatus.RUNNING))) {
+            return START_STICKY
+        }
         val run = generation.incrementAndGet()
         if (action == ACTION_STOP) {
+            restartRequested = false
             AppRuntime.setStatus(ProxyStatus.STOPPING)
             val stopping = engine.get()
             scope.launch { stopping?.stop() }
             scope.launch { operations.withLock {
                 if (run != generation.get()) return@withLock
                 stopEngine()
+                runCatching { resumeSettings.clear() }
                 withContext(Dispatchers.Main.immediate) { if (run == generation.get()) {
                     AppRuntime.stopped()
                     AppRuntime.append(io.github.byshadow64.tgproxy.ui.LogLevel.INFO, getString(R.string.event_stopped))
@@ -100,13 +112,27 @@ class ProxyService : Service() {
             } }
             return START_NOT_STICKY
         }
+        restartRequested = true
         AppRuntime.setStatus(ProxyStatus.STARTING)
         scope.launch { operations.withLock {
             try {
                 if (run != generation.get()) return@withLock
                 stopEngine()
-                val settings = reconnectSettings ?: AppRuntime.settings()
+                val savedSettings = AppRuntime.settings()
+                if (restoring) withContext(Dispatchers.Main.immediate) {
+                    if (run == generation.get()) AppRuntime.setStatus(ProxyStatus.STARTING)
+                }
+                if (!restoring) resumeSettings.clear()
+                val settings = if (restoring) resumeSettings.load() else reconnectSettings ?: savedSettings
                 if (run != generation.get()) return@withLock
+                if (settings == null) {
+                    withContext(Dispatchers.Main.immediate) { if (run == generation.get()) {
+                        restartRequested = false
+                        AppRuntime.stopped()
+                        stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(latestStartId)
+                    } }
+                    return@withLock
+                }
                 val listener: (EngineEvent) -> Unit = { event -> if (run == generation.get()) {
                     if (event.code == EventCode.CONNECTION_OPENED) wakePolicy.connectionOpened(event.activeConnections)
                     if (event.code in setOf(EventCode.CONNECTION_OPENED, EventCode.CONNECTION_CLOSED))
@@ -116,6 +142,8 @@ class ProxyService : Service() {
                 val next = createEngine(settings, listener)
                 engine.set(next)
                 next.start()
+                // Keep the applied profile. Saving new settings without restart must not change this listener.
+                if (!restoring && run == generation.get()) runCatching { resumeSettings.save(settings) }
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
                         AppRuntime.running(settings)
@@ -140,19 +168,23 @@ class ProxyService : Service() {
                 } }
             } catch (e: Exception) {
                 stopEngine()
+                runCatching { resumeSettings.clear() }
                 withContext(Dispatchers.Main.immediate) { if (run == generation.get()) {
+                    restartRequested = false
                     AppRuntime.failure((e as? EngineException)?.code)
                     stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(latestStartId)
                 } }
             }
         } }
-        return START_NOT_STICKY
+        return START_STICKY
     }
     private fun onRustEngineStopped(run: Int, stopped: ProxyEngineController) {
         scope.launch { operations.withLock {
             if (generation.get() != run || engine.get() !== stopped) return@withLock
             stopEngine()
+            runCatching { resumeSettings.clear() }
             withContext(Dispatchers.Main.immediate) { if (generation.get() == run) {
+                restartRequested = false
                 AppRuntime.failure(EngineFailureCode.RUST_UNAVAILABLE)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(latestStartId)

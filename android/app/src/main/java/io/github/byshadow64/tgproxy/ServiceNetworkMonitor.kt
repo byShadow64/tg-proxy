@@ -2,6 +2,7 @@ package io.github.byshadow64.tgproxy
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.Build
 
 internal enum class NetworkChange { REFRESH_ROUTES, RECONNECT_SESSIONS }
 
@@ -10,8 +11,14 @@ internal class ServiceNetworkMonitor(
     private val source: DefaultNetworkSource,
     private val changed: (NetworkChange) -> Unit,
 ) {
-    constructor(context: Context, changed: (NetworkChange) -> Unit) : this(AndroidDefaultNetworkSource(
-        context.applicationContext.getSystemService(ConnectivityManager::class.java)), changed)
+    constructor(context: Context, changed: (NetworkChange) -> Unit) : this(
+        AndroidDefaultNetworkSource(
+            context.applicationContext.getSystemService(ConnectivityManager::class.java),
+            // Before API 29 the platform exposes device idle, but no UID network-block callback.
+            legacyIdleContext = context.applicationContext.takeIf { Build.VERSION.SDK_INT < Build.VERSION_CODES.Q },
+        ),
+        changed,
+    )
 
     private var registration: DefaultNetworkSource.Listener? = null
     private var known = false
@@ -19,6 +26,8 @@ internal class ServiceNetworkMonitor(
     private var path: DefaultNetworkPath? = null
     private var transports: Set<Int>? = null
     private var validated: Boolean? = null
+    private var blocked: Boolean? = null
+    private var legacyIdle = false
 
     @Synchronized fun start() {
         if (registration != null) return
@@ -70,11 +79,26 @@ internal class ServiceNetworkMonitor(
                 this@ServiceNetworkMonitor.validated = validated
                 if (previous == false && validated) changed(NetworkChange.REFRESH_ROUTES)
             }
+
+            override fun onBlockedStatusChanged(network: Any, blocked: Boolean) = synchronized(this@ServiceNetworkMonitor) {
+                if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
+                val previous = this@ServiceNetworkMonitor.blocked
+                this@ServiceNetworkMonitor.blocked = blocked
+                // System policy can interrupt sockets while the default network itself stays available.
+                if (previous == true && !blocked) changed(NetworkChange.RECONNECT_SESSIONS)
+            }
+
+            override fun onLegacyIdleChanged(idle: Boolean) = synchronized(this@ServiceNetworkMonitor) {
+                if (registration !== this) return@synchronized
+                val recovered = legacyIdle && !idle
+                legacyIdle = idle
+                if (recovered && network != null) changed(NetworkChange.RECONNECT_SESSIONS)
+            }
         }
         registration = next
         try { source.register(next) }
         catch (_: Exception) {
-            registration = null; known = false; network = null
+            registration = null; known = false; network = null; legacyIdle = false
             clearPath()
             runCatching { source.unregister(next) }
         }
@@ -82,7 +106,7 @@ internal class ServiceNetworkMonitor(
 
     @Synchronized fun stop() {
         val previous = registration
-        registration = null; known = false; network = null
+        registration = null; known = false; network = null; legacyIdle = false
         clearPath()
         if (previous != null) runCatching { source.unregister(previous) }
     }
@@ -91,5 +115,6 @@ internal class ServiceNetworkMonitor(
         path = null
         transports = null
         validated = null
+        blocked = null
     }
 }
