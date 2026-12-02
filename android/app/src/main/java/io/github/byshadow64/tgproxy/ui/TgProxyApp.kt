@@ -1,8 +1,10 @@
 package io.github.byshadow64.tgproxy.ui
 
 import android.graphics.BitmapFactory
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -71,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -88,6 +93,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -118,9 +124,24 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
     TgProxyTheme {
         val pager = rememberPagerState(pageCount = { 4 })
         val focus = LocalFocusManager.current
+        val view = LocalView.current
+        val inputMethod = LocalContext.current.getSystemService(InputMethodManager::class.java)
+        var routesHasFocus by remember { mutableStateOf(false) }
+        val keyboardInsets = WindowInsets.ime
+        val density = LocalDensity.current
         val navigation = rememberCoroutineScope()
+        val releaseEditor = {
+            focus.clearFocus(force = true)
+            view.post { inputMethod?.hideSoftInputFromWindow(view.windowToken, 0) }
+        }
         val selectTab: (Int) -> Unit = { page ->
-            navigation.launch { pager.animateScrollToPage(page) }
+            val leavingEditor = pager.currentPage == 1 && page != 1
+            val editing = leavingEditor && (routesHasFocus || keyboardInsets.getBottom(density) > 0)
+            if (leavingEditor) releaseEditor()
+            // While the window resizes after hiding the keyboard, target the
+            // new page at the next layout instead of competing with relocation.
+            if (editing) pager.requestScrollToPage(page)
+            else navigation.launch { pager.animateScrollToPage(page) }
         }
         val backdrop = rememberGlassBackdrop()
         val feedbackHost = remember { SnackbarHostState() }
@@ -136,11 +157,11 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
             }
         }
         LaunchedEffect(updatesRequest) { if (updatesRequest > 0) pager.scrollToPage(3) }
-        LaunchedEffect(pager, focus) {
+        LaunchedEffect(pager, focus, view, inputMethod) {
             var previous = pager.settledPage
             snapshotFlow { pager.settledPage }.collect { page ->
                 // The pager can keep a focused editor composed after it leaves the viewport.
-                if (previous == 1 && page != 1) focus.clearFocus()
+                if (previous == 1 && page != 1) releaseEditor()
                 previous = page
             }
         }
@@ -200,7 +221,7 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
         }
 
         Scaffold(
-            modifier = Modifier.fillMaxSize().testTag("app_root"),
+            modifier = Modifier.fillMaxSize().imePadding().testTag("app_root"),
             containerColor = MaterialTheme.colorScheme.background,
             topBar = { AppHeader() },
             snackbarHost = { SnackbarHost(feedbackHost, Modifier.testTag("action_feedback")) },
@@ -244,6 +265,7 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                                 actions = actions,
                                 onImportLink = openLinkImport,
                                 contentPadding = pagePadding,
+                                modifier = Modifier.onFocusChanged { routesHasFocus = it.hasFocus }.focusGroup(),
                             )
                             2 -> Journal(state, actions, pagePadding)
                             else -> Help(state.update, actions, openLinkImport, selectTab, pagePadding)
@@ -719,6 +741,7 @@ private fun Routes(
     actions: TgProxyActions,
     onImportLink: () -> Unit,
     contentPadding: PaddingValues,
+    modifier: Modifier,
 ) {
     val running = state.status == ProxyStatus.RUNNING
     val busy = state.status == ProxyStatus.STARTING || state.status == ProxyStatus.STOPPING ||
@@ -745,7 +768,7 @@ private fun Routes(
         )
     }
     LazyColumn(
-        Modifier.fillMaxSize().imePadding().testTag("routes_content"),
+        modifier.fillMaxSize().testTag("routes_content"),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {

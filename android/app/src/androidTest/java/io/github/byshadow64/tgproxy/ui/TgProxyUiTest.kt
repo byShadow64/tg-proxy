@@ -3,6 +3,9 @@ package io.github.byshadow64.tgproxy.ui
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Build
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
@@ -28,6 +31,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
@@ -35,7 +39,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -70,7 +74,7 @@ import java.util.Locale
 @RunWith(AndroidJUnit4::class)
 class TgProxyUiTest {
     @get:Rule
-    val compose = createComposeRule()
+    val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
     fun stoppedOverviewStartsOnlyOnExplicitActionAndDisablesTelegram() {
@@ -180,14 +184,23 @@ class TgProxyUiTest {
 
     @Test
     fun leavingRoutesReleasesEditorFocusButKeepsTheDraft() {
+        compose.activityRule.scenario.onActivity {
+            it.enableEdgeToEdge()
+            it.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
         render()
         compose.onNodeWithTag("nav_1").performClick()
         scrollTo("routes_content", "field_localPort")
         val field = compose.onNodeWithTag("field_localPort")
         field.performClick().assertIsFocused()
         field.performTextReplacement("2443")
-        compose.onNodeWithTag("nav_2").performClick().assertIsSelected()
-        field.assertDoesNotExist()
+        val journal = compose.onNodeWithTag("nav_2")
+        journal.performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitUntil(4_000) {
+            journal.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected) == true
+        }
+        journal.assertIsSelected()
+        field.assertIsNotDisplayed()
         compose.onNodeWithTag("nav_1").performClick()
         scrollTo("routes_content", "field_localPort")
         field.assertTextContains("2443")
@@ -220,9 +233,16 @@ class TgProxyUiTest {
         scrollTo("help_content", "help_battery")
         val notifications = compose.onNodeWithTag("help_notifications").getUnclippedBoundsInRoot()
         val battery = compose.onNodeWithTag("help_battery").getUnclippedBoundsInRoot()
-        assertTrue("Background actions need a visible gap", battery.top - notifications.bottom >= 8.dp)
-        assertTrue("Notifications needs a full touch target", notifications.bottom - notifications.top >= 48.dp)
-        assertTrue("Battery settings needs a full touch target", battery.bottom - battery.top >= 48.dp)
+        // Layout uses physical pixels. Subtracting two converted coordinates
+        // can produce 47.999 dp for a correctly measured 48 dp button.
+        with(compose.density) {
+            assertTrue("Background actions need a visible gap",
+                (battery.top - notifications.bottom).roundToPx() >= 8.dp.roundToPx())
+            assertTrue("Notifications needs a full touch target",
+                (notifications.bottom - notifications.top).roundToPx() >= 48.dp.roundToPx())
+            assertTrue("Battery settings needs a full touch target",
+                (battery.bottom - battery.top).roundToPx() >= 48.dp.roundToPx())
+        }
     }
 
     @Test
