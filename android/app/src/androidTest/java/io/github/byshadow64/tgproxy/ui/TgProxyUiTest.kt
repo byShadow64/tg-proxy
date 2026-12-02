@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
@@ -180,6 +181,68 @@ class TgProxyUiTest {
         compose.onNodeWithTag("nav_0").performClick().assertIsSelected()
         compose.onNodeWithTag("overview_content").assertIsDisplayed()
         compose.runOnIdle { assertEquals(0, starts) }
+    }
+
+    @Test
+    fun railDragChangesTwoTabsOnlyOnRelease() {
+        render()
+        val root = compose.onRoot()
+        val overview = tabCenter(0)
+        val journal = tabCenter(2)
+        root.performTouchInput {
+            down(overview)
+            moveTo(overview + (journal - overview) * 0.35f)
+            moveTo(journal)
+        }
+        try {
+            compose.onNodeWithTag("nav_0").assertIsSelected()
+            compose.onNodeWithTag("overview_content").assertIsDisplayed()
+        } finally {
+            root.performTouchInput { up() }
+        }
+        compose.onNodeWithTag("nav_2").assertIsSelected()
+        compose.onNodeWithTag("journal_content").assertIsDisplayed()
+
+        val from = tabCenter(2)
+        val help = tabCenter(3)
+        root.performTouchInput {
+            val screenEdge = if (help.x > from.x) width - 1f else 1f
+            down(from)
+            moveTo(help)
+            moveTo(Offset(screenEdge, help.y))
+            up()
+        }
+        compose.onNodeWithTag("nav_3").assertIsSelected()
+        compose.onNodeWithTag("help_content").assertIsDisplayed()
+    }
+
+    @Test
+    fun cancellingRailDragRetainsPageAndInactiveTabTapStillWorks() {
+        render()
+        compose.onNodeWithTag("nav_1").performClick().assertIsSelected()
+        val routes = tabCenter(1)
+        val help = tabCenter(3)
+        compose.onRoot().performTouchInput {
+            down(routes)
+            moveTo(routes + (help - routes) * 0.4f)
+            moveTo(help)
+            cancel()
+        }
+        compose.onNodeWithTag("nav_1").assertIsSelected()
+        compose.onNodeWithTag("routes_content").assertIsDisplayed()
+
+        compose.onNodeWithTag("nav_3").performTouchInput {
+            down(center)
+            up()
+        }
+        compose.onNodeWithTag("nav_3").assertIsSelected()
+        compose.onNodeWithTag("help_content").assertIsDisplayed()
+    }
+
+    private fun tabCenter(index: Int): Offset {
+        val tab = compose.onNodeWithTag("nav_$index").assertIsDisplayed()
+        val rootOrigin = compose.onRoot().fetchSemanticsNode().boundsInRoot.topLeft
+        return tab.fetchSemanticsNode().boundsInRoot.center - rootOrigin
     }
 
     @Test

@@ -134,15 +134,16 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
             focus.clearFocus(force = true)
             view.post { inputMethod?.hideSoftInputFromWindow(view.windowToken, 0) }
         }
-        val selectTab: (Int) -> Unit = { page ->
+        fun navigateToTab(page: Int, lensAlreadyMoving: Boolean) {
             val leavingEditor = pager.currentPage == 1 && page != 1
             val editing = leavingEditor && (routesHasFocus || keyboardInsets.getBottom(density) > 0)
             if (leavingEditor) releaseEditor()
             // While the window resizes after hiding the keyboard, target the
             // new page at the next layout instead of competing with relocation.
-            if (editing) pager.requestScrollToPage(page)
+            if (editing || lensAlreadyMoving) pager.requestScrollToPage(page)
             else navigation.launch { pager.animateScrollToPage(page) }
         }
+        val selectTab: (Int) -> Unit = { navigateToTab(it, lensAlreadyMoving = false) }
         val backdrop = rememberGlassBackdrop()
         val feedbackHost = remember { SnackbarHostState() }
         val latestActions by rememberUpdatedState(actions)
@@ -227,6 +228,7 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
             snackbarHost = { SnackbarHost(feedbackHost, Modifier.testTag("action_feedback")) },
             bottomBar = {
                 GlassTabBar(labels, pager.currentPage, selectTab,
+                    onTabDropped = { navigateToTab(it, lensAlreadyMoving = true) },
                     lensBackdrop = { GlassBackdropSample(backdrop, it, refract = true) },
                     railBackdrop = { GlassBackdropSample(backdrop, it, refract = false) },
                     pagePosition = { pager.currentPage + pager.currentPageOffsetFraction },
