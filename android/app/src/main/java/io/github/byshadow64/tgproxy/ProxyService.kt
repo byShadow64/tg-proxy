@@ -30,11 +30,19 @@ class ProxyService : Service() {
     private val wakePolicy = NetworkWakePolicy(SystemClock::elapsedRealtime)
     private var networkWakeLock: PowerManager.WakeLock? = null
     private var wakeRenewedAt = 0L
-    // At most one newer transition waits behind an in-progress engine operation.
-    // Each request belongs to the engine/run that observed it, never a later start.
-    private val networkChanges = Channel<Pair<Int, ProxyEngineController>>(Channel.CONFLATED)
-    private val networkMonitor by lazy { ServiceNetworkMonitor(this) {
-        engine.get()?.let { networkChanges.trySend(generation.get() to it) }
+    private data class PendingNetworkChange(val run: Int, val target: ProxyEngineController, val change: NetworkChange)
+    private val pendingNetworkChange = AtomicReference<PendingNetworkChange?>(null)
+    private val networkChanges = Channel<Unit>(Channel.CONFLATED)
+    private val networkMonitor by lazy { ServiceNetworkMonitor(this) { change ->
+        engine.get()?.let { target ->
+            val next = PendingNetworkChange(generation.get(), target, change)
+            // A later DNS/validation update must not hide a pending disconnect for this run.
+            pendingNetworkChange.updateAndGet { previous ->
+                if (previous?.run == next.run && previous.target === target &&
+                    previous.change == NetworkChange.RECONNECT_SESSIONS) previous else next
+            }
+            networkChanges.trySend(Unit)
+        }
     } }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onCreate() {
@@ -43,8 +51,13 @@ class ProxyService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.service_channel), NotificationManager.IMPORTANCE_LOW))
         scope.launch {
-            for ((run, target) in networkChanges) operations.withLock {
-                if (generation.get() == run && engine.get() === target) target.networkChanged()
+            for (signal in networkChanges) operations.withLock {
+                val (run, target, change) = pendingNetworkChange.getAndSet(null) ?: return@withLock
+                if (generation.get() != run || engine.get() !== target) return@withLock
+                when (change) {
+                    NetworkChange.REFRESH_ROUTES -> target.refreshRoutes()
+                    NetworkChange.RECONNECT_SESSIONS -> target.networkChanged()
+                }
             }
         }
         networkMonitor.start()

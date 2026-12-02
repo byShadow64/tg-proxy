@@ -188,6 +188,49 @@ async fn network_change_disconnects_old_clients_and_keeps_the_same_port() {
     .unwrap();
 }
 
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn route_refresh_keeps_sessions_and_cannot_replace_a_network_change() {
+    timeout(TEST_LIMIT, async {
+        let config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
+            .unwrap()
+            .with_android_websocket();
+        let server = ProxyServer::bind(config).await.unwrap();
+        let listen = server.local_addr().unwrap();
+        let stats = server.stats();
+        let mut activity = stats.subscribe_activity();
+        let (stop, signal) = watch::channel(false);
+        let (network, network_changes) = watch::channel(0);
+        let (routes, route_changes) = watch::channel(0);
+        let run =
+            tokio::spawn(server.run_with_route_changes(signal, network_changes, route_changes));
+
+        let mut first = TcpStream::connect(listen).await.unwrap();
+        assert_eq!(activity.changed().await, Some(1));
+        routes.send(1).unwrap();
+        // The loop services available network changes before accepting another client.
+        let mut second = TcpStream::connect(listen).await.unwrap();
+        assert_eq!(activity.changed().await, Some(2));
+
+        // Queue a hard change followed by a newer refresh before the loop resumes.
+        network.send(1).unwrap();
+        routes.send(2).unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+
+        let mut current = TcpStream::connect(listen).await.unwrap();
+        while stats.snapshot().accepted != 3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stats.snapshot().active, 1);
+        stop.send(true).unwrap();
+        run.await.unwrap().unwrap();
+        assert_eq!(current.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn respects_a_stricter_configured_client_limit() {
     timeout(TEST_LIMIT, async {

@@ -8,6 +8,30 @@ import java.util.concurrent.TimeUnit
 class RouteQualificationTest {
     private val media = ClientHandshake(2, true, TransportProtocol.PADDED_INTERMEDIATE, ByteArray(48))
 
+    @Test fun ordinaryDc2And4CanUseOfficialDnsWhenTheFixedAddressFails() {
+        val transport = object : BinaryTransport {
+            override fun send(bytes: ByteArray) {}
+            override fun receive(): ByteArray? = null
+            override fun close() {}
+        }
+        DirectRoutePlanner({ route, _ ->
+            if (route.strategy == DirectStrategy.OFFICIAL_DNS) transport else throw java.net.ConnectException()
+        }).use { planner ->
+            for (dc in listOf(2, 4)) {
+                val chat = media.copy(dc = dc, media = false)
+                val plan = planner.plan(chat)
+                assertEquals(listOf(DirectStrategy.FIXED_IP, DirectStrategy.OFFICIAL_DNS, DirectStrategy.FRONTED_IP, DirectStrategy.RELAY_WSS),
+                    plan.map(DirectRoute::strategy))
+                SessionIo().use { io ->
+                    planner.connect(chat, io).use {
+                        assertEquals(DirectStrategy.OFFICIAL_DNS, it.route.strategy)
+                        assertEquals("kws$dc.web.telegram.org", it.route.host)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun coldMediaUsesStrictNumericFallbackInsteadOfUnqualifiedFront() {
         val attempted = CopyOnWriteArrayList<DirectRoute>()
         val sent = java.util.concurrent.atomic.AtomicInteger()

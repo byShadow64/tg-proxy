@@ -69,6 +69,11 @@ class RustProxyEngine(
         if (current != 0L) RustProxyBridge.nativeNetworkChanged(current)
     }
 
+    override fun refreshRoutes() {
+        val current = generation
+        if (current != 0L) RustProxyBridge.nativeRefreshRoutes(current)
+    }
+
     @Synchronized override fun snapshot(): EngineStats {
         val current = generation
         if (current == 0L) return last.asStopped()
@@ -136,7 +141,7 @@ private object RustProxyBridge {
     private val compatible: Boolean by lazy {
         try {
             System.loadLibrary("tgproxy_android")
-            nativeAbiVersion() == 2
+            nativeAbiVersion() == 3
         } catch (_: LinkageError) {
             // Older/32-bit devices retain the Kotlin engine without a native library.
             false
@@ -153,6 +158,7 @@ private object RustProxyBridge {
     external fun nativeStart(port: Int, maximum: Int, secretHigh: Long, secretLow: Long): Long
     external fun nativeStop(generation: Long)
     external fun nativeNetworkChanged(generation: Long)
+    external fun nativeRefreshRoutes(generation: Long)
     external fun nativeMetric(generation: Long, field: Int): Long
     external fun nativeAwaitActivity(generation: Long, known: Int): Int
 }

@@ -3,12 +3,14 @@ package io.github.byshadow64.tgproxy
 import android.content.Context
 import android.net.ConnectivityManager
 
+internal enum class NetworkChange { REFRESH_ROUTES, RECONNECT_SESSIONS }
+
 /** Service-owned default-network changes, without probes or changing Android's network selection. */
 internal class ServiceNetworkMonitor(
     private val source: DefaultNetworkSource,
-    private val changed: () -> Unit,
+    private val changed: (NetworkChange) -> Unit,
 ) {
-    constructor(context: Context, changed: () -> Unit) : this(AndroidDefaultNetworkSource(
+    constructor(context: Context, changed: (NetworkChange) -> Unit) : this(AndroidDefaultNetworkSource(
         context.applicationContext.getSystemService(ConnectivityManager::class.java)), changed)
 
     private var registration: DefaultNetworkSource.Listener? = null
@@ -16,6 +18,7 @@ internal class ServiceNetworkMonitor(
     private var network: Any? = null
     private var path: DefaultNetworkPath? = null
     private var transports: Set<Int>? = null
+    private var validated: Boolean? = null
 
     @Synchronized fun start() {
         if (registration != null) return
@@ -32,28 +35,40 @@ internal class ServiceNetworkMonitor(
                 known = true
                 this@ServiceNetworkMonitor.network = network
                 if (replaced) clearPath()
-                if (notify) changed()
+                if (notify) changed(NetworkChange.RECONNECT_SESSIONS)
             }
 
             override fun onLost(network: Any) = synchronized(this@ServiceNetworkMonitor) {
                 if (registration !== this || !known || this@ServiceNetworkMonitor.network != network) return@synchronized
                 this@ServiceNetworkMonitor.network = null
                 clearPath()
-                changed()
+                changed(NetworkChange.RECONNECT_SESSIONS)
             }
 
             override fun onPathChanged(network: Any, path: DefaultNetworkPath) = synchronized(this@ServiceNetworkMonitor) {
                 if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
                 val previous = this@ServiceNetworkMonitor.path
                 this@ServiceNetworkMonitor.path = path
-                if (previous != null && previous != path) changed()
+                if (previous != null && previous != path) {
+                    // Router advertisements and DNS updates can arrive while a socket is healthy.
+                    // Only a move to a different interface makes those sockets obsolete here.
+                    changed(if (previous.interfaceName != path.interfaceName) NetworkChange.RECONNECT_SESSIONS
+                        else NetworkChange.REFRESH_ROUTES)
+                }
             }
 
             override fun onTransportsChanged(network: Any, transports: Set<Int>) = synchronized(this@ServiceNetworkMonitor) {
                 if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
                 val previous = this@ServiceNetworkMonitor.transports
                 this@ServiceNetworkMonitor.transports = transports
-                if (previous != null && previous != transports) changed()
+                if (previous != null && previous != transports) changed(NetworkChange.RECONNECT_SESSIONS)
+            }
+
+            override fun onValidationChanged(network: Any, validated: Boolean) = synchronized(this@ServiceNetworkMonitor) {
+                if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
+                val previous = this@ServiceNetworkMonitor.validated
+                this@ServiceNetworkMonitor.validated = validated
+                if (previous == false && validated) changed(NetworkChange.REFRESH_ROUTES)
             }
         }
         registration = next
@@ -75,5 +90,6 @@ internal class ServiceNetworkMonitor(
     private fun clearPath() {
         path = null
         transports = null
+        validated = null
     }
 }

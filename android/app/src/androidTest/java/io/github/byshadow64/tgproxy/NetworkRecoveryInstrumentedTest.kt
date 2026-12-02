@@ -25,7 +25,7 @@ import java.net.Socket
 import java.net.SocketException
 import org.json.JSONObject
 
-/** Opt-in changes only an owned emulator's Wi-Fi, restoring it in finally. No network probes. */
+/** Opt-in Wi-Fi switch for an owned emulator, with optional anonymous Telegram probes. */
 @RunWith(AndroidJUnit4::class)
 class NetworkRecoveryInstrumentedTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
@@ -156,12 +156,44 @@ class NetworkRecoveryInstrumentedTest {
                 wifiChanged = false
                 assertEquals(ProxyStatus.RUNNING, AppRuntime.state.value.status)
                 assertTrue("Restored network must preserve the applied connection link", link == AppRuntime.telegramUri())
+                val directProbe = InstrumentationRegistry.getArguments().getString("networkRestoreDirectProbe") == "1"
+                val attemptsByDc = JSONObject()
+                if (directProbe) {
+                    waitFor("Restored Wi-Fi validation") {
+                        val capabilities = manager.getNetworkCapabilities(manager.activeNetwork)
+                        capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    }
+                    val running = checkNotNull(AppRuntime.runningSettings())
+                    val probe = LivePairingRuntimeInstrumentedTest()
+                    for (dc in listOf(2, 4)) {
+                        // Model Telegram reconnecting on the same listener while the restored
+                        // network settles. Include the route cooldown in the bounded window.
+                        var lastFailure: Exception? = null
+                        val retryDelays = listOf(0L, 750L, 2_500L, 6_000L, 11_000L, 13_000L)
+                        for ((index, delayMs) in retryDelays.withIndex()) {
+                            Thread.sleep(delayMs)
+                            try {
+                                probe.anonymousReqPq(port, running.secretHex, dc, false)
+                                attemptsByDc.put(dc.toString(), index + 1)
+                                lastFailure = null
+                                break
+                            } catch (failure: java.io.IOException) { lastFailure = failure }
+                            catch (failure: IllegalStateException) { lastFailure = failure }
+                        }
+                        check(lastFailure == null) { "Telegram DC $dc did not recover: ${lastFailure?.javaClass?.simpleName}" }
+                    }
+                    assertEquals(ProxyStatus.RUNNING, AppRuntime.state.value.status)
+                    assertTrue("Telegram recovery must reuse the listener and link", link == AppRuntime.telegramUri())
+                    assertTrue(manager.getNetworkCapabilities(manager.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true)
+                }
                 instrumentation.sendStatus(0, Bundle().apply {
                     putString("tgproxy_receipt_name", "background-network-recovery")
                     putString("tgproxy_receipt_json", JSONObject().put("api", Build.VERSION.SDK_INT)
                         .put("staleSessionClosed", true).put("listenerPreserved", true)
                         .put("linkPreserved", true).put("activityStopped", true)
-                        .put("emulatorWifiRestored", true).put("networkProbes", false).toString())
+                        .put("emulatorWifiRestored", true).put("networkProbes", directProbe)
+                        .put("telegramAttemptsByDc", attemptsByDc).toString())
                 })
             } finally {
                 try {

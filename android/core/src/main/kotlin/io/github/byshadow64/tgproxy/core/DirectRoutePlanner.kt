@@ -136,12 +136,14 @@ internal class DirectRoutePlanner(
     @Synchronized fun plan(handshake: ClientHandshake): List<DirectRoute> {
         // Repeat admission at this boundary: no caller may construct arbitrary DC hostnames.
         val domain = TelegramRelayPolicy.officialDomain(handshake.dc, handshake.media)
-        // Media keeps a numeric path too: native DNS may be unavailable while authenticated TCP/TLS works.
-        val first = if (handshake.media || handshake.dc !in intArrayOf(2, 4))
-            DirectRoute(handshake.dc, handshake.media, domain, domain, DirectStrategy.OFFICIAL_DNS)
-        else DirectRoute(handshake.dc, handshake.media, domain, "149.154.167.220", DirectStrategy.FIXED_IP)
+        val official = DirectRoute(handshake.dc, handshake.media, domain, domain, DirectStrategy.OFFICIAL_DNS)
+        val fixedFirst = !handshake.media && handshake.dc in intArrayOf(2, 4)
+        val candidates = mutableListOf<DirectRoute>()
+        if (fixedFirst) candidates += DirectRoute(handshake.dc, handshake.media, domain, "149.154.167.220", DirectStrategy.FIXED_IP)
+        // Always try the official resolver path, including chat DCs with a fixed IPv4 preference.
+        candidates += official
         val numericStrategy = if (handshake.media) DirectStrategy.FIXED_IP else DirectStrategy.FRONTED_IP
-        val candidates = mutableListOf(first, DirectRoute(handshake.dc, handshake.media, domain, "149.154.167.220", numericStrategy))
+        candidates += DirectRoute(handshake.dc, handshake.media, domain, "149.154.167.220", numericStrategy)
         if (useRelays) {
             val offset = relayOffset++ and Int.MAX_VALUE
             // Keep the small catalog available to the breaker, while each session still dials at most four routes.

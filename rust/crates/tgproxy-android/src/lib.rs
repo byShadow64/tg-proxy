@@ -25,6 +25,7 @@ struct RunningProxy {
     generation: i64,
     shutdown: watch::Sender<bool>,
     network: watch::Sender<u64>,
+    routes: watch::Sender<u64>,
     worker: JoinHandle<io::Result<()>>,
     stats: Arc<ProxyStats>,
     runtime_handle: Handle,
@@ -58,13 +59,18 @@ fn bind(config: ProxyConfig, generation: i64) -> Result<(u16, RunningProxy), i32
     let stats = server.stats();
     let (shutdown, receiver) = watch::channel(false);
     let (network, network_changes) = watch::channel(0);
+    let (routes, route_changes) = watch::channel(0);
     let finished = shutdown.clone();
     let runtime_handle = runtime.handle().clone();
     let worker = thread::Builder::new()
         .name("tgproxy-android".into())
         .spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                runtime.block_on(server.run_with_network_changes(receiver, network_changes))
+                runtime.block_on(server.run_with_route_changes(
+                    receiver,
+                    network_changes,
+                    route_changes,
+                ))
             }));
             finished.send_replace(true);
             // Listener and session teardown is complete. System DNS calls may outlast
@@ -79,6 +85,7 @@ fn bind(config: ProxyConfig, generation: i64) -> Result<(u16, RunningProxy), i32
             generation,
             shutdown,
             network,
+            routes,
             worker,
             stats,
             runtime_handle,
@@ -226,7 +233,7 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     _env: *mut c_void,
     _bridge: *mut c_void,
 ) -> i32 {
-    2
+    3
 }
 
 #[unsafe(no_mangle)]
@@ -260,6 +267,20 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     let _ = catch_unwind(|| {
         with_running(generation, |run| {
             run.network
+                .send_modify(|current| *current = current.wrapping_add(1));
+        })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_nativeRefreshRoutes(
+    _env: *mut c_void,
+    _bridge: *mut c_void,
+    generation: i64,
+) {
+    let _ = catch_unwind(|| {
+        with_running(generation, |run| {
+            run.routes
                 .send_modify(|current| *current = current.wrapping_add(1));
         })
     });

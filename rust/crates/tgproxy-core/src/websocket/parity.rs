@@ -217,7 +217,8 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
     let media = DataCenter { media: true, ..KEY };
     let other = DataCenter { id: 3, ..KEY };
     let planner = WebSocketRoute::telegram();
-    planner.confirm(KEY, &routes[1]);
+    let generation = planner.generation();
+    planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
         planner.candidates(Some(KEY), &routes),
         vec![&routes[1], &routes[0]]
@@ -229,16 +230,19 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
         );
     }
 
-    planner.cool_down(Some(KEY), &routes[1]);
+    planner.cool_down(Some(KEY), &routes[1], generation);
     assert_eq!(planner.candidates(Some(KEY), &routes), vec![&routes[0]]);
     advance(COOLDOWN).await;
     assert_eq!(
         planner.candidates(Some(KEY), &routes),
         vec![&routes[0], &routes[1]]
     );
-    planner.confirm(KEY, &routes[1]);
-    planner.cool_down(Some(KEY), &routes[0]);
+    planner.confirm(KEY, &routes[1], generation);
+    planner.cool_down(Some(KEY), &routes[0], generation);
     planner.reset();
+    // Both earlier dials and sessions lose authority to update route health.
+    planner.cool_down(Some(KEY), &routes[0], generation);
+    planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
         planner.candidates(Some(KEY), &routes),
         vec![&routes[0], &routes[1]]

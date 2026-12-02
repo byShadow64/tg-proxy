@@ -323,7 +323,7 @@ impl ProxyServer {
     /// Stop when the receiver becomes true or the controller is dropped.
     /// When this function returns, the listener and all session sockets are closed.
     pub async fn run(self, shutdown: watch::Receiver<bool>) -> io::Result<()> {
-        self.run_loop(shutdown, None).await
+        self.run_loop(shutdown, None, None).await
     }
 
     /// An increment on the network receiver closes current sessions and drops
@@ -333,13 +333,27 @@ impl ProxyServer {
         shutdown: watch::Receiver<bool>,
         network: watch::Receiver<u64>,
     ) -> io::Result<()> {
-        self.run_loop(shutdown, Some(network)).await
+        self.run_loop(shutdown, Some(network), None).await
+    }
+
+    /// Refresh WebSocket route health on the same network without closing sessions.
+    /// Network replacement and route refresh have independent generations, so a
+    /// queued refresh cannot hide a request to retire obsolete sockets.
+    #[cfg(feature = "websocket")]
+    pub async fn run_with_route_changes(
+        self,
+        shutdown: watch::Receiver<bool>,
+        network: watch::Receiver<u64>,
+        routes: watch::Receiver<u64>,
+    ) -> io::Result<()> {
+        self.run_loop(shutdown, Some(network), Some(routes)).await
     }
 
     async fn run_loop(
         self,
         mut shutdown: watch::Receiver<bool>,
         mut network: Option<watch::Receiver<u64>>,
+        mut routes: Option<watch::Receiver<u64>>,
     ) -> io::Result<()> {
         let (total, per_address) = self.config.client_limits;
         let admission = Admission::new(total, per_address);
@@ -356,7 +370,7 @@ impl ProxyServer {
                         break Ok(());
                     }
                 }
-                changed = network_changed(&mut network), if network.is_some() => {
+                changed = generation_changed(&mut network), if network.is_some() => {
                     if changed {
                         sessions.shutdown().await;
                         dialer.reset();
@@ -366,6 +380,16 @@ impl ProxyServer {
                         }
                     } else {
                         network = None;
+                    }
+                }
+                changed = generation_changed(&mut routes), if routes.is_some() => {
+                    if changed {
+                        #[cfg(feature = "websocket")]
+                        if let Some(websocket) = &self.config.websocket {
+                            websocket.reset();
+                        }
+                    } else {
+                        routes = None;
                     }
                 }
                 Some(joined) = sessions.join_next(), if !sessions.is_empty() => {
@@ -398,9 +422,9 @@ impl ProxyServer {
     }
 }
 
-async fn network_changed(network: &mut Option<watch::Receiver<u64>>) -> bool {
-    match network {
-        Some(network) => network.changed().await.is_ok(),
+async fn generation_changed(generation: &mut Option<watch::Receiver<u64>>) -> bool {
+    match generation {
+        Some(generation) => generation.changed().await.is_ok(),
         None => false,
     }
 }
