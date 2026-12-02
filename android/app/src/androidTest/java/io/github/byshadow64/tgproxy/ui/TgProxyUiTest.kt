@@ -209,11 +209,14 @@ class TgProxyUiTest {
             tapTab(3)
             compose.mainClock.advanceTimeBy(112)
             val travelling = lens.fetchSemanticsNode().boundsInRoot
+            compose.mainClock.advanceTimeBy(144)
+            val landing = lens.fetchSemanticsNode().boundsInRoot
             compose.mainClock.advanceTimeBy(900)
             val settled = lens.fetchSemanticsNode().boundsInRoot
             val progress = (travelling.center.x - start.center.x) / (settled.center.x - start.center.x)
             assertTrue("The lens must visibly cross intermediate positions", progress in 0.05f..0.95f)
             assertTrue("The lens must change shape while moving", abs(travelling.width - settled.width) > 1f)
+            assertTrue("The lens should widen from its landing width as it settles", settled.width - landing.width > 1f)
             assertTrue(settled.center.x in lastTab.left..lastTab.right)
             compose.onNodeWithTag("nav_3").assertIsSelected()
 

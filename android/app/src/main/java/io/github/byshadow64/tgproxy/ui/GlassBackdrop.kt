@@ -69,8 +69,8 @@ internal fun GlassBackdropSample(backdrop: GlassBackdrop, modifier: Modifier, re
     val density = LocalDensity.current
     val radius = with(density) { (if (refract) 2.dp else 6.dp).toPx() }
     val blur = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
-    val softFocus = with(density) { 0.45.dp.toPx() }
-    val dispersion = with(density) { 1.45.dp.toPx() }
+    val softFocus = with(density) { 0.29.dp.toPx() }
+    val dispersion = with(density) { 2.45.dp.toPx() }
     val lens = if (refract && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         remember(softFocus, dispersion) { runCatching { RefractionLens(softFocus, dispersion) }.getOrNull() }
     } else null
@@ -104,7 +104,7 @@ internal fun Modifier.glassLensContent(
     intensity: () -> Float,
 ): Modifier {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return this
-    val dispersion = with(LocalDensity.current) { 0.90.dp.toPx() }
+    val dispersion = with(LocalDensity.current) { 1.45.dp.toPx() }
     val lens = remember(dispersion) { runCatching { TabForegroundLens(dispersion) }.getOrNull() } ?: return this
     return graphicsLayer {
         val strength = 0.16f + 0.84f * intensity().coerceIn(0f, 1f)
@@ -177,21 +177,23 @@ private const val CONVEX_OPTICS = """
         return point - clamp(point, -spine, spine);
     }
 
-    float2 opticalOffset(float2 point, float depth, float strength) {
-        float shoulder = smoothstep(0.42, 0.99, depth);
+    float2 opticalOffset(float2 point, float2 profile, float depth, float strength) {
+        float shoulder = smoothstep(0.39, 0.995, depth);
         float core = 1.0 - shoulder * shoulder;
-        return point * (0.25 * core * strength);
+        float bevel = smoothstep(0.71, 0.91, depth) * (1.0 - smoothstep(0.92, 0.999, depth));
+        return (point * (0.27 * core) + profile * (0.13 * bevel)) * strength;
     }
 
     float2 spectralOffset(float2 profile, float radius, float depth, float limit) {
         float band = smoothstep(0.70, 0.89, depth) * (1.0 - smoothstep(0.92, 0.997, depth));
         float2 normal = profile / max(1.0, length(profile));
-        return normal * (min(limit, radius * 0.074) * band);
+        return normal * (min(limit, radius * 0.13) * band);
     }
 
     half4 spectralMix(half4 red, half4 center, half4 blue, half amount) {
-        half3 shifted = min(half3(red.r, center.g, blue.b), half3(center.a));
-        return half4(mix(center.rgb, shifted, amount), center.a);
+        half alpha = mix(center.a, max(center.a, max(red.a, blue.a)), amount);
+        half3 shifted = min(half3(red.r, center.g, blue.b), half3(alpha));
+        return half4(mix(center.rgb, shifted, amount), alpha);
     }
 
     float2 bounded(float2 point, float2 bounds) {
@@ -210,13 +212,13 @@ private const val REFRACTION_SHADER = """
         float2 delta = point - halfSize;
         float2 profile = capsuleProfile(delta, halfSize, radius);
         float depth = length(profile) / radius;
-        float2 bent = point - opticalOffset(delta, depth, 1.0);
+        float2 bent = point - opticalOffset(delta, profile, depth, 1.0);
         half4 green = background.eval(bounded(bent, lensSize));
         float2 spread = spectralOffset(profile, radius, depth, dispersion);
         if (dot(spread, spread) < 0.04) return green;
         half4 red = background.eval(bounded(bent + spread, lensSize));
         half4 blue = background.eval(bounded(bent - spread, lensSize));
-        return spectralMix(red, green, blue, half(0.50));
+        return spectralMix(red, green, blue, half(0.65));
     }
 """
 
@@ -236,12 +238,12 @@ private const val TAB_FOREGROUND_SHADER = """
         float2 profile = capsuleProfile(delta, halfSize, radius);
         float depth = length(profile) / radius;
         if (depth >= 1.0) return foreground.eval(point);
-        float2 bent = point - opticalOffset(delta, depth, strength);
+        float2 bent = point - opticalOffset(delta, profile, depth, strength);
         half4 green = foreground.eval(bounded(bent, stageSize));
         float2 spread = spectralOffset(profile, radius, depth, dispersion) * (0.32 + 0.68 * strength);
         if (dot(spread, spread) < 0.04) return green;
         half4 red = foreground.eval(bounded(bent + spread, stageSize));
         half4 blue = foreground.eval(bounded(bent - spread, stageSize));
-        return spectralMix(red, green, blue, half(0.13 + 0.18 * strength));
+        return spectralMix(red, green, blue, half(0.16 + 0.24 * strength));
     }
 """
