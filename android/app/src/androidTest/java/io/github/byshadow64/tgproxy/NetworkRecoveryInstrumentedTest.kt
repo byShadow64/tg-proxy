@@ -156,12 +156,23 @@ class NetworkRecoveryInstrumentedTest {
                 wifiChanged = false
                 assertEquals(ProxyStatus.RUNNING, AppRuntime.state.value.status)
                 assertTrue("Restored network must preserve the applied connection link", link == AppRuntime.telegramUri())
+                // A network can become the default before Android has working DNS/Internet.
+                // The opt-in checks the same running listener once the real Wi-Fi is ready.
+                val directProbe = InstrumentationRegistry.getArguments().getString("networkRestoreDirectProbe") == "1"
+                if (directProbe) {
+                    waitFor("Restored Wi-Fi validation") {
+                        manager.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                    }
+                    val running = checkNotNull(AppRuntime.runningSettings())
+                    val probe = LivePairingRuntimeInstrumentedTest()
+                    for (dc in listOf(2, 4)) probe.anonymousReqPq(port, running.secretHex, dc, false)
+                }
                 instrumentation.sendStatus(0, Bundle().apply {
                     putString("tgproxy_receipt_name", "background-network-recovery")
                     putString("tgproxy_receipt_json", JSONObject().put("api", Build.VERSION.SDK_INT)
                         .put("staleSessionClosed", true).put("listenerPreserved", true)
                         .put("linkPreserved", true).put("activityStopped", true)
-                        .put("emulatorWifiRestored", true).put("networkProbes", false).toString())
+                        .put("emulatorWifiRestored", true).put("networkProbes", directProbe).toString())
                 })
             } finally {
                 try {

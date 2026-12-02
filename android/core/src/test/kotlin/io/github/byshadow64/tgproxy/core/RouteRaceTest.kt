@@ -50,14 +50,20 @@ class RouteRaceTest {
             assertEquals(4, WssRelayCatalog.domains.size)
             for (dc in listOf(1, 2, 3, 4, 5, 203)) for (media in listOf(false, true)) {
                 val route = handshake.copy(dc = dc, media = media)
-                val plan = planner.plan(route)
-                assertTrue(plan.size <= 4)
-                assertEquals(2, plan.count { it.strategy == DirectStrategy.RELAY_WSS })
-                plan.filter { it.strategy == DirectStrategy.RELAY_WSS }.forEach {
-                    assertEquals(dc, it.dc); assertEquals(media, it.media)
-                    assertTrue(it.domain.startsWith("kws$dc.")); assertEquals(it.domain, it.host)
-                    assertTrue(WssRelayCatalog.domains.any { base -> it.domain == "kws$dc.$base" })
+                val visited = mutableSetOf<String>()
+                repeat(WssRelayCatalog.domains.size) {
+                    val plan = planner.plan(route)
+                    assertEquals(4, plan.size)
+                    val relays = plan.filter { it.strategy == DirectStrategy.RELAY_WSS }
+                    assertEquals(if (!media && dc in listOf(2, 4)) 1 else 2, relays.size)
+                    for (relay in relays) {
+                        assertEquals(dc, relay.dc)
+                        assertEquals(media, relay.media)
+                        assertEquals(relay.domain, relay.host)
+                        visited += relay.domain
+                    }
                 }
+                assertEquals(WssRelayCatalog.domains.map { "kws$dc.$it" }.toSet(), visited)
             }
         }
     }

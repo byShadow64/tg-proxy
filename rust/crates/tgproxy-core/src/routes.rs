@@ -139,16 +139,14 @@ impl DirectRoutes {
             RouteProfile::Desktop => {}
             RouteProfile::Android => {
                 if let Some(&domain) = domains.first() {
-                    let fixed = Destination::fixed(domain, path, WEB_ENDPOINT, None);
                     if !dc.media && matches!(dc.id, 2 | 4) {
-                        direct.push(fixed);
-                    } else {
-                        direct.push(Destination::dns(
-                            domain.to_owned(),
-                            path.to_owned(),
-                            WebSocketKind::Direct,
-                        ));
+                        direct.push(Destination::fixed(domain, path, WEB_ENDPOINT, None));
                     }
+                    direct.push(Destination::dns(
+                        domain.to_owned(),
+                        path.to_owned(),
+                        WebSocketKind::Direct,
+                    ));
                     direct.push(Destination::fixed(
                         domain,
                         path,
@@ -317,6 +315,49 @@ mod tests {
         assert!(routes[0][0].address.is_none());
         assert_eq!(routes[0][1].alternate_sni, Some("sprinthost.ru"));
         assert_eq!(routes[0][2].domain, "kws3.offshor.co.uk");
+    }
+
+    #[test]
+    fn android_dc_two_and_four_include_official_dns_before_fronted_ipv4() {
+        let mut config = DirectRoutes::telegram();
+        config.enable_android();
+        for id in [2, 4] {
+            let groups = config.websocket_groups(
+                DataCenter {
+                    id,
+                    test: false,
+                    media: false,
+                },
+                0,
+            );
+            assert_eq!(groups.len(), 1);
+            let (direct, relays) = groups[0].split_at(3);
+            let domain = format!("kws{id}.web.telegram.org");
+            assert!(
+                direct
+                    .iter()
+                    .all(|route| route.kind == WebSocketKind::Direct
+                        && route.domain == domain
+                        && route.path == "/apiws")
+            );
+            assert_eq!(
+                direct
+                    .iter()
+                    .map(|route| (route.address, route.alternate_sni))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some(WEB_ENDPOINT), None),
+                    (None, None),
+                    (Some(WEB_ENDPOINT), Some("sprinthost.ru")),
+                ]
+            );
+            assert_eq!(relays.len(), ANDROID_RELAY_DOMAINS.len());
+            assert!(
+                relays
+                    .iter()
+                    .all(|route| route.kind == WebSocketKind::Relay)
+            );
+        }
     }
 
     #[test]
