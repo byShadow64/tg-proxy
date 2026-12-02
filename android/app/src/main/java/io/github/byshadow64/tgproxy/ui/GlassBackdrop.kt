@@ -66,11 +66,13 @@ internal fun Modifier.recordGlassBackdrop(backdrop: GlassBackdrop): Modifier {
 internal fun GlassBackdropSample(backdrop: GlassBackdrop, modifier: Modifier, refract: Boolean) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
     var origin by remember { mutableStateOf(Offset.Unspecified) }
-    val radius = with(LocalDensity.current) { (if (refract) 2.dp else 6.dp).toPx() }
+    val density = LocalDensity.current
+    val radius = with(density) { (if (refract) 2.dp else 6.dp).toPx() }
     val blur = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
-    val softFocus = with(LocalDensity.current) { 0.45.dp.toPx() }
+    val softFocus = with(density) { 0.45.dp.toPx() }
+    val dispersion = with(density) { 1.1.dp.toPx() }
     val lens = if (refract && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        remember(softFocus) { runCatching { RefractionLens(softFocus) }.getOrNull() }
+        remember(softFocus, dispersion) { runCatching { RefractionLens(softFocus, dispersion) }.getOrNull() }
     } else null
 
     Box(modifier
@@ -101,7 +103,8 @@ internal fun Modifier.glassLensContent(
     intensity: () -> Float,
 ): Modifier {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return this
-    val lens = remember { runCatching { TabForegroundLens() }.getOrNull() } ?: return this
+    val dispersion = with(LocalDensity.current) { 0.65.dp.toPx() }
+    val lens = remember(dispersion) { runCatching { TabForegroundLens(dispersion) }.getOrNull() } ?: return this
     return graphicsLayer {
         val strength = intensity().coerceIn(0f, 1f)
         renderEffect = if (strength > 0.015f) lens.effect(size, center(), width(), strength) else null
@@ -109,8 +112,10 @@ internal fun Modifier.glassLensContent(
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private class TabForegroundLens {
-    private val shader = RuntimeShader(TAB_FOREGROUND_SHADER)
+private class TabForegroundLens(dispersion: Float) {
+    private val shader = RuntimeShader(TAB_FOREGROUND_SHADER).apply {
+        setFloatUniform("dispersion", dispersion)
+    }
     private var lastSize = Size.Zero
     private var lastCenter = 0f
     private var lastWidth = 0f
@@ -137,8 +142,10 @@ private class TabForegroundLens {
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private class RefractionLens(softFocus: Float) {
-    private val shader = RuntimeShader(REFRACTION_SHADER)
+private class RefractionLens(softFocus: Float, dispersion: Float) {
+    private val shader = RuntimeShader(REFRACTION_SHADER).apply {
+        setFloatUniform("dispersion", dispersion)
+    }
     private val focus = AndroidRenderEffect.createBlurEffect(softFocus, softFocus, Shader.TileMode.CLAMP)
     private var lastSize = Size.Zero
     private var effect: RenderEffect? = null
@@ -171,10 +178,15 @@ private const val CONVEX_OPTICS = """
         return point * (0.25 * core * strength);
     }
 
-    float2 spectralOffset(float2 profile, float radius, float depth, float strength) {
-        float band = smoothstep(0.57, 0.84, depth) * (1.0 - smoothstep(0.87, 0.99, depth));
+    float2 spectralOffset(float2 profile, float radius, float depth, float limit) {
+        float band = smoothstep(0.68, 0.86, depth) * (1.0 - smoothstep(0.88, 0.99, depth));
         float2 normal = profile / max(1.0, length(profile));
-        return normal * (radius * 0.055 * band * strength);
+        return normal * (min(limit, radius * 0.055) * band);
+    }
+
+    half4 spectralMix(half4 red, half4 center, half4 blue, half amount) {
+        half3 shifted = min(half3(red.r, center.g, blue.b), half3(center.a));
+        return half4(mix(center.rgb, shifted, amount), center.a);
     }
 
     float2 bounded(float2 point, float2 bounds) {
@@ -185,6 +197,7 @@ private const val CONVEX_OPTICS = """
 private const val REFRACTION_SHADER = """
     uniform shader background;
     uniform float2 lensSize;
+    uniform float dispersion;
 """ + CONVEX_OPTICS + """
     half4 main(float2 point) {
         float2 halfSize = lensSize * 0.5;
@@ -194,11 +207,11 @@ private const val REFRACTION_SHADER = """
         float depth = length(profile) / radius;
         float2 bent = point - opticalOffset(delta, depth, 1.0);
         half4 green = background.eval(bounded(bent, lensSize));
-        float2 spread = spectralOffset(profile, radius, depth, 0.85);
+        float2 spread = spectralOffset(profile, radius, depth, dispersion);
         if (dot(spread, spread) < 0.04) return green;
         half4 red = background.eval(bounded(bent + spread, lensSize));
         half4 blue = background.eval(bounded(bent - spread, lensSize));
-        return half4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
+        return spectralMix(red, green, blue, half(0.42));
     }
 """
 
@@ -208,6 +221,7 @@ private const val TAB_FOREGROUND_SHADER = """
     uniform float lensCenter;
     uniform float lensWidth;
     uniform float strength;
+    uniform float dispersion;
 """ + CONVEX_OPTICS + """
     half4 main(float2 point) {
         float2 halfSize = float2(lensWidth * 0.5, stageSize.y * 0.5);
@@ -218,10 +232,10 @@ private const val TAB_FOREGROUND_SHADER = """
         if (depth >= 1.0) return foreground.eval(point);
         float2 bent = point - opticalOffset(delta, depth, strength);
         half4 green = foreground.eval(bounded(bent, stageSize));
-        float2 spread = spectralOffset(profile, radius, depth, strength);
+        float2 spread = spectralOffset(profile, radius, depth, dispersion) * strength;
         if (dot(spread, spread) < 0.04) return green;
         half4 red = foreground.eval(bounded(bent + spread, stageSize));
         half4 blue = foreground.eval(bounded(bent - spread, stageSize));
-        return half4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
+        return spectralMix(red, green, blue, half(0.23 * strength));
     }
 """

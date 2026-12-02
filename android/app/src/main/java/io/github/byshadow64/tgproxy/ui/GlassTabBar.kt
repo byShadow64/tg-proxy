@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -352,7 +353,7 @@ private fun Modifier.lensRim(dark: Boolean, movement: () -> Float) = drawWithCac
         0.70f to cyan.copy(alpha = 0.88f),
         0.76f to white.copy(alpha = if (dark) 0.96f else 0.99f),
         0.85f to mint.copy(alpha = 0.74f),
-        0.90f to amber.copy(alpha = 0.67f),
+        0.90f to amber.copy(alpha = 0.51f),
         1.00f to white.copy(alpha = 0.30f),
         center = Offset(size.width / 2, size.height / 2),
     )
@@ -374,11 +375,17 @@ private fun Modifier.lensRim(dark: Boolean, movement: () -> Float) = drawWithCac
     }
     val topLight = Brush.horizontalGradient(
         0.10f to Color.Transparent,
-        0.24f to violet.copy(alpha = 0.68f),
-        0.39f to cyan.copy(alpha = 0.82f),
+        0.24f to violet.copy(alpha = 0.51f),
+        0.39f to cyan.copy(alpha = 0.72f),
         0.54f to white.copy(alpha = 0.93f),
-        0.73f to mint.copy(alpha = 0.71f),
+        0.73f to mint.copy(alpha = 0.58f),
         0.90f to Color.Transparent,
+    )
+    val fringe = Brush.horizontalGradient(
+        0.16f to Color.Transparent,
+        0.34f to Color(0xFFF3B5A4).copy(alpha = 0.34f),
+        0.61f to cyan.copy(alpha = 0.26f),
+        0.85f to Color.Transparent,
     )
     val bottomLight = Brush.horizontalGradient(
         0.10f to Color.Transparent,
@@ -413,6 +420,9 @@ private fun Modifier.lensRim(dark: Boolean, movement: () -> Float) = drawWithCac
             alpha = strength,
         )
         drawPath(glint, topLight, alpha = strength * 0.27f, style = Stroke(2.6.dp.toPx(), cap = StrokeCap.Round))
+        translate(top = 0.95.dp.toPx()) {
+            drawPath(glint, fringe, alpha = strength, style = Stroke(0.65.dp.toPx(), cap = StrokeCap.Round))
+        }
         drawPath(glint, topLight, alpha = strength, style = Stroke(0.9.dp.toPx(), cap = StrokeCap.Round))
         drawPath(reflected, bottomLight, alpha = strength, style = Stroke(1.15.dp.toPx(), cap = StrokeCap.Round))
     }
