@@ -458,20 +458,25 @@ def enable_ctk_button_keyboard(
     def can_focus(_path: str) -> bool:
         return button.cget("state") != tkinter.DISABLED
 
-    def activate(_event: Any) -> str:
+    def activate(_event: Any = None) -> str:
         if can_focus(""):
             command()
         return "break"
 
     def focus_changed(focused: bool) -> None:
-        button.configure(
-            border_color=focus_color if focused else normal_border,
-            border_width=max(1, normal_width) if focused else normal_width,
-        )
+        try:
+            if button.winfo_exists():
+                button.configure(
+                    border_color=focus_color if focused else normal_border,
+                    border_width=max(1, normal_width) if focused else normal_width,
+                )
+        except tkinter.TclError:
+            pass  # A queued focus change can outlive the button's native widgets.
 
     # CTk's binding surface is its canvas. Tk focus traversal needs its Frame.
     tkinter.Frame.configure(button, takefocus=button.register(can_focus))
     for sequence in ("<Return>", "<space>"):
         tkinter.Misc.bind(button, sequence, activate, add="+")
-    tkinter.Misc.bind(button, "<FocusIn>", lambda _: focus_changed(True), add="+")
-    tkinter.Misc.bind(button, "<FocusOut>", lambda _: focus_changed(False), add="+")
+    # Tk may deliver a pending focus change without an Event during window teardown.
+    tkinter.Misc.bind(button, "<FocusIn>", lambda _event=None: focus_changed(True), add="+")
+    tkinter.Misc.bind(button, "<FocusOut>", lambda _event=None: focus_changed(False), add="+")
