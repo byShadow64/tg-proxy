@@ -60,15 +60,15 @@ internal fun Modifier.recordGlassBackdrop(backdrop: GlassBackdrop): Modifier {
 
 /**
  * Replay the same display list into this small surface in root coordinates.
- * The caller clips the outer shape so the effect never draws over the tab labels.
+ * The caller clips the outer shape. The tab foreground has its own lens.
  */
 @Composable
 internal fun GlassBackdropSample(backdrop: GlassBackdrop, modifier: Modifier, refract: Boolean) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
     var origin by remember { mutableStateOf(Offset.Unspecified) }
-    val radius = with(LocalDensity.current) { (if (refract) 3.dp else 9.dp).toPx() }
+    val radius = with(LocalDensity.current) { (if (refract) 2.dp else 6.dp).toPx() }
     val blur = remember(radius) { BlurEffect(radius, radius, TileMode.Clamp) }
-    val softFocus = with(LocalDensity.current) { 1.6.dp.toPx() }
+    val softFocus = with(LocalDensity.current) { 0.8.dp.toPx() }
     val lens = if (refract && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         remember(softFocus) { runCatching { RefractionLens(softFocus) }.getOrNull() }
     } else null
@@ -91,6 +91,37 @@ internal fun GlassBackdropSample(backdrop: GlassBackdrop, modifier: Modifier, re
                 }
             }
         })
+}
+
+/** Refract the visible labels and icons without changing the layout or hit targets. */
+@Composable
+internal fun Modifier.glassLensContent(
+    center: () -> Float,
+    width: () -> Float,
+    intensity: () -> Float,
+): Modifier {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return this
+    val lens = remember { runCatching { TabForegroundLens() }.getOrNull() } ?: return this
+    return graphicsLayer {
+        val strength = intensity().coerceIn(0f, 1f)
+        renderEffect = if (strength > 0.015f) lens.effect(size, center(), width(), strength) else null
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class TabForegroundLens {
+    private val shader = RuntimeShader(TAB_FOREGROUND_SHADER)
+
+    fun effect(size: Size, center: Float, width: Float, strength: Float): RenderEffect? {
+        if (!size.isSpecified || size.width <= 1f || size.height <= 1f || width <= 0f) return null
+        return runCatching {
+            shader.setFloatUniform("stageSize", size.width, size.height)
+            shader.setFloatUniform("lensCenter", center * size.width)
+            shader.setFloatUniform("lensWidth", width * size.width)
+            shader.setFloatUniform("strength", strength)
+            AndroidRenderEffect.createRuntimeShaderEffect(shader, "foreground").asComposeRenderEffect()
+        }.getOrNull()
+    }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
@@ -127,8 +158,37 @@ private const val REFRACTION_SHADER = """
         float2 delta = point - center;
         float2 crossSection = delta - clamp(delta, -straight, straight);
         float rim = smoothstep(0.48, 1.0, length(crossSection) / radius);
-        float2 displacement = crossSection * (0.03 + 0.34 * rim) + delta * 0.04;
+        float2 displacement = delta * (0.13 + 0.24 * rim) + crossSection * (0.05 + 0.10 * rim);
         float2 samplePoint = clamp(point - displacement, float2(0.5), lensSize - float2(0.5));
         return background.eval(samplePoint);
+    }
+"""
+
+private const val TAB_FOREGROUND_SHADER = """
+    uniform shader foreground;
+    uniform float2 stageSize;
+    uniform float lensCenter;
+    uniform float lensWidth;
+    uniform float strength;
+
+    half4 main(float2 point) {
+        float2 halfSize = float2(lensWidth * 0.5, stageSize.y * 0.5);
+        float2 d = point - float2(lensCenter, halfSize.y);
+        float radius = max(1.0, min(halfSize.x, halfSize.y));
+        float2 spine = max(halfSize - float2(radius), float2(0.0));
+        float2 profile = d - clamp(d, -spine, spine);
+        float depth = length(profile) / radius;
+        half4 original = foreground.eval(point);
+        if (depth >= 1.0) return original;
+
+        float shoulder = smoothstep(0.37, 0.92, depth);
+        float edge = 1.0 - smoothstep(0.95, 1.0, depth);
+        float2 bent = point + strength * (profile * (0.85 * shoulder - 0.19) - d * 0.13);
+        float2 spread = profile * (0.038 * shoulder * strength);
+        half4 red = foreground.eval(bent + spread);
+        half4 green = foreground.eval(bent);
+        half4 blue = foreground.eval(bent - spread);
+        half4 refracted = half4(red.r, green.g, blue.b, max(red.a, max(green.a, blue.a)));
+        return mix(original, refracted, half(edge * strength));
     }
 """
