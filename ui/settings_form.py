@@ -22,7 +22,7 @@ from ui.ctk_controls import (
     create_entry, create_checkbox, create_label, create_labeled_entry,
     create_config_section, create_combobox,
 )
-from ui.ctk_theme import CtkTheme
+from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label
 from ui.icons import icon_image
 from ui.ctk_tooltip import attach_ctk_tooltip, attach_tooltip_to_widgets
 from ui.settings import validate_settings
@@ -109,7 +109,6 @@ def install_tray_config_form(
     no_secure_var = ctk.BooleanVar(master=frame, value=cfg.get("no_secure", False))
 
     _create_header(ctk, frame, theme)
-    page_host = ctk.CTkFrame(frame, fg_color="transparent")
     pages = {}
     tab_keys = ("connection", "routes", "application", "advanced")
 
@@ -122,7 +121,7 @@ def install_tray_config_form(
 
     navigation = ctk.CTkSegmentedButton(
         frame, values=[t(f"settings.tab.{key}") for key in tab_keys],
-        command=select_page, height=40, corner_radius=10,
+        command=select_page, height=42, corner_radius=13, border_width=4,
         font=(theme.ui_font_family, 12, "bold"),
         fg_color=theme.field_bg, selected_color=theme.accent_soft,
         selected_hover_color=theme.accent_soft,
@@ -130,7 +129,11 @@ def install_tray_config_form(
         unselected_hover_color=theme.field_border,
         text_color=theme.text_primary, text_color_disabled=theme.text_secondary,
     )
-    navigation.pack(fill="x", pady=(18, 16))
+    navigation.pack(fill="x", pady=(12, 12))
+    for tab in navigation.winfo_children():
+        if isinstance(tab, ctk.CTkButton):
+            enable_ctk_button_keyboard(tab, focus_color=theme.accent)
+    page_host = ctk.CTkFrame(frame, fg_color="transparent")
     page_host.pack(fill="both", expand=True)
     page_host.grid_columnconfigure(0, weight=1)
     page_host.grid_rowconfigure(0, weight=1)
@@ -141,10 +144,14 @@ def install_tray_config_form(
             scrollbar_button_hover_color=theme.text_secondary,
         )
         page.grid(row=0, column=0, sticky="nsew")
-        create_label(
-            ctk, page, theme, t(f"settings.{key}_hint"),
+        hint_panel = ctk.CTkFrame(page, fg_color=theme.surface_alt, corner_radius=12)
+        hint_panel.pack(fill="x", pady=(0, 12))
+        hint = create_label(
+            ctk, hint_panel, theme, t(f"settings.{key}_hint"),
             size=12, justify="left", wraplength=470,
-        ).pack(fill="x", pady=(0, 16))
+        )
+        hint.pack(fill="x", padx=12, pady=8)
+        fit_ctk_label(hint, hint_panel, inset=24)
         pages[key] = page
     appearance_var, language_var = _create_interface(
         ctk, pages["application"], theme, cfg, default_config,
@@ -212,28 +219,39 @@ def install_tray_config_form(
 
 
 def _create_header(ctk, frame, theme):
-    header = ctk.CTkFrame(frame, fg_color="transparent")
-    header.pack(fill="x")
+    panel = ctk.CTkFrame(
+        frame, fg_color=theme.surface, corner_radius=18,
+        border_width=1, border_color=theme.field_border,
+    )
+    panel.pack(fill="x")
+    header = ctk.CTkFrame(panel, fg_color="transparent")
+    header.pack(fill="x", padx=14, pady=(12, 0))
+    icon_tile = ctk.CTkFrame(header, fg_color=theme.accent_soft, corner_radius=13)
+    icon_tile.pack(side="left", padx=(0, 10))
     ctk.CTkLabel(
-        header, text="", image=icon_image("logo", theme, 36, color="accent"), width=42,
-    ).pack(side="left", padx=(0, 12))
-    copy = ctk.CTkFrame(header, fg_color="transparent")
-    copy.pack(side="left", fill="x", expand=True)
-    create_label(ctk, copy, theme, "TG Proxy", size=12).pack(anchor="w")
+        icon_tile, text="", image=icon_image("logo", theme, 28, color="accent"), width=44, height=44,
+    ).pack()
+    title_block = ctk.CTkFrame(header, fg_color="transparent")
+    title_block.pack(side="left", fill="x", expand=True)
+    create_label(ctk, title_block, theme, "TG Proxy", size=11).pack(anchor="w")
     ctk.CTkLabel(
-        copy, text=t("settings.title"),
-        font=(theme.ui_font_family, 24, "bold"),
+        title_block, text=t("settings.title"),
+        font=(theme.ui_font_family, 23, "bold"),
         text_color=theme.text_primary, anchor="w",
     ).pack(anchor="w")
+    version_plate = ctk.CTkFrame(header, fg_color=theme.field_bg, corner_radius=8)
+    version_plate.pack(side="right", padx=(8, 0))
     ctk.CTkLabel(
-        header, text=f"v{__version__}",
+        version_plate, text=f"v{__version__}",
         font=(theme.mono_font_family, 11),
         text_color=theme.text_secondary, anchor="e",
-    ).pack(side="right", padx=(4, 0))
-    create_label(
-        ctk, frame, theme, t("settings.subtitle"), size=12,
+    ).pack(padx=8)
+    subtitle = create_label(
+        ctk, panel, theme, t("settings.subtitle"), size=12,
         justify="left", wraplength=480,
-    ).pack(fill="x", pady=(12, 0))
+    )
+    subtitle.pack(fill="x", padx=14, pady=(6, 12))
+    fit_ctk_label(subtitle, panel, inset=28)
 
 
 def _create_interface(ctk, frame, theme, cfg, default_config):
@@ -270,21 +288,21 @@ def _create_interface(ctk, frame, theme, cfg, default_config):
     ui_row.pack(fill="x")
 
     lang_col = ctk.CTkFrame(ui_row, fg_color="transparent")
-    lang_col.pack(side="left", fill="x", expand=True, padx=(0, 8))
+    lang_col.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
     theme_col = ctk.CTkFrame(ui_row, fg_color="transparent")
-    theme_col.pack(side="left", fill="x", expand=True, padx=(8, 0))
+    theme_col.pack(side="left", fill="x", expand=True, padx=(6, 0))
 
     language_var = ctk.StringVar(master=frame, value=label_from_language(lang_cfg))
     create_label(ctk, lang_col, theme, t("settings.language"), size=11).pack(
-        anchor="w", pady=(0, 2)
+        anchor="w", pady=(0, 6)
     )
     create_combobox(
         ctk, lang_col, theme, variable=language_var,
         values=[label for _, label in language_option_labels()],
     ).pack(fill="x")
     create_label(ctk, theme_col, theme, t("settings.theme"), size=11).pack(
-        anchor="w", pady=(0, 2)
+        anchor="w", pady=(0, 6)
     )
     create_combobox(
         ctk, theme_col, theme, variable=appearance_var,
@@ -314,7 +332,7 @@ def _create_connection(ctk, frame, theme, cfg, default_config):
     port_col.pack(side="left")
 
     secret_row = ctk.CTkFrame(conn, fg_color="transparent")
-    secret_row.pack(fill="x", pady=(14, 0))
+    secret_row.pack(fill="x", pady=(12, 0))
     secret_heading = ctk.CTkFrame(secret_row, fg_color="transparent")
     secret_heading.pack(fill="x", pady=(0, 6))
     secret_label = create_label(ctk, secret_heading, theme, t("label.secret"))
@@ -395,7 +413,7 @@ def _create_telegram_client(ctk, frame, theme, cfg):
 def _create_dc(ctk, frame, theme, cfg, default_config):
     dc_inner = create_config_section(ctk, frame, theme, t("section.dc"))
     dc_lbl = create_label(ctk, dc_inner, theme, t("label.dc_hint"), size=11)
-    dc_lbl.pack(anchor="w", pady=(0, 4))
+    dc_lbl.pack(anchor="w", pady=(0, 6))
     dc_textbox = ctk.CTkTextbox(
         dc_inner, width=_INNER_W, height=88,
         font=(theme.mono_font_family, 12), corner_radius=10,
@@ -412,7 +430,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
     cf_inner = create_config_section(ctk, frame, theme, t("section.cfproxy"))
 
     cf_row = ctk.CTkFrame(cf_inner, fg_color="transparent")
-    cf_row.pack(fill="x", pady=(0, 4))
+    cf_row.pack(fill="x", pady=(0, 6))
 
     cfproxy_var = ctk.BooleanVar(
         master=frame, value=cfg.get("cfproxy", default_config.get("cfproxy", True))
@@ -473,7 +491,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
 
     h2_var = ctk.BooleanVar(master=frame, value=cfg.get("h2", default_config.get("h2", True)))
     h2_cb = create_checkbox(ctk, cf_inner, theme, t("label.h2_enable"), h2_var)
-    h2_cb.pack(anchor="w", pady=(2, 8))
+    h2_cb.pack(anchor="w", pady=(0, 10))
     attach_ctk_tooltip(h2_cb, t("tip.h2"))
 
     def _sync_h2(*_):
@@ -526,9 +544,9 @@ def _create_cfworker(ctk, frame, theme, cfg, default_config, no_secure_var):
     cf_worker_inner = create_config_section(ctk, frame, theme, t("section.cfworker"))
 
     cf_worker_row = ctk.CTkFrame(cf_worker_inner, fg_color="transparent")
-    cf_worker_row.pack(fill="x", pady=(0, 4))
+    cf_worker_row.pack(fill="x", pady=(0, 8))
     cf_worker_lbl = create_label(ctk, cf_worker_row, theme, t("label.cfworker_domains"), size=11)
-    cf_worker_lbl.pack(side="left", anchor="w", pady=(0, 2))
+    cf_worker_lbl.pack(side="left", anchor="w")
 
     cf_worker_input = ctk.CTkFrame(cf_worker_inner, fg_color="transparent")
     cf_worker_input.pack(fill="x")
@@ -622,11 +640,11 @@ def _create_logging(ctk, frame, theme, cfg, default_config, no_secure_var):
 
     verbose_var = ctk.BooleanVar(master=frame, value=cfg.get("verbose", False))
     verbose_cb = create_checkbox(ctk, log_inner, theme, t("label.verbose"), verbose_var)
-    verbose_cb.pack(anchor="w", pady=(0, 6))
+    verbose_cb.pack(anchor="w", pady=(0, 8))
     attach_ctk_tooltip(verbose_cb, t("tip.verbose"))
 
     no_secure_cb = create_checkbox(ctk, log_inner, theme, t("label.no_secure"), no_secure_var)
-    no_secure_cb.pack(anchor="w", pady=(0, 6))
+    no_secure_cb.pack(anchor="w", pady=(0, 12))
     attach_ctk_tooltip(no_secure_cb, t("tip.no_secure"))
 
     adv_frame = ctk.CTkFrame(log_inner, fg_color="transparent")
@@ -640,9 +658,9 @@ def _create_logging(ctk, frame, theme, cfg, default_config, no_secure_var):
     advanced_vars = {}
     for label_text, key, tip in adv_rows:
         col = ctk.CTkFrame(adv_frame, fg_color="transparent")
-        col.pack(fill="x", pady=(0, 0 if key == "log_max_mb" else 5))
+        col.pack(fill="x", pady=(0, 0 if key == "log_max_mb" else 8))
         adv_l = create_label(ctk, col, theme, label_text, size=11)
-        adv_l.pack(anchor="w", pady=(0, 2))
+        adv_l.pack(anchor="w", pady=(0, 6))
         advanced_vars[key] = ctk.StringVar(master=frame, value=str(cfg.get(key, default_config[key])))
         adv_e = create_entry(
             ctk, col, theme, width=_INNER_W, height=32, radius=8,
@@ -659,7 +677,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         master=frame, value=bool(cfg.get("check_updates", default_config.get("check_updates", True)))
     )
     upd_cb = create_checkbox(ctk, upd_inner, theme, t("label.check_updates"), check_updates_var)
-    upd_cb.pack(anchor="w", pady=(0, 6))
+    upd_cb.pack(anchor="w", pady=(0, 8))
     attach_ctk_tooltip(upd_cb, t("tip.check_updates"))
     auto_install_updates_var = ctk.BooleanVar(
         master=frame, value=bool(cfg.get("auto_install_updates", True))
@@ -735,9 +753,9 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         release_button.configure(command=lambda: open_release_page(rel_url, parent=frame.winfo_toplevel()))
         can_update = bool(st.get("has_update") and on_update_click is not None)
         upd_btn_row.grid_columnconfigure(1, weight=int(can_update))
-        release_button.grid_configure(padx=(0, 4) if can_update else 0)
+        release_button.grid_configure(padx=(0, 5) if can_update else 0)
         if can_update:
-            update_button.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+            update_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
         else:
             update_button.grid_remove()
 

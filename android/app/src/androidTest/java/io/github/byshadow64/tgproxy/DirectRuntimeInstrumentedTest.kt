@@ -40,6 +40,7 @@ class DirectRuntimeInstrumentedTest {
     @Test fun helperOffAutomaticRoutesReturnAnonymousResPqAndStop() {
         assumeTrue("Explicit public network probe only", InstrumentationRegistry.getArguments().getString("directPublicProbe") == "1")
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val verifyRates = InstrumentationRegistry.getArguments().getString("directTrafficProbe") == "1"
         val context = instrumentation.targetContext
         val store = SecureSettingsStore(context)
         val prefs = context.getSharedPreferences("tgproxy.private.settings", 0)
@@ -60,6 +61,7 @@ class DirectRuntimeInstrumentedTest {
                 assertTrue("DIRECT_SAVED_HELPER_NOT_OFF", store.load()?.helperEnabled == false)
                 scenario.onActivity { ContextCompat.startForegroundService(it, Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START)) }
                 waitUntil("DIRECT_START_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                if (verifyRates) Thread.sleep(1_100) // Allow the existing service ticker to record its baseline.
                 if (BuildConfig.RUST_PROXY) {
                     val probePort = ServerSocket().use { socket ->
                         socket.bind(InetSocketAddress("127.0.0.1", 0))
@@ -96,6 +98,10 @@ class DirectRuntimeInstrumentedTest {
                 }
                 waitUntil("DIRECT_COUNTERS_MISSING") { AppRuntime.state.value.metrics.directConnections > 0 &&
                     AppRuntime.state.value.metrics.helperConnections == 0L && AppRuntime.state.value.metrics.bytesReceived > 0 }
+                if (verifyRates) waitUntil("DIRECT_RATES_MISSING") {
+                    AppRuntime.state.value.metrics.trafficHistory.any { it.receivedBytesPerSecond > 0 } &&
+                        AppRuntime.state.value.metrics.trafficHistory.any { it.sentBytesPerSecond > 0 }
+                }
             } finally {
                 scenario.onActivity { it.stopService(Intent(it, ProxyService::class.java)) }
                 waitUntil("DIRECT_STOP_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.STOPPED && !serviceExists(context) }
@@ -110,6 +116,7 @@ class DirectRuntimeInstrumentedTest {
                     .put("defaultAutomaticRoute", true).put("routeFactoryInjected", false).put("cases", rows)
                     .put("previousSettingsRestored", restored).put("stoppedListenerClosed", listenerClosed)
                     .put("accountOrCredentialsUsed", false)
+                    .put("trafficRatesVerified", verifyRates)
                 instrumentation.sendStatus(0, Bundle().apply {
                     putString("tgproxy_receipt_name", "direct-runtime-result"); putString("tgproxy_receipt_json", result.toString())
                 })

@@ -25,6 +25,7 @@ object AppRuntime {
     private val saveMutex = Mutex()
     private val ids = AtomicLong()
     private val feedbackIds = AtomicLong()
+    private val trafficSampler = ProxyTrafficSampler()
     private lateinit var context: Context
     private lateinit var store: SecureSettingsStore
     @Volatile private var saved: AppSettings? = null
@@ -205,8 +206,17 @@ object AppRuntime {
     }
     private fun text(id: Int) = context.getString(id)
     suspend fun settings(): AppSettings { ready.await(); return saved ?: throw StoreException() }
-    fun setStatus(status: ProxyStatus, message: String? = null) { mutable.update { it.copy(status = status,
-        statusMessage = message, runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null) } }
+    fun setStatus(status: ProxyStatus, message: String? = null) = synchronized(trafficSampler) {
+        if (status != ProxyStatus.RUNNING) trafficSampler.reset()
+        mutable.update {
+            it.copy(
+                status = status,
+                statusMessage = message,
+                runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null,
+                metrics = if (status == ProxyStatus.RUNNING) it.metrics else it.metrics.copy(trafficHistory = emptyList()),
+            )
+        }
+    }
     fun showMessage(id: Int) {
         val feedback = UiFeedback(feedbackIds.incrementAndGet(), text(id))
         mutable.update { it.copy(feedback = feedback) }
@@ -214,12 +224,28 @@ object AppRuntime {
     fun consumeFeedback(id: Long) {
         mutable.update { if (it.feedback?.id == id) it.copy(feedback = null) else it }
     }
-    fun running(settings: AppSettings) { applied = settings; mutable.update { it.copy(status = ProxyStatus.RUNNING,
-        statusMessage = null, runningPort = settings.port) } }
-    fun stopped() { applied = null; mutable.update { it.copy(status = ProxyStatus.STOPPED, statusMessage = null,
-        runningPort = null, metrics = it.metrics.copy(activeConnections = 0)) } }
-    fun metrics(s: EngineStats) { mutable.update { it.copy(metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
-        s.directConnections + s.relayConnections, s.helperConnections)) } }
+    fun running(settings: AppSettings) = synchronized(trafficSampler) {
+        applied = settings
+        trafficSampler.reset()
+        mutable.update {
+            it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics())
+        }
+    }
+    fun stopped() = synchronized(trafficSampler) {
+        applied = null
+        trafficSampler.reset()
+        mutable.update {
+            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null,
+                metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList()))
+        }
+    }
+    fun metrics(s: EngineStats) = synchronized(trafficSampler) {
+        val history = trafficSampler.sample(s.bytesDown, s.bytesUp)
+        mutable.update {
+            it.copy(metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
+                s.directConnections + s.relayConnections, s.helperConnections, history))
+        }
+    }
     fun failure(code: EngineFailureCode?) {
         applied = null
         val message = text(when (code) {

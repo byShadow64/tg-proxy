@@ -21,6 +21,9 @@ and English, light/dark themes, startup and tray operation are supported. Settin
 open in front of the dashboard. Closing the panel keeps the tray process running;
 use the application Exit action to stop it completely.
 
+The **Network speed** card shows upload and download through TG Proxy. Each
+direction has a current rate, a session total and a graph of recent traffic.
+
 In **Settings → Connection → App restriction**, you can choose the installed
 Telegram executable. This restriction requires a loopback IPv4 address, such as
 `127.0.0.1`, and accepts connections only from the selected application. Save and
@@ -33,9 +36,9 @@ verification. See [Helper](../RU/Helper.md) and [SSH setup](../SSH_SETUP.md).
 
 ## Updates and portable mode
 
-The client checks for updates, shows download progress and verifies the file
-before installation. A second launch activates the existing panel. Normal updates
-retain settings, and failed executable replacement uses rollback.
+The client shows what's new in the available version and reports download progress.
+It verifies the file before installation. A second launch activates the existing
+panel. Normal updates retain settings, and failed executable replacement uses rollback.
 
 Use `--portable` or a `TgWsProxy_data` directory beside the executable for portable
 mode. An empty portable profile starts with independent settings. Retain that

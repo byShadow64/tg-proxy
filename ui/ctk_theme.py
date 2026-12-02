@@ -70,9 +70,9 @@ def install_tkinter_variable_del_guard() -> None:
     _tk_variable_del_guard_installed = True
 
 CONFIG_DIALOG_SIZE: Tuple[int, int] = (680, 680)
-CONFIG_DIALOG_FRAME_PAD: Tuple[int, int] = (28, 24)
+CONFIG_DIALOG_FRAME_PAD: Tuple[int, int] = (22, 18)
 FIRST_RUN_SIZE: Tuple[int, int] = (600, 560)
-FIRST_RUN_FRAME_PAD: Tuple[int, int] = (32, 28)
+FIRST_RUN_FRAME_PAD: Tuple[int, int] = (24, 20)
 
 
 @dataclass(frozen=True)
@@ -120,6 +120,8 @@ class CtkTheme:
 def ctk_theme_for_platform() -> CtkTheme:
     if sys.platform == "win32":
         return CtkTheme(ui_font_family="Segoe UI", mono_font_family="Consolas")
+    if sys.platform == "darwin":
+        return CtkTheme(ui_font_family="Helvetica Neue", mono_font_family="Menlo")
     return CtkTheme()
 
 
@@ -393,3 +395,32 @@ def main_content_frame(
     frame = ctk.CTkFrame(root, fg_color=theme.bg, corner_radius=0)
     frame.pack(fill="both", expand=True, padx=padx, pady=pady)
     return frame
+
+
+def fit_ctk_label(label: Any, container: Any, *, inset: int = 0) -> None:
+    """Keep a wrapped label within its actual content width at any DPI."""
+    def fit(event: Any) -> None:
+        width = max(80, int(event.width / label._get_widget_scaling()) - inset)
+        if label.cget("wraplength") != width:
+            label.configure(wraplength=width)
+
+    tkinter.Misc.bind(container, "<Configure>", fit, add="+")
+
+
+def enable_ctk_button_keyboard(button: Any, *, focus_color: tuple) -> None:
+    """Add native Tab, Space and Enter behavior to an action button."""
+    normal_border = button.cget("border_color")
+
+    def can_focus(_path: str) -> bool:
+        return button.cget("state") != tkinter.DISABLED
+
+    def activate(_event: Any) -> str:
+        button.invoke()
+        return "break"
+
+    # CTk's binding surface is its canvas. Tk focus traversal needs its Frame.
+    tkinter.Frame.configure(button, takefocus=button.register(can_focus))
+    for sequence in ("<Return>", "<space>"):
+        tkinter.Misc.bind(button, sequence, activate, add="+")
+    tkinter.Misc.bind(button, "<FocusIn>", lambda _: button.configure(border_color=focus_color), add="+")
+    tkinter.Misc.bind(button, "<FocusOut>", lambda _: button.configure(border_color=normal_border), add="+")

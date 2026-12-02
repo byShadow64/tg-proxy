@@ -50,12 +50,15 @@ data class SshSetupUiState(
     val progressMessage: String? = null, val percent: Int? = null,
 ) { override fun toString() = "SshSetupUiState(phase=$phase, <private>)" }
 
+data class TrafficRate(val receivedBytesPerSecond: Long = 0, val sentBytesPerSecond: Long = 0)
+
 data class UiMetrics(
     val activeConnections: Int = 0,
     val bytesReceived: Long = 0,
     val bytesSent: Long = 0,
     val directConnections: Long = 0,
     val helperConnections: Long = 0,
+    val trafficHistory: List<TrafficRate> = emptyList(),
 )
 
 /** Message and timestamp must be safe, localized display text from structured events. */

@@ -1,0 +1,241 @@
+package io.github.byshadow64.tgproxy.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import io.github.byshadow64.tgproxy.R
+import io.github.byshadow64.tgproxy.TRAFFIC_HISTORY_SIZE
+import java.text.NumberFormat
+import java.util.Locale
+
+@Composable
+internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    val samples = metrics.trafficHistory.takeLast(TRAFFIC_HISTORY_SIZE)
+    val upload = samples.map(TrafficRate::sentBytesPerSecond)
+    val download = samples.map(TrafficRate::receivedBytesPerSecond)
+    // Both graphs use the same scale within the displayed time window.
+    val peak = maxOf(1L, upload.maxOrNull() ?: 0L, download.maxOrNull() ?: 0L)
+
+    Card(
+        modifier = modifier.fillMaxWidth().testTag("network_speed"),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                Speedometer(colors.primary)
+                Text(
+                    stringResource(R.string.ui_speed_title),
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            BoxWithConstraints {
+                val send: @Composable (Modifier) -> Unit = {
+                    SpeedPanel(it, true, upload, metrics.bytesSent, peak, lerp(colors.secondary, colors.primary, 0.35f))
+                }
+                val receive: @Composable (Modifier) -> Unit = {
+                    SpeedPanel(it, false, download, metrics.bytesReceived, peak, colors.primary)
+                }
+                if (maxWidth < 278.dp || LocalDensity.current.fontScale >= 1.5f) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        send(Modifier.fillMaxWidth())
+                        receive(Modifier.fillMaxWidth())
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        send(Modifier.weight(1f))
+                        receive(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedPanel(
+    modifier: Modifier,
+    upload: Boolean,
+    samples: List<Long>,
+    total: Long,
+    peak: Long,
+    color: Color,
+) {
+    val colors = MaterialTheme.colorScheme
+    val direction = if (upload) "upload" else "download"
+    val (rateValue, rateUnit) = trafficAmount(samples.lastOrNull() ?: 0L)
+    val (totalValue, totalUnit) = trafficAmount(total)
+    val unit = stringResource(R.string.ui_speed_per_second, rateUnit)
+    val unitStyle = MaterialTheme.typography.labelLarge
+    val body = MaterialTheme.typography.labelMedium
+    Column(
+        modifier.testTag("${direction}_speed").clip(RoundedCornerShape(18.dp))
+            .background(colors.surfaceContainerHigh),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 12.dp, top = 12.dp, end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                DirectionArrow(upload, color)
+                Text(
+                    stringResource(if (upload) R.string.ui_speed_upload else R.string.ui_speed_download),
+                    style = body,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            Text(
+                buildAnnotatedString {
+                    append(rateValue)
+                    withStyle(SpanStyle(color = colors.onSurfaceVariant, fontSize = unitStyle.fontSize)) {
+                        append(" ")
+                        append(unit)
+                    }
+                },
+                modifier = Modifier.testTag("${direction}_rate"),
+                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                stringResource(R.string.ui_speed_total, totalValue, totalUnit),
+                modifier = Modifier.testTag("${direction}_total"),
+                style = body,
+                color = colors.onSurfaceVariant,
+            )
+        }
+        TrafficGraph(samples, peak, color, Modifier.fillMaxWidth().height(47.dp))
+    }
+}
+
+@Composable
+private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, modifier: Modifier) {
+    Canvas(modifier) {
+        val baseline = (size.height - 6.dp.toPx()).coerceAtLeast(0f)
+        if (samples.none { it > 0L }) {
+            drawLine(
+                color.copy(alpha = 0.24f), Offset(0f, baseline), Offset(size.width, baseline),
+                strokeWidth = 1.dp.toPx(),
+            )
+            return@Canvas
+        }
+        val step = size.width / (TRAFFIC_HISTORY_SIZE - 1)
+        val leading = TRAFFIC_HISTORY_SIZE - samples.size
+        val plotHeight = (baseline - 4.dp.toPx()).coerceAtLeast(0f)
+        fun pointY(index: Int): Float {
+            val sample = samples.getOrElse(index - leading) { 0L }
+            return baseline - (sample.coerceIn(0L, peak) / peak.toDouble()).toFloat() * plotHeight
+        }
+        val line = Path().apply {
+            var lastY = pointY(0)
+            moveTo(0f, lastY)
+            for (index in 1 until TRAFFIC_HISTORY_SIZE) {
+                val y = pointY(index)
+                val x = index * step
+                val middle = x - step / 2f
+                cubicTo(middle, lastY, middle, y, x, y)
+                lastY = y
+            }
+        }
+        val fill = Path().apply {
+            addPath(line)
+            lineTo(size.width, size.height)
+            lineTo(0f, size.height)
+            close()
+        }
+        drawPath(fill, Brush.verticalGradient(listOf(color.copy(alpha = 0.25f), color.copy(alpha = 0.06f))))
+        drawPath(line, color, style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
+    }
+}
+
+@Composable
+private fun trafficAmount(bytes: Long): Pair<String, String> {
+    val safe = bytes.coerceAtLeast(0L)
+    val shift = when {
+        safe >= (1L shl 30) -> 30
+        safe >= (1L shl 20) -> 20
+        safe >= (1L shl 10) -> 10
+        else -> 0
+    }
+    val unit = when (shift) {
+        30 -> R.string.ui_gib_unit
+        20 -> R.string.ui_mib_unit
+        10 -> R.string.ui_kib_unit
+        else -> R.string.ui_bytes_unit
+    }
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
+    val formatter = remember(locale, shift) {
+        NumberFormat.getNumberInstance(locale).apply { maximumFractionDigits = if (shift == 0) 0 else 1 }
+    }
+    return formatter.format(safe / (1L shl shift).toDouble()) to stringResource(unit)
+}
+
+@Composable
+private fun Speedometer(color: Color) {
+    Canvas(Modifier.size(21.dp)) {
+        val stroke = 1.65.dp.toPx()
+        drawArc(
+            color, startAngle = 180f, sweepAngle = 180f, useCenter = false,
+            topLeft = Offset(size.width * 0.13f, size.height * 0.25f),
+            size = Size(size.width * 0.74f, size.height * 0.74f),
+            style = Stroke(stroke, cap = StrokeCap.Round),
+        )
+        drawLine(
+            color, Offset(size.width * 0.5f, size.height * 0.62f),
+            Offset(size.width * 0.67f, size.height * 0.42f), stroke, StrokeCap.Round,
+        )
+        drawCircle(color, radius = stroke * 0.65f, center = Offset(size.width * 0.5f, size.height * 0.62f))
+    }
+}
+
+@Composable
+private fun DirectionArrow(upload: Boolean, color: Color) {
+    Canvas(Modifier.size(15.dp)) {
+        val stroke = 1.35.dp.toPx()
+        val tipY = size.height * if (upload) 0.2f else 0.8f
+        val tailY = size.height - tipY
+        val wingY = size.height * if (upload) 0.46f else 0.54f
+        val tip = Offset(size.width * 0.5f, tipY)
+        drawLine(color, tip, Offset(tip.x, tailY), stroke, StrokeCap.Round)
+        drawLine(color, tip, Offset(size.width * 0.24f, wingY), stroke, StrokeCap.Round)
+        drawLine(color, tip, Offset(size.width * 0.76f, wingY), stroke, StrokeCap.Round)
+    }
+}

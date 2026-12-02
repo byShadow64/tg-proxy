@@ -1,10 +1,15 @@
 package io.github.byshadow64.tgproxy.ui
 
 import android.graphics.BitmapFactory
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -15,11 +20,16 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -27,6 +37,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -38,11 +50,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -53,16 +62,20 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -78,6 +91,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -97,13 +114,36 @@ import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.ConnectionAvailability
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
+import kotlinx.coroutines.launch
 import java.text.NumberFormat
 
 /** Native, system-themed UI. All service effects are dispatched through explicit actions. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: Int = 0) {
     TgProxyTheme {
-        var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+        val pager = rememberPagerState(pageCount = { 4 })
+        val focus = LocalFocusManager.current
+        val view = LocalView.current
+        val inputMethod = LocalContext.current.getSystemService(InputMethodManager::class.java)
+        var routesHasFocus by remember { mutableStateOf(false) }
+        val keyboardInsets = WindowInsets.ime
+        val density = LocalDensity.current
+        val navigation = rememberCoroutineScope()
+        val releaseEditor = {
+            focus.clearFocus(force = true)
+            view.post { inputMethod?.hideSoftInputFromWindow(view.windowToken, 0) }
+        }
+        val selectTab: (Int) -> Unit = { page ->
+            val leavingEditor = pager.currentPage == 1 && page != 1
+            val editing = leavingEditor && (routesHasFocus || keyboardInsets.getBottom(density) > 0)
+            if (leavingEditor) releaseEditor()
+            // While the window resizes after hiding the keyboard, target the
+            // new page at the next layout instead of competing with relocation.
+            if (editing) pager.requestScrollToPage(page)
+            else navigation.launch { pager.animateScrollToPage(page) }
+        }
+        val backdrop = rememberGlassBackdrop()
         val feedbackHost = remember { SnackbarHostState() }
         val latestActions by rememberUpdatedState(actions)
         LaunchedEffect(state.feedback?.id) {
@@ -116,7 +156,15 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                 latestActions.onFeedbackConsumed(feedback.id)
             }
         }
-        LaunchedEffect(updatesRequest) { if (updatesRequest > 0) selectedTab = 3 }
+        LaunchedEffect(updatesRequest) { if (updatesRequest > 0) pager.scrollToPage(3) }
+        LaunchedEffect(pager, focus, view, inputMethod) {
+            var previous = pager.settledPage
+            snapshotFlow { pager.settledPage }.collect { page ->
+                // The pager can keep a focused editor composed after it leaves the viewport.
+                if (previous == 1 && page != 1) releaseEditor()
+                previous = page
+            }
+        }
         // The draft contains a token: it must stay out of rememberSaveable and Bundle state.
         var draft by remember { mutableStateOf(state.settings.copy()) }
         var draftBase by remember { mutableStateOf(state.settings.copy()) }
@@ -145,12 +193,13 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                 actions.onConsumeIncomingHelperLink()
             }
         }
-        val labels = listOf(R.string.ui_overview, R.string.nav_routes, R.string.ui_journal, R.string.help_tab)
+        val labels = listOf(stringResource(R.string.ui_overview), stringResource(R.string.nav_routes),
+            stringResource(R.string.ui_journal), stringResource(R.string.help_tab))
         val icons = listOf(AppIcon.OVERVIEW, AppIcon.ROUTES, AppIcon.JOURNAL, AppIcon.HELP)
         if (showLinkImport) {
             LinkImportDialog(state, actions, incomingPreview,
                 onDismiss = { showLinkImport = false; incomingPreview = null },
-                onHelperConfirmed = { selectedTab = 1 },
+                onHelperConfirmed = { selectTab(1) },
             )
         }
         if (state.proxyLinkHandoffPending) {
@@ -172,39 +221,57 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
         }
 
         Scaffold(
-            modifier = Modifier.fillMaxSize().testTag("app_root"),
+            modifier = Modifier.fillMaxSize().imePadding().testTag("app_root"),
             containerColor = MaterialTheme.colorScheme.background,
             topBar = { AppHeader() },
             snackbarHost = { SnackbarHost(feedbackHost, Modifier.testTag("action_feedback")) },
             bottomBar = {
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                    labels.forEachIndexed { index, label ->
-                        NavigationBarItem(
-                            modifier = Modifier.testTag("nav_$index"),
-                            selected = selectedTab == index,
-                            onClick = { selectedTab = index },
-                            icon = { Glyph(icons[index]) },
-                            label = { Text(stringResource(label), style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-                            alwaysShowLabel = true,
-                        )
-                    }
-                }
+                GlassTabBar(labels, pager.currentPage, selectTab,
+                    lensBackdrop = { GlassBackdropSample(backdrop, it, refract = true) },
+                    railBackdrop = { GlassBackdropSample(backdrop, it, refract = false) },
+                    pagePosition = { pager.currentPage + pager.currentPageOffsetFraction },
+                ) { index -> Glyph(icons[index]) }
             },
         ) { padding ->
-            when (selectedTab) {
-                0 -> Overview(state, actions, { selectedTab = 1 }, Modifier.padding(padding))
-                1 -> Routes(
-                    state = state,
-                    draft = draft,
-                    onDraftChange = { draft = it },
-                    helperIp = helperIp,
-                    onHelperIpChange = { helperIp = it },
-                    actions = actions,
-                    onImportLink = openLinkImport,
-                    modifier = Modifier.padding(padding),
-                )
-                2 -> Journal(state, actions, Modifier.padding(padding))
-                else -> Help(state.update, actions, openLinkImport, { selectedTab = it }, Modifier.padding(padding))
+            val direction = LocalLayoutDirection.current
+            // Lists can pass behind the glass, but their final item can scroll fully above it.
+            val pagePadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp,
+                bottom = padding.calculateBottomPadding() + 24.dp)
+            val railClearance = with(LocalDensity.current) { padding.calculateBottomPadding().toPx() }
+            val bringAboveRail = remember(railClearance) {
+                object : BringIntoViewSpec {
+                    override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float =
+                        super.calculateScrollDistance(offset, size, (containerSize - railClearance).coerceAtLeast(1f))
+                }
+            }
+            Box(Modifier.fillMaxSize()
+                .padding(start = padding.calculateStartPadding(direction), top = padding.calculateTopPadding(),
+                    end = padding.calculateEndPadding(direction))
+                .consumeWindowInsets(padding)
+                .recordGlassBackdrop(backdrop)
+                .background(MaterialTheme.colorScheme.background),
+            ) {
+                HorizontalPager(state = pager, modifier = Modifier.fillMaxSize().testTag("tab_pages")) { page ->
+                    // Focused fields have to clear the rail even though the page draws behind it.
+                    CompositionLocalProvider(LocalBringIntoViewSpec provides bringAboveRail) {
+                        when (page) {
+                            0 -> Overview(state, actions, { selectTab(1) }, pagePadding)
+                            1 -> Routes(
+                                state = state,
+                                draft = draft,
+                                onDraftChange = { draft = it },
+                                helperIp = helperIp,
+                                onHelperIpChange = { helperIp = it },
+                                actions = actions,
+                                onImportLink = openLinkImport,
+                                contentPadding = pagePadding,
+                                modifier = Modifier.onFocusChanged { routesHasFocus = it.hasFocus }.focusGroup(),
+                            )
+                            2 -> Journal(state, actions, pagePadding)
+                            else -> Help(state.update, actions, openLinkImport, selectTab, pagePadding)
+                        }
+                    }
+                }
             }
         }
     }
@@ -312,14 +379,14 @@ private fun Help(
     actions: TgProxyActions,
     onImportLink: () -> Unit,
     onNavigate: (Int) -> Unit,
-    modifier: Modifier,
+    contentPadding: PaddingValues,
 ) {
     var showConnectionHelp by rememberSaveable { mutableStateOf(false) }
     var showBackgroundHelp by rememberSaveable { mutableStateOf(false) }
     var showHelperHelp by rememberSaveable { mutableStateOf(false) }
     var showDevices by rememberSaveable { mutableStateOf(false) }
-    LazyColumn(modifier.fillMaxSize().testTag("help_content"),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+    LazyColumn(Modifier.fillMaxSize().testTag("help_content"),
+        contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item(key = "help_title") { ScreenTitle(stringResource(R.string.help_tab), stringResource(R.string.help_subtitle)) }
         item(key = "help_quick_start") {
@@ -332,6 +399,7 @@ private fun Help(
                 BodyText(stringResource(R.string.help_local_body))
                 Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.help_stop_body))
+                Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { onNavigate(0) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_overview")) {
                     Text(stringResource(R.string.help_overview_button))
                 }
@@ -348,6 +416,7 @@ private fun Help(
                 BodyText(stringResource(R.string.help_media_body), Modifier.testTag("help_media"))
                 Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.help_report_body))
+                Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { onNavigate(2) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_journal")) {
                     Text(stringResource(R.string.help_journal_button))
                 }
@@ -357,19 +426,23 @@ private fun Help(
             HelpTopic(AppIcon.DEVICE, stringResource(R.string.help_background_title),
                 showBackgroundHelp, { showBackgroundHelp = !showBackgroundHelp }, "help_background_toggle") {
                 BodyText(stringResource(R.string.help_background_body))
+                Spacer(Modifier.height(12.dp))
                 OutlinedButton(onClick = actions.onOpenNotificationSettings,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_notifications")) {
                     Text(stringResource(R.string.help_notifications_button))
                 }
+                Spacer(Modifier.height(10.dp))
                 OutlinedButton(onClick = actions.onOpenBatterySettings,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_battery")) {
                     Text(stringResource(R.string.help_battery_button))
                 }
+                Spacer(Modifier.height(6.dp))
                 TextButton(onClick = { showDevices = !showDevices },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_devices")) {
                     Text(stringResource(R.string.help_device_toggle))
                 }
                 if (showDevices) {
+                    Spacer(Modifier.height(8.dp))
                     BodyText(stringResource(R.string.help_samsung_body), Modifier.testTag("help_samsung"))
                     Spacer(Modifier.height(12.dp))
                     BodyText(stringResource(R.string.help_xiaomi_body), Modifier.testTag("help_xiaomi"))
@@ -384,9 +457,11 @@ private fun Help(
                 BodyText(stringResource(R.string.help_routes_body))
                 Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.help_routes_owner_body))
+                Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { onNavigate(1) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_routes")) {
                     Text(stringResource(R.string.help_routes_button))
                 }
+                Spacer(Modifier.height(6.dp))
                 OutlinedButton(onClick = onImportLink,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_help")) {
                     Text(stringResource(R.string.link_open))
@@ -476,15 +551,15 @@ private fun AppHeader() {
 }
 
 @Composable
-private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit, modifier: Modifier) {
+private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit, contentPadding: PaddingValues) {
     val running = state.status == ProxyStatus.RUNNING
     val waitingForSsh = state.sshSetup.phase in setOf(SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY)
     val busy = state.status == ProxyStatus.STARTING || state.status == ProxyStatus.STOPPING ||
         state.isSaving || state.pairingStatus == PairingStatus.CONNECTING ||
         state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
     LazyColumn(
-        modifier.fillMaxSize().testTag("overview_content"),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+        Modifier.fillMaxSize().testTag("overview_content"),
+        contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item { StatusHero(state) }
@@ -540,6 +615,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
         item { TelegramConnectionCard(running, !busy && !waitingForSsh, actions) }
         item {
             Column(Modifier.testTag("session_metrics"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                NetworkSpeedCard(state.metrics)
                 AppCard {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
@@ -558,11 +634,6 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(start = 12.dp),
                         )
-                    }
-                    HorizontalDivider(Modifier.padding(vertical = 18.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        TrafficMetric(stringResource(R.string.ui_received), state.metrics.bytesReceived, AppIcon.DOWN, Modifier.weight(1f))
-                        TrafficMetric(stringResource(R.string.ui_sent), state.metrics.bytesSent, AppIcon.UP, Modifier.weight(1f))
                     }
                 }
             }
@@ -596,6 +667,7 @@ private fun TelegramConnectionCard(running: Boolean, canReconnect: Boolean, acti
             Text(stringResource(R.string.ui_copy_telegram_link))
         }
         if (running) {
+            Spacer(Modifier.height(6.dp))
             TextButton(onClick = actions.onReconnect, enabled = canReconnect,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy")) {
                 Text(stringResource(R.string.connection_reconnect))
@@ -660,17 +732,6 @@ private fun StatusHero(state: TgProxyUiState) {
 }
 
 @Composable
-private fun TrafficMetric(label: String, bytes: Long, icon: AppIcon, modifier: Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Glyph(icon, Modifier.size(16.dp), MaterialTheme.colorScheme.primary)
-            Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Text(formatBytes(bytes), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
 private fun Routes(
     state: TgProxyUiState,
     draft: ProxySettingsUi,
@@ -679,6 +740,7 @@ private fun Routes(
     onHelperIpChange: (String) -> Unit,
     actions: TgProxyActions,
     onImportLink: () -> Unit,
+    contentPadding: PaddingValues,
     modifier: Modifier,
 ) {
     val running = state.status == ProxyStatus.RUNNING
@@ -706,8 +768,8 @@ private fun Routes(
         )
     }
     LazyColumn(
-        modifier.fillMaxSize().imePadding().testTag("routes_content"),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+        modifier.fillMaxSize().testTag("routes_content"),
+        contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
@@ -898,7 +960,7 @@ private fun SettingsField(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Journal(state: TgProxyUiState, actions: TgProxyActions, modifier: Modifier) {
+private fun Journal(state: TgProxyUiState, actions: TgProxyActions, contentPadding: PaddingValues) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
     val levels = listOf(null, LogLevel.INFO, LogLevel.WARNING, LogLevel.ERROR)
     val labels = listOf(R.string.ui_filter_all, R.string.ui_filter_info, R.string.ui_filter_warning, R.string.ui_filter_error)
@@ -906,8 +968,8 @@ private fun Journal(state: TgProxyUiState, actions: TgProxyActions, modifier: Mo
     val entries = boundedEntries.asReversed().filter { levels[filter] == null || it.level == levels[filter] }
 
     LazyColumn(
-        modifier.fillMaxSize().testTag("journal_content"),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 24.dp),
+        Modifier.fillMaxSize().testTag("journal_content"),
+        contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -1037,22 +1099,7 @@ private fun Notice(text: String, error: Boolean) {
     ) { Text(text, Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium) }
 }
 
-@Composable
-private fun formatBytes(value: Long): String {
-    val bytes = value.coerceAtLeast(0)
-    val unit: Int
-    val amount: Double
-    when {
-        bytes >= (1L shl 30) -> { unit = R.string.ui_gib_unit; amount = bytes / (1L shl 30).toDouble() }
-        bytes >= (1L shl 20) -> { unit = R.string.ui_mib_unit; amount = bytes / (1L shl 20).toDouble() }
-        bytes >= (1L shl 10) -> { unit = R.string.ui_kib_unit; amount = bytes / (1L shl 10).toDouble() }
-        else -> { unit = R.string.ui_bytes_unit; amount = bytes.toDouble() }
-    }
-    val formatter = NumberFormat.getNumberInstance().apply { maximumFractionDigits = if (bytes < 1024) 0 else 1 }
-    return "${formatter.format(amount)} ${stringResource(unit)}"
-}
-
-private enum class AppIcon { OVERVIEW, ROUTES, JOURNAL, HELP, PLAY, STOP, TELEGRAM, DEVICE, LOCK, UP, DOWN, EYE, EYE_OFF, COPY, CHEVRON_UP, CHEVRON_DOWN }
+private enum class AppIcon { OVERVIEW, ROUTES, JOURNAL, HELP, PLAY, STOP, TELEGRAM, DEVICE, LOCK, EYE, EYE_OFF, COPY, CHEVRON_UP, CHEVRON_DOWN }
 
 /** Small original line icons, without a font or an extended icon dependency. */
 @Composable
@@ -1081,8 +1128,6 @@ private fun Glyph(icon: AppIcon, modifier: Modifier = Modifier, color: Color = L
             }
             AppIcon.DEVICE -> { box(6f, 2f, 12f, 20f, 3f); line(10f, 18f, 14f, 18f) }
             AppIcon.LOCK -> { box(4f, 10f, 16f, 11f, 2f); drawArc(color, 180f, 180f, false, point(7f, 2f), Size(10f * sx, 16f * sy), style = stroke); line(12f, 14f, 12f, 17f) }
-            AppIcon.UP -> { line(12f, 20f, 12f, 4f); line(6f, 10f, 12f, 4f); line(12f, 4f, 18f, 10f) }
-            AppIcon.DOWN -> { line(12f, 4f, 12f, 20f); line(6f, 14f, 12f, 20f); line(12f, 20f, 18f, 14f) }
             AppIcon.EYE, AppIcon.EYE_OFF -> {
                 val p = Path().apply { moveTo(2f * sx, 12f * sy); quadraticTo(12f * sx, 0f, 22f * sx, 12f * sy); quadraticTo(12f * sx, 24f * sy, 2f * sx, 12f * sy) }
                 drawPath(p, color, style = stroke); drawCircle(color, 3f * sx, point(12f, 12f), style = stroke)
