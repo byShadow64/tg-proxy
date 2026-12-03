@@ -121,10 +121,12 @@ internal fun GlassTabBar(
     var dragTarget by remember { mutableFloatStateOf(0f) }
     var held by remember { mutableStateOf(false) }
     var raised by remember { mutableStateOf(false) }
+    var pageGestureRaised by remember { mutableStateOf(false) }
     var travel by remember { mutableStateOf<LensTravel?>(null) }
+    val lensRaised = raised || pageGestureRaised
     val lift = animateFloatAsState(
-        targetValue = if (raised) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.86f, stiffness = if (raised) 510f else 340f),
+        targetValue = if (lensRaised) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = if (lensRaised) 510f else 340f),
         label = "Tab lens lift",
     )
     val animatedPosition = if (pagePosition == null) {
@@ -208,11 +210,19 @@ internal fun GlassTabBar(
         }
     }
     LaunchedEffect(pageDragging) {
-        if (pageDragging && !held) {
-            travelJob?.cancel()
-            followJob?.cancel()
-            raised = false
-            travel = null
+        if (pageDragging) {
+            pageGestureRaised = true
+            if (!held) {
+                travelJob?.cancel()
+                followJob?.cancel()
+                raised = false
+                travel = null
+            }
+        } else if (pageGestureRaised) {
+            // Keep the glass raised across the finger-up frame and the pager's settle.
+            withFrameNanos { }
+            snapshotFlow { lift.value >= 0.96f && pageScrolling?.invoke() != true }.first { it }
+            pageGestureRaised = false
         }
     }
     val move by rememberUpdatedState(moveLens)
