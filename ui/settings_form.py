@@ -115,7 +115,7 @@ def install_tray_config_form(
     def select_page(label):
         for key, page in pages.items():
             if label == t(f"settings.tab.{key}"):
-                page.grid()
+                page.grid(row=0, column=0, sticky="nsew")
             else:
                 page.grid_remove()
 
@@ -145,7 +145,6 @@ def install_tray_config_form(
             scrollbar_button_color=theme.field_border,
             scrollbar_button_hover_color=theme.text_secondary,
         )
-        page.grid(row=0, column=0, sticky="nsew")
         hint_panel = glass_panel(ctk, page, theme, tint=theme.surface_alt, radius=14)
         hint_panel.pack(fill="x", pady=(0, 12))
         hint = create_label(

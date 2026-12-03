@@ -5,6 +5,7 @@ import tkinter
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, Optional, Tuple
 
 _tk_variable_del_guard_installed = False
@@ -260,6 +261,53 @@ def center_ctk_geometry(root: Any, width: int, height: int) -> None:
     root.geometry(f"{width}x{height}+{(sw - width) // 2}+{(sh - height) // 2}")
 
 
+def create_hidden_ctk_toplevel(ctk: Any, theme: CtkTheme) -> Any:
+    window = ctk.CTkToplevel(fg_color=theme.bg)
+    # CTk can process native events while constructing widgets and temporarily
+    # withdraws the window to set its title bar. Keep it withdrawn until ready.
+    window.withdraw()
+    window._tg_initial_layout_pending = True
+    return window
+
+
+def map_ctk_toplevel(window: Any, *, controls: tuple = ()) -> None:
+    if not getattr(window, "_tg_initial_layout_pending", False):
+        window.deiconify()
+        return
+    window._tg_initial_layout_pending = False
+    if sys.platform != "win32":
+        window.update_idletasks()
+        window.deiconify()
+        return
+    # Tk lays out some canvas children only after the wrapper is mapped.
+    # Keep that initial layout pass transparent so it cannot flash on screen.
+    opacity = window.attributes("-alpha")
+    window.attributes("-alpha", 0.0)
+    window.deiconify()
+    app = window._root()
+    deadline = monotonic() + 0.75
+
+    def reveal():
+        if window.winfo_exists():
+            # Assigning a transient owner can recreate Tk's wrapper after CTk
+            # styled the original HWND. Update the final caption without remapping.
+            from utils.win32_theme import apply_windows_titlebar_theme
+            apply_windows_titlebar_theme(window)
+            window.attributes("-alpha", opacity)
+
+    def wait_for_controls():
+        if not window.winfo_exists():
+            return
+        if monotonic() < deadline and any(not widget.winfo_viewable() for widget in controls):
+            app.after(10, wait_for_controls)
+        else:
+            app.after_idle(reveal)
+
+    # Scrollable frames can map their contents several events after the wrapper.
+    # Poll only during initial presentation, with a fallback for unmapped controls.
+    app.after(0, wait_for_controls)
+
+
 class _DialogPresentation:
     """Keep a modeless dialog above its live owner, without global topmost."""
 
@@ -321,7 +369,7 @@ class _DialogPresentation:
                     pass
                 self.pending = None
 
-    def present(self, owner):
+    def present(self, owner, controls):
         self._detach_owner()
         try:
             if (owner is not None and owner is not self.window
@@ -336,7 +384,7 @@ class _DialogPresentation:
             else:
                 # A tray request must work even with Overview hidden/minimized.
                 self.window.transient("")
-            self.window.deiconify()
+            map_ctk_toplevel(self.window, controls=controls)
             self.window.lift()
             self.window.focus_force()
             if self.pending is not None:
@@ -364,13 +412,13 @@ class _DialogPresentation:
             pass
 
 
-def present_ctk_dialog(window: Any, *, owner: Any = None) -> None:
+def present_ctk_dialog(window: Any, *, owner: Any = None, controls: tuple = ()) -> None:
     """Call on the Tk thread after constructing a dialog or on a repeat request."""
     presentation = getattr(window, "_tg_dialog_presentation", None)
     if presentation is None:
         presentation = _DialogPresentation(window)
         window._tg_dialog_presentation = presentation
-    presentation.present(owner)
+    presentation.present(owner, controls)
 
 
 def create_ctk_toplevel(
@@ -383,8 +431,10 @@ def create_ctk_toplevel(
     topmost: bool = True,
     resizable: bool = False,
     after_create: Optional[Callable[[Any], None]] = None,
+    defer_show: bool = False,
 ) -> Any:
-    root = ctk.CTkToplevel()
+    root = (create_hidden_ctk_toplevel(ctk, theme) if defer_show
+            else ctk.CTkToplevel(fg_color=theme.bg))
     install_window_icon(root)
 
     if sys.platform == "win32":
@@ -399,16 +449,18 @@ def create_ctk_toplevel(
         root.bind("<Control-KeyPress>", handle_ctrl_shortcut, add="+")
         
     root.title(title)
-    # CTk schedules a Windows titlebar redraw on every resizable() call.
-    # Calling it again immediately in a builder can restore a withdrawn state
-    # from the first redraw and leave the dialog permanently invisible.
-    root.resizable(resizable, resizable)
-    center_ctk_geometry(root, width, height)
-    root.configure(fg_color=theme.bg)
+    if defer_show:
+        # Set the native style before the first map. CTk's override schedules
+        # an additional withdraw/remap which can run just after presentation.
+        tkinter.Wm.resizable(root, resizable, resizable)
+    else:
+        root.resizable(resizable, resizable)
+        center_ctk_geometry(root, width, height)
     if topmost:
         root.attributes("-topmost", True)
-    root.lift()
-    root.focus_force()
+    if not defer_show:
+        root.lift()
+        root.focus_force()
     if after_create:
         _after_id = root.after(300, lambda: after_create(root))
         _orig_destroy = root.destroy
