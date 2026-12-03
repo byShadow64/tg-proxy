@@ -6,6 +6,7 @@ import ssl
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from proxy.raw_websocket import RawWebSocket, WsHandshakeError, _xor_mask
@@ -473,6 +474,42 @@ class HandshakeSecurityTest(unittest.IsolatedAsyncioTestCase):
                     'example.org', 'example.org', timeout=0.05), 0.2)
         writer.close.assert_called_once()
         self.assertLess(reader.readline.await_count, 10)
+
+    async def test_connect_drain_and_upgrade_share_one_deadline(self):
+        elapsed = 0.0
+        response = _valid_upgrade(base64.b64encode(b'a' * 16))
+        lines = iter(response.splitlines(keepends=True))
+
+        async def open_connection(*args, **kwargs):
+            nonlocal elapsed
+            elapsed += 0.45
+            return reader, writer
+
+        async def drain():
+            nonlocal elapsed
+            elapsed += 0.2
+
+        async def readline():
+            nonlocal elapsed
+            line = next(lines)
+            if line == b'\r\n':
+                elapsed += 0.4
+            return line
+
+        reader = Mock(readline=AsyncMock(side_effect=readline))
+        writer = Mock(drain=AsyncMock(side_effect=drain))
+        socket_asyncio = SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: elapsed),
+            open_connection=open_connection,
+            wait_for=asyncio.wait_for,
+            TimeoutError=asyncio.TimeoutError,
+        )
+        with patch('proxy.raw_websocket.asyncio', socket_asyncio), \
+                patch('proxy.raw_websocket.set_sock_opts'), \
+                patch('proxy.raw_websocket.os.urandom', return_value=b'a' * 16):
+            with self.assertRaises(asyncio.TimeoutError):
+                await RawWebSocket.connect('example.org', 'example.org', timeout=1.0)
+        writer.close.assert_called_once()
 
     async def test_fronting_verifies_actual_origin_even_when_sni_differs(self):
         for certified_name, origin, accepted in (

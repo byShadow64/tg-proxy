@@ -202,35 +202,49 @@ class TgProxyUiTest {
         }
 
         val lens = compose.onNodeWithTag("glass_tab_lens", useUnmergedTree = true)
-        val start = lens.fetchSemanticsNode().boundsInRoot
+        fun lensBounds() = lens.fetchSemanticsNode().boundsInRoot
+        fun sampleFlight() = List(12) {
+            compose.mainClock.advanceTimeBy(32)
+            lensBounds()
+        }
+        val start = lensBounds()
         val lastTab = compose.onNodeWithTag("nav_3").fetchSemanticsNode().boundsInRoot
         compose.mainClock.autoAdvance = false
         try {
             tapTab(3)
-            compose.mainClock.advanceTimeBy(112)
-            val travelling = lens.fetchSemanticsNode().boundsInRoot
-            compose.mainClock.advanceTimeBy(144)
-            val landing = lens.fetchSemanticsNode().boundsInRoot
+            val flight = sampleFlight()
             compose.mainClock.advanceTimeBy(900)
-            val settled = lens.fetchSemanticsNode().boundsInRoot
-            val progress = (travelling.center.x - start.center.x) / (settled.center.x - start.center.x)
-            assertTrue("The lens must visibly cross intermediate positions", progress in 0.05f..0.95f)
-            assertTrue("The lens must change shape while moving", abs(travelling.width - settled.width) > 1f)
-            assertTrue("The lens should widen from its landing width as it settles", settled.width - landing.width > 1f)
-            assertTrue(settled.center.x in lastTab.left..lastTab.right)
+            val settled = lensBounds()
+            val distance = settled.center.x - start.center.x
+            assertTrue("The lens must lift as it crosses intermediate positions", flight.any {
+                val progress = (it.center.x - start.center.x) / distance
+                progress in 0.05f..0.95f && it.height > start.height + 1f
+            })
+            assertTrue(abs(lastTab.center.x - settled.center.x) < lastTab.width * 0.10f)
+            assertEquals(start.height, settled.height, 1f)
             compose.onNodeWithTag("nav_3").assertIsSelected()
 
             tapTab(0)
-            compose.mainClock.advanceTimeBy(112)
-            val beforeRetarget = lens.fetchSemanticsNode().boundsInRoot.center.x
+            compose.mainClock.advanceTimeBy(96)
+            val beforeRetarget = lensBounds().center.x
             tapTab(3)
             compose.mainClock.advanceTimeByFrame()
-            val afterRetarget = lens.fetchSemanticsNode().boundsInRoot.center.x
+            val afterRetarget = lensBounds().center.x
             assertTrue("A new tap should start from the visible lens",
                 abs(afterRetarget - beforeRetarget) < lastTab.width * 0.45f)
             compose.mainClock.advanceTimeBy(900)
-            assertEquals(settled.center.x, lens.fetchSemanticsNode().boundsInRoot.center.x, 1f)
+            assertEquals(settled.center.x, lensBounds().center.x, 1f)
             compose.onNodeWithTag("nav_3").assertIsSelected()
+
+            tapTab(2)
+            val shortFlight = sampleFlight()
+            compose.mainClock.advanceTimeBy(900)
+            val adjacent = lensBounds()
+            assertTrue("A neighboring tap must also travel with the lens lifted", shortFlight.any {
+                it.center.x in (adjacent.center.x + 2f)..(settled.center.x - 2f) && it.height > adjacent.height + 1f
+            })
+            assertEquals(settled.height, adjacent.height, 1f)
+            compose.onNodeWithTag("nav_2").assertIsSelected()
         } finally {
             compose.mainClock.autoAdvance = true
         }
@@ -273,13 +287,48 @@ class TgProxyUiTest {
     fun cancellingRailDragRetainsPageAndInactiveTabTapStillWorks() {
         render()
         compose.onNodeWithTag("nav_1").performClick().assertIsSelected()
-        val routes = tabCenter(1)
+        val inactive = tabCenter(2)
         val help = tabCenter(3)
-        compose.onRoot().performTouchInput {
-            down(routes)
-            moveTo(routes + (help - routes) * 0.4f)
-            moveTo(help)
-            cancel()
+        val root = compose.onRoot()
+        val lens = compose.onNodeWithTag("glass_tab_lens", useUnmergedTree = true)
+        val parked = lens.fetchSemanticsNode().boundsInRoot
+        val targetTab = compose.onNodeWithTag("nav_3").fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        try {
+            root.performTouchInput { down(inactive) }
+            try {
+                compose.mainClock.advanceTimeBy(160)
+                val held = lens.fetchSemanticsNode().boundsInRoot
+                assertTrue("Touching an inactive tab must lift the lens", held.height > parked.height + 1f)
+                compose.onNodeWithTag("nav_1").assertIsSelected()
+
+                val drag = help - inactive
+                val moveCount = 12
+                val stepMillis = 10L
+                repeat(moveCount) { step ->
+                    val position = inactive + drag * ((step + 1f) / moveCount)
+                    root.performTouchInput { moveTo(position, delayMillis = stepMillis) }
+                    compose.mainClock.advanceTimeBy(stepMillis, ignoreFrameDuration = true)
+                }
+                val following = lens.fetchSemanticsNode().boundsInRoot
+                val followedDistance = following.center.x - held.center.x
+                val targetDistance = targetTab.center.x - held.center.x
+                assertTrue("The lens must track the finger while move events are arriving",
+                    followedDistance / targetDistance > 0.30f)
+
+                compose.mainClock.advanceTimeBy(160)
+                assertTrue("A drag starting on an inactive tab must reach the destination slot",
+                    lens.fetchSemanticsNode().boundsInRoot.center.x in targetTab.left..targetTab.right)
+                compose.onNodeWithTag("nav_1").assertIsSelected()
+            } finally {
+                root.performTouchInput { cancel() }
+            }
+            compose.mainClock.advanceTimeBy(900)
+            val restored = lens.fetchSemanticsNode().boundsInRoot
+            assertEquals(parked.center.x, restored.center.x, 1f)
+            assertEquals(parked.height, restored.height, 1f)
+        } finally {
+            compose.mainClock.autoAdvance = true
         }
         compose.onNodeWithTag("nav_1").assertIsSelected()
         compose.onNodeWithTag("routes_content").assertIsDisplayed()

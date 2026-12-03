@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::obfuscated::{Cipher, INIT_LEN};
 use crate::packets::Packets;
-use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
+use crate::server::{COPY_BUFFER_SIZE, ProxyStats, write_relay_chunk};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(120);
@@ -233,8 +233,7 @@ pub(crate) async fn relay(
                     let payload = &mut buffer[..read];
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
-                    client_destination.write_all(payload).await?;
-                    client_destination.flush().await?;
+                    write_relay_chunk(&mut client_destination, payload).await?;
                     stats.add_download(read);
                 }
             }

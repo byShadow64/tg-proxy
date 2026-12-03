@@ -6,8 +6,38 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class EngineLifecycleTest {
+    @Test fun stoppedStateIsPublishedOnlyAfterTheListenerReleasesItsPort() {
+        val port = freePort()
+        val config = EngineConfig(port, "07".repeat(16))
+        val closeStarted = CountDownLatch(1)
+        val releaseClose = CountDownLatch(1)
+        val listener = object : ServerSocket() {
+            override fun close() {
+                closeStarted.countDown()
+                try { assertTrue(releaseClose.await(5, TimeUnit.SECONDS)) } finally { super.close() }
+            }
+        }
+        ProxyEngine(config, listenerSocket = { listener }).use { engine ->
+            engine.start()
+            val stop = FutureTask<Unit> { engine.stop() }
+            Thread(stop).apply { isDaemon = true; start() }
+            try {
+                assertTrue(closeStarted.await(2, TimeUnit.SECONDS))
+                assertEquals(EngineState.RUNNING, engine.snapshot().state)
+            } finally {
+                releaseClose.countDown()
+                stop.get(2, TimeUnit.SECONDS)
+            }
+            assertEquals(EngineState.STOPPED, engine.snapshot().state)
+            ProxyEngine(config).use { replacement -> replacement.start() }
+        }
+    }
+
     @Test fun activeListenerCannotBeDuplicatedAndStoppedAcceptedConnectionAllowsPortReuse() {
         val port = freePort()
         val config = EngineConfig(port, "06".repeat(16))

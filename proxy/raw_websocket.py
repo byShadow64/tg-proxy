@@ -161,6 +161,16 @@ class RawWebSocket:
         if sni is None:
             sni = domain
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+
+        def remaining():
+            budget = deadline - loop.time()
+            if budget <= 0:
+                raise asyncio.TimeoutError()
+            return budget
+
+        connect_budget = min(remaining(), 10)
         reader, writer = await asyncio.wait_for(
             (
                 asyncio.open_connection(
@@ -171,10 +181,11 @@ class RawWebSocket:
                 if secure
                 else asyncio.open_connection(host, 80)
             ),
-            timeout=min(timeout, 10),
+            timeout=connect_budget,
         )
         
         try:
+            remaining()
             if secure and ssl_context is _ssl_ctx_fronting:
                 _verify_fronted_identity(writer, domain)
             set_sock_opts(writer.transport, proxy_config.buffer_size)
@@ -192,18 +203,17 @@ class RawWebSocket:
                 f'\r\n'
             )
 
-            deadline = asyncio.get_running_loop().time() + timeout
+            remaining()
             writer.write(req.encode())
-            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            drain_budget = remaining()
+            await asyncio.wait_for(writer.drain(), timeout=drain_budget)
 
             response_lines: list[str] = []
             header_size = 0
             while True:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError()
-                line = await asyncio.wait_for(reader.readline(),
-                                              timeout=remaining)
+                read_budget = remaining()
+                line = await asyncio.wait_for(reader.readline(), timeout=read_budget)
+                remaining()
                 header_size += len(line)
                 if header_size > RawWebSocket.MAX_HANDSHAKE_HEADERS:
                     raise WsHandshakeError(0, 'response headers too large')
@@ -250,6 +260,7 @@ class RawWebSocket:
                         or headers.get('sec-websocket-protocol') != 'binary'
                         or 'sec-websocket-extensions' in headers):
                     raise WsHandshakeError(101, 'invalid WebSocket upgrade')
+                remaining()
                 return RawWebSocket(reader, writer)
 
             raise WsHandshakeError(status_code, first_line, headers,

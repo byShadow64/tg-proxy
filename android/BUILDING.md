@@ -1,7 +1,7 @@
 # Сборка Android
 
 Проект использует Kotlin и Jetpack Compose, поддерживает Android 8.0/API26
-и новее. Текущая dev-версия — 0.1.20-dev, versionCode 22.
+и новее. Текущая dev-версия — 0.1.21-dev, versionCode 23.
 
 ## Требования
 

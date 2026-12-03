@@ -21,7 +21,13 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.ArrayDeque
 
 /** Real local MTProto proxy. Call start/stop from a worker thread; stop is bounded. */
-class ProxyEngine(private val config: EngineConfig, private val listener: (EngineEvent) -> Unit = {}) : ProxyEngineController {
+class ProxyEngine internal constructor(
+    private val config: EngineConfig,
+    private val listenerSocket: () -> ServerSocket,
+    private val listener: (EngineEvent) -> Unit = {},
+) : ProxyEngineController {
+    constructor(config: EngineConfig, listener: (EngineEvent) -> Unit = {}) : this(config, ::ServerSocket, listener)
+
     private var helperConnectionProvider: HelperConnectionProvider? = null
     constructor(config: EngineConfig, helperConnectionProvider: HelperConnectionProvider, listener: (EngineEvent) -> Unit = {}) : this(config, listener) {
         this.helperConnectionProvider = helperConnectionProvider
@@ -53,7 +59,7 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
         } catch (_: Exception) { throw EngineException(EngineFailureCode.INVALID_CONFIGURATION) }
         synchronized(lock) {
             if (run != null) throw EngineException(EngineFailureCode.ALREADY_RUNNING)
-            val server = ServerSocket()
+            val server = listenerSocket()
             try {
                 // Linux/Android require both old and new listeners to opt in for immediate TIME_WAIT reuse.
                 // SO_REUSEPORT is never enabled: an already active listener still owns this loopback port.
@@ -74,7 +80,13 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
     }
 
     override fun stop() {
-        val previous = synchronized(lock) { run.also { run = null } } ?: return
+        val previous = synchronized(lock) {
+            val running = run ?: return
+            // A concurrent Stop or Start must see the listener retired before the run is cleared.
+            running.closeListener()
+            run = null
+            running
+        }
         previous.close()
         emit(EventCode.STOPPED)
     }
@@ -313,10 +325,13 @@ class ProxyEngine(private val config: EngineConfig, private val listener: (Engin
             emit(code, stage = io.failureStage)
         }
 
+        fun closeListener() {
+            try { server.close() } catch (_: Exception) {}
+        }
+
         override fun close() {
             val joinDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
             synchronized(this) { closing = true }
-            try { server.close() } catch (_: Exception) {}
             sessions.forEach { it.close() }
             directRoutes.close()
             workers.shutdownNow(); uplinks.shutdownNow(); watchdog.shutdownNow(); keepAlives.shutdownNow()
