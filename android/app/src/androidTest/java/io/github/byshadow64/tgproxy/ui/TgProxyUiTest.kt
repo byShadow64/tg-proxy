@@ -186,6 +186,57 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun pageSwipesRaiseLensAndSettleWhenReleasedOrCancelled() {
+        render()
+        val pages = compose.onNodeWithTag("tab_pages")
+        val lens = compose.onNodeWithTag("glass_tab_lens", useUnmergedTree = true)
+        fun lensBounds() = lens.fetchSemanticsNode().boundsInRoot
+        val parked = lensBounds()
+        val nextTab = compose.onNodeWithTag("nav_1").fetchSemanticsNode().boundsInRoot
+
+        compose.mainClock.autoAdvance = false
+        try {
+            pages.performTouchInput {
+                down(Offset(width * 0.85f, height * 0.35f))
+                moveTo(Offset(width * 0.15f, height * 0.35f), delayMillis = 200)
+            }
+            try {
+                compose.mainClock.advanceTimeBy(176)
+                val held = lensBounds()
+                assertTrue("The page gesture must lift the lens", held.height > parked.height + 1f)
+                assertTrue("The raised lens must track the pager",
+                    held.center.x in (parked.center.x + 2f)..(nextTab.center.x - 2f))
+            } finally {
+                pages.performTouchInput { up() }
+            }
+            compose.mainClock.advanceTimeBy(960)
+            compose.onNodeWithTag("nav_1").assertIsSelected()
+            val committed = lensBounds()
+            assertEquals(nextTab.center.x, committed.center.x, 1f)
+            assertEquals(parked.height, committed.height, 1f)
+
+            pages.performTouchInput {
+                down(Offset(width * 0.35f, height * 0.35f))
+                moveTo(Offset(width * 0.63f, height * 0.35f), delayMillis = 240)
+            }
+            try {
+                compose.mainClock.advanceTimeBy(176)
+                val held = lensBounds()
+                assertTrue("Swiping back must also lift the lens", held.height > parked.height + 1f)
+                assertTrue(held.center.x < committed.center.x - 2f)
+            } finally {
+                pages.performTouchInput { cancel() }
+            }
+            compose.mainClock.advanceTimeBy(960)
+            compose.onNodeWithTag("nav_1").assertIsSelected()
+            assertEquals(committed.center.x, lensBounds().center.x, 1f)
+            assertEquals(parked.height, lensBounds().height, 1f)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
     fun tappingDistantTabsMovesAndDeformsTheLensWithoutSnapping() {
         var page by mutableStateOf(0)
         val labels = listOf("Overview", "Routes", "Journal", "Help")
