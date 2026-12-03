@@ -238,13 +238,25 @@ if _NATIVE_MODE:
             canvas = view.overview._parent_canvas
             card = view.connection_diagnostics
             scale = self.ctk.ScalingTracker.get_widget_scaling(main)
+            self.assertEqual(main.cget("width"), OVERVIEW_MAX_WIDTH)
+            narrow_width = available_area.winfo_width()
+            view.root.geometry("2560x760+12000+12000")
+            self.pump(60)
+            wide_width = available_area.winfo_width()
+            maximum = round(OVERVIEW_MAX_WIDTH * scale)
+            if wide_width <= maximum:
+                # Exercise the same native layout when the desktop caps window size.
+                logical_limit = round((narrow_width + wide_width) / (2 * scale))
+                main.configure(width=logical_limit)
+                maximum = round(logical_limit * scale)
+            self.assertLess(narrow_width, maximum)
+            self.assertGreater(wide_width, maximum)
 
             for width, height in ((860, 640), (1080, 760), (2560, 760), (860, 640)):
                 with self.subTest(width=width, height=height):
                     view.root.geometry(f"{width}x{height}+12000+12000")
                     self.pump(60)
                     available = available_area.winfo_width()
-                    maximum = round(OVERVIEW_MAX_WIDTH * scale)
                     self.assertLessEqual(abs(main.winfo_width() - min(available, maximum)), 1)
                     self.assertLessEqual(abs(2 * main.winfo_x() + main.winfo_width() - available), 1)
                     self.assertEqual(sidebar.winfo_width(), sidebar_width)
