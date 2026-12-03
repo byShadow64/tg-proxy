@@ -67,10 +67,11 @@ from ui.ctk_tray_ui import (
 )
 from ui.ctk_theme import (
     CONFIG_DIALOG_FRAME_PAD, CONFIG_DIALOG_SIZE, FIRST_RUN_SIZE,
-    create_ctk_toplevel, ctk_theme_for_platform, fit_ctk_label,
+    create_ctk_toplevel, create_hidden_ctk_toplevel, ctk_theme_for_platform, fit_ctk_label,
     glass_highlight, glass_panel, main_content_frame,
-    install_window_icon, present_ctk_dialog,
+    install_window_icon, map_ctk_toplevel, present_ctk_dialog,
 )
+from ui.window_placement import place_toplevel
 from ui.ctk_controls import create_action_button
 from ui.i18n import t
 from ui.settings_dialog import SettingsDialog
@@ -200,17 +201,17 @@ def update_ctk_form(
 
     def _build(done: threading.Event) -> None:
         theme = ctk_theme_for_platform()
+        width, height = (520, 365) if notes else (410, 218)
         root = create_ctk_toplevel(
             ctk,
             title=title,
-            width=520 if notes else 410,
-            height=365 if notes else 218,
+            width=width,
+            height=height,
             theme=theme,
             topmost=True,
             resizable=bool(notes),
+            defer_show=True,
         )
-        if notes:
-            root.minsize(380, 300)
         surface = glass_panel(ctk, root, theme, tint=theme.glass_glow, radius=22)
         surface.pack(fill="both", expand=True, padx=12, pady=12)
         glass_highlight(ctk, surface, theme)
@@ -301,6 +302,8 @@ def update_ctk_form(
             btns.append(btn_upd)
 
         root.protocol("WM_DELETE_WINDOW", _close)
+        place_toplevel(root, width, height, minimum=(380, 300) if notes else None)
+        present_ctk_dialog(root, controls=tuple(btns))
 
     ctk_run_dialog(_build)
 
@@ -527,7 +530,7 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
             root = None
             try:
                 theme = ctk_theme_for_platform()
-                root = ctk.CTkToplevel()
+                root = create_hidden_ctk_toplevel(ctk, theme)
                 install_window_icon(root)
                 view = build_dashboard(
                     ctk, root, theme, _config, running=proxy_running,
@@ -545,6 +548,8 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
                 )
                 if _dashboard_logs_requested:
                     view.show_logs()
+                page_control = view.log_viewer.search_entry if view.logs_visible else view.telegram_button
+                map_ctk_toplevel(root, controls=(view.overview_button, page_control))
             except Exception:
                 log.exception("Dashboard construction failed")
                 if root is not None:
@@ -619,9 +624,8 @@ def _edit_config_dialog(*, initial_page="connection") -> None:
             w, h = CONFIG_DIALOG_SIZE
             root = create_ctk_toplevel(
                 ctk, title=t("app.settings_title"), width=w, height=h, theme=theme,
-                topmost=False, resizable=True,
+                topmost=False, resizable=True, defer_show=True,
             )
-            root.minsize(560, 560)
             fpx, fpy = CONFIG_DIALOG_FRAME_PAD
             frame = main_content_frame(ctk, root, theme, padx=fpx, pady=fpy)
             scroll, footer = tray_settings_scroll_and_footer(ctk, frame, theme)
@@ -657,13 +661,15 @@ def _edit_config_dialog(*, initial_page="connection") -> None:
                 read_autostart=is_autostart_enabled if _supports_autostart() else None,
             )
             root.protocol("WM_DELETE_WINDOW", dialog.cancel)
-            install_tray_config_buttons(ctk, footer, theme, on_save=dialog.save, on_cancel=dialog.cancel,
-                                        busy_var=widgets.helper_busy_var)
+            buttons = install_tray_config_buttons(
+                ctk, footer, theme, on_save=dialog.save, on_cancel=dialog.cancel, busy_var=widgets.helper_busy_var,
+            )
             _settings_window, _settings_widgets = root, widgets
             navigate = getattr(widgets, "select_page", None)
             if _settings_requested_page == "routes" and navigate is not None:
                 navigate("routes")
-            present_ctk_dialog(root, owner=_dashboard_window)
+            place_toplevel(root, w, h, minimum=(560, 560), owner=_dashboard_window)
+            present_ctk_dialog(root, owner=_dashboard_window, controls=buttons)
         except Exception as exc:
             log.error("Settings dialog construction failed (%s)", type(exc).__name__)
             if root is not None:
@@ -700,7 +706,7 @@ def _show_first_run() -> None:
         w, h = FIRST_RUN_SIZE
         root = create_ctk_toplevel(
             ctk, title=t("app.name"), width=w, height=h, theme=theme,
-            topmost=False,
+            topmost=False, defer_show=True,
         )
 
         def on_done(open_tg: bool) -> None:
@@ -711,6 +717,8 @@ def _show_first_run() -> None:
                 _on_open_in_telegram()
 
         populate_first_run_window(ctk, root, theme, host=host, port=port, secret=secret, on_done=on_done)
+        place_toplevel(root, w, h)
+        present_ctk_dialog(root)
 
     ctk_run_dialog(_build)
 

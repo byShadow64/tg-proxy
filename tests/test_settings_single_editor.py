@@ -43,6 +43,7 @@ class SingleSettingsEditorTest(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(self.app, "_supports_autostart", return_value=False))
         self.stack.enter_context(mock.patch.object(self.app, "is_autostart_enabled", return_value=False))
         self.stack.enter_context(mock.patch.object(self.app, "install_tray_config_buttons"))
+        self.stack.enter_context(mock.patch.object(self.app, "place_toplevel"))
         self.present = self.stack.enter_context(mock.patch.object(self.app, "present_ctk_dialog"))
         self.popup = self.stack.enter_context(mock.patch.object(self.app, "_show_error"))
         self.save = self.stack.enter_context(mock.patch.object(self.app, "save_config"))

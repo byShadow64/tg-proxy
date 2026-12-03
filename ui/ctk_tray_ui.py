@@ -39,7 +39,7 @@ def install_tray_config_buttons(
     on_save: Callable[[], None],
     on_cancel: Callable[[], None],
     busy_var: Any = None,
-) -> None:
+) -> Tuple[Any, Any]:
     panel = glass_panel(ctk, frame, theme, radius=18)
     panel.pack(fill="x", pady=(10, 0))
     btn_frame = ctk.CTkFrame(panel, fg_color="transparent")
@@ -80,6 +80,7 @@ def install_tray_config_buttons(
                     pass
 
         Misc.bind(frame, "<Destroy>", release_busy_trace, add="+")
+    return save_btn, cancel_btn
 
 
 def populate_first_run_window(

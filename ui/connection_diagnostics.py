@@ -81,8 +81,7 @@ class ConnectionDiagnostics:
                                font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
         self.hint.grid(row=1, column=0, sticky="ew", padx=20, pady=(5, 12))
         controls = ctk.CTkFrame(self.frame, fg_color="transparent")
-        controls.grid(row=2, column=0, sticky="ew", padx=20)
-        controls.grid_columnconfigure(1, weight=1)
+        controls.grid(row=2, column=0, sticky="w", padx=20)
         self.check_button = ctk.CTkButton(
             controls, text="", height=36, width=180, corner_radius=9,
             font=(theme.ui_font_family, 11, "bold"), fg_color=theme.accent_soft,
@@ -95,7 +94,7 @@ class ConnectionDiagnostics:
             font=(theme.ui_font_family, 11), fg_color="transparent",
             hover_color=theme.surface_alt, text_color=theme.text_secondary, command=self.cancel,
         )
-        self.cancel_button.grid(row=0, column=2, sticky="e", padx=(8, 0))
+        self.cancel_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.summary = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
                                   font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
         self.summary.grid(row=3, column=0, sticky="ew", padx=20, pady=(10, 8))
@@ -131,8 +130,7 @@ class ConnectionDiagnostics:
                                  font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
         self.advice.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 8))
         actions = ctk.CTkFrame(self.frame, fg_color="transparent")
-        actions.grid(row=8, column=0, sticky="ew", padx=20, pady=(0, 16))
-        actions.grid_columnconfigure(1, weight=1)
+        actions.grid(row=8, column=0, sticky="w", padx=20, pady=(0, 16))
         self.action_button = ctk.CTkButton(
             actions, text="", height=32, width=160, corner_radius=8,
             font=(theme.ui_font_family, 11), fg_color="transparent",
@@ -145,7 +143,7 @@ class ConnectionDiagnostics:
             hover_color=theme.surface_alt, text_color=theme.text_secondary,
             image=icon_image("copy", theme, 14), command=self.copy_report,
         )
-        self.copy_button.grid(row=0, column=2, sticky="e")
+        self.copy_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.frame.bind("<Configure>", self._fit, add="+")
         self.owner.bind("<Destroy>", self._destroyed, add="+")
         self._render()

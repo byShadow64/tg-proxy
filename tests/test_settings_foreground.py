@@ -28,7 +28,6 @@ class SettingsForegroundTest(unittest.TestCase):
             return
         import customtkinter as ctk
         import windows as app
-        from ui import ctk_theme
         from ui.i18n import set_language, t
         from utils.default_config import default_tray_config
 
@@ -80,8 +79,8 @@ class SettingsForegroundTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(app, "_supports_autostart", return_value=False))
             stack.enter_context(mock.patch.object(app, "ctk_run_dialog",
                                                  side_effect=lambda build: build(threading.Event())))
-            stack.enter_context(mock.patch.object(ctk_theme, "center_ctk_geometry",
-                                                 side_effect=lambda w, x, y: w.geometry(f"{x}x{y}+12040+12040")))
+            stack.enter_context(mock.patch.object(app, "place_toplevel",
+                                                 side_effect=lambda w, x, y, **_kw: w.geometry(f"{x}x{y}+12040+12040")))
             save = stack.enter_context(mock.patch.object(app, "save_config"))
             popup = stack.enter_context(mock.patch.object(app, "_show_error"))
             for language in ("ru", "en"):

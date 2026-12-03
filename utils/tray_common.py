@@ -970,8 +970,8 @@ def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
             install_tkinter_variable_del_guard()
             apply_ctk_appearance(ctk, mode)
             root = ctk.CTk()
-            install_window_icon(root, default=True)
             root.withdraw()
+            install_window_icon(root, default=True)
             with _ctk_root_lock:
                 _ctk_root = root
                 _ctk_root_ready.set()

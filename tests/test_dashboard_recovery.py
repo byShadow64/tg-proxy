@@ -10,6 +10,7 @@ from tkinter import TclError
 class DashboardWindow:
     def __init__(self):
         self.destroyed = False
+        self.attributes = mock.Mock(return_value=1.0)
 
     def winfo_exists(self):
         return not self.destroyed
@@ -19,6 +20,21 @@ class DashboardWindow:
 
     def deiconify(self):
         pass
+
+    def withdraw(self):
+        pass
+
+    def update_idletasks(self):
+        pass
+
+    def _root(self):
+        return self
+
+    def after(self, _delay, callback):
+        callback()
+
+    def after_idle(self, callback):
+        callback()
 
     def lift(self):
         pass
@@ -98,7 +114,7 @@ class DashboardRecoveryTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(app, "build_dashboard", side_effect=build_dashboard))
             app._on_show_dashboard()
             self.assertEqual(len(builds), 1)
-            factory.assert_called_once_with()
+            factory.assert_called_once_with(fg_color=app.ctk_theme_for_platform().bg)
             self.assertTrue(events[1].is_set())
             self.assertTrue(events[2].is_set())
             self.assertFalse(events[0].is_set())

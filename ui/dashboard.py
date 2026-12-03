@@ -18,12 +18,14 @@ from ui.traffic_chart import TrafficChart, TrafficHistory
 from ui.update_button import SidebarUpdates
 from ui.background_task import BackgroundTask
 from ui.connection_diagnostics import ConnectionDiagnostics
+from ui.window_placement import place_toplevel
 from utils.live_logs import live_logs
 from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
 UPLOAD_ACCENT = ("#35679C", "#A9BDFA")
+OVERVIEW_MAX_WIDTH = 1000
 
 
 def _rim_image(color):
@@ -72,8 +74,6 @@ class DashboardView:
             size=(150, 14),
         )
         root.title(t("dashboard.title"))
-        root.minsize(860, 640)
-        root.resizable(True, True)
         root.configure(fg_color=theme.bg)
         root.attributes("-topmost", False)
         root.grid_rowconfigure(0, weight=1)
@@ -114,8 +114,16 @@ class DashboardView:
                      font=(theme.mono_font_family, 10), text_color=theme.text_muted).pack(
             fill="x", padx=12, pady=(0, 7))
 
-        main = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
-        main.grid(row=0, column=1, sticky="nsew", padx=(16, 14), pady=14)
+        main_area = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
+        main_area.grid(row=0, column=1, sticky="nsew", padx=(16, 14), pady=14)
+        main_area.grid_columnconfigure(0, weight=1)
+        main_area.grid_rowconfigure(0, weight=1)
+        main = self._main_column = ctk.CTkFrame(
+            main_area, width=OVERVIEW_MAX_WIDTH, fg_color="transparent", corner_radius=0,
+        )
+        # A centered, non-stretched grid cell takes up to the requested width.
+        main.grid(row=0, column=0, sticky="ns")
+        main.grid_propagate(False)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
         header = self._surface(main)
@@ -131,7 +139,7 @@ class DashboardView:
             font=(theme.ui_font_family, 11, "bold"),
         )
         self.status.grid(row=0, column=1, sticky="e", padx=(8, 15))
-        body = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
+        body = self._body = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
@@ -142,6 +150,9 @@ class DashboardView:
         )
         self.overview.grid(row=0, column=0, sticky="nsew")
         self.overview.grid_columnconfigure(0, weight=1)
+        # A remapped canvas may keep its old <Configure> state. Refit its
+        # embedded window when returning from Logs, even at the same width.
+        self.overview._parent_canvas.bind("<Map>", self.overview._fit_frame_dimensions_to_canvas, add="+")
 
         hero = self._surface(self.overview, color=theme.glass_glow)
         hero.grid(row=0, column=0, sticky="ew", pady=(0, 13))
@@ -296,15 +307,13 @@ class DashboardView:
         )
         self.diagnostics.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(6, 12))
         routing.bind("<Configure>", self._fit_footer, add="+")
-        self.log_viewer = LogViewer(ctk, body, theme, log_source, self.show_overview,
-                                   show_back=False, show_header=False)
-        self.log_viewer.frame.grid(row=0, column=0, sticky="nsew")
-        self.log_viewer.frame.grid_remove()
+        self._log_source = log_source
+        self.log_viewer = None
         root.protocol("WM_DELETE_WINDOW", self.close)
         # Set the initial size after all scrollable children exist. CTk can
         # pump geometry events while constructing widgets; sizing first can
         # leave the overview's embedded window at the old canvas width.
-        root.geometry("1080x760")
+        place_toplevel(root, 1080, 760, minimum=(860, 640))
         self._page_labels()
         self.refresh()
 
@@ -359,18 +368,27 @@ class DashboardView:
             widget.configure(text=t(key))
         self._page_labels()
         self.updates.refresh()
-        self.log_viewer.refresh_language()
+        if self.log_viewer is not None:
+            self.log_viewer.refresh_language()
         self._last_stats_update = 0.0
 
     def show_logs(self):
+        if self.log_viewer is None:
+            self.log_viewer = LogViewer(
+                self.ctk, self._body, self.theme, self._log_source, self.show_overview,
+                show_back=False, show_header=False,
+            )
         self.overview.grid_remove()
-        self.log_viewer.frame.grid()
+        self._main_column.grid(sticky="nsew")
+        self.log_viewer.frame.grid(row=0, column=0, sticky="nsew")
         self.logs_visible = True
         self._page_labels()
         self.log_viewer.refresh()
 
     def show_overview(self):
-        self.log_viewer.frame.grid_remove()
+        if self.log_viewer is not None:
+            self.log_viewer.frame.grid_remove()
+        self._main_column.grid(sticky="ns")
         self.overview.grid()
         self.logs_visible = False
         self._page_labels()
