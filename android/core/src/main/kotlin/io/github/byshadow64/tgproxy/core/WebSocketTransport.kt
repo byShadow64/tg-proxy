@@ -10,18 +10,20 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 
 /** MTProto WSS is a byte stream across messages, so receive streams even a large frame in 64 KiB pieces. */
 internal class WebSocketTransport private constructor(
     private val socket: Socket, private val input: InputStream, private val io: SessionIo,
+    private val keepAliveClock: () -> Long,
 ) : BinaryTransport {
     private val output = socket.getOutputStream()
     private val sendLock = Any()
-    private val lastActivity = AtomicLong(System.nanoTime())
-    private val lastPing = AtomicLong(System.nanoTime())
+    private val keepAliveLock = Any()
+    private var lastInbound = keepAliveClock()
+    private var lastPingClaim = lastInbound
+    private var pingStarted: Long? = null
     private var fragmented = false
     private var messageBytes = 0L
     private var remaining = 0
@@ -32,14 +34,38 @@ internal class WebSocketTransport private constructor(
         writeFrame(2, bytes)
     }
     override fun claimKeepAlive(nowNanos: Long): Boolean {
-        val interval = TimeUnit.SECONDS.toNanos(30)
-        val previous = lastPing.get()
-        return !closed && nowNanos - lastActivity.get() >= interval && nowNanos - previous >= interval && lastPing.compareAndSet(previous, nowNanos)
+        synchronized(keepAliveLock) {
+            if (closed) return false
+            val sent = pingStarted
+            if (sent == null) {
+                if (nowNanos - lastInbound < KEEP_ALIVE_INTERVAL || nowNanos - lastPingClaim < KEEP_ALIVE_INTERVAL) return false
+                lastPingClaim = nowNanos
+                return true
+            }
+            if (nowNanos - sent < KEEP_ALIVE_REPLY_TIMEOUT) return false
+            closed = true
+        }
+        io.abort(socket)
+        return false
     }
+
     override fun keepAlive() { if (!closed) writeFrame(9, ByteArray(0)) }
+
+    private fun beginPing(): Boolean = synchronized(keepAliveLock) {
+        // The worker may have waited in the queue or behind an ordinary write.
+        if (closed || pingStarted != null || lastInbound - lastPingClaim >= 0) return@synchronized false
+        pingStarted = keepAliveClock()
+        true
+    }
+
+    private fun receivedProgress() = synchronized(keepAliveLock) {
+        lastInbound = keepAliveClock()
+        pingStarted = null
+    }
 
     private fun writeFrame(opcode: Int, bytes: ByteArray) = synchronized(sendLock) {
         if (closed) throw EOFException()
+        if (opcode == 9 && !beginPing()) return@synchronized
         val mask = ByteArray(4).also(random::nextBytes)
         val header = java.io.ByteArrayOutputStream(14)
         header.write(0x80 or opcode)
@@ -58,7 +84,6 @@ internal class WebSocketTransport private constructor(
                 output.write(masked); offset += count
             }
             output.flush()
-            lastActivity.set(System.nanoTime())
         }
     }
 
@@ -68,14 +93,13 @@ internal class WebSocketTransport private constructor(
             if (remaining > 0) {
                 result = io.operation("ws-frame", READ_TIMEOUT_MS) {
                     val count = minOf(STREAM_CHUNK_BYTES, remaining)
-                    input.readChunk(count).also { remaining -= it.size; lastActivity.set(System.nanoTime()) }
+                    input.readChunk(count).also { remaining -= it.size; receivedProgress() }
                 }
                 break
             }
             // A missing next frame is ordinary idle time, not a broken transport.
             val first = input.read()
             if (first < 0) throw EOFException()
-            lastActivity.set(System.nanoTime())
             var dataFrame = false
             io.operation("ws-frame", READ_TIMEOUT_MS) {
                 val second = input.exactly(1)[0].toInt() and 255
@@ -103,7 +127,8 @@ internal class WebSocketTransport private constructor(
                             try { writeFrame(8, payload.take(2).toByteArray()) } catch (_: Exception) {}
                             close()
                         }
-                        9 -> writeFrame(10, payload)
+                        9 -> { receivedProgress(); writeFrame(10, payload) }
+                        10 -> receivedProgress()
                     }
                 } else {
                     if (opcode == 0) {
@@ -118,9 +143,12 @@ internal class WebSocketTransport private constructor(
                     remaining = size.toInt()
                     if (remaining > 0) {
                         val count = minOf(STREAM_CHUNK_BYTES, remaining)
-                        result = input.readChunk(count).also { remaining -= it.size; lastActivity.set(System.nanoTime()) }
+                        result = input.readChunk(count).also { remaining -= it.size; receivedProgress() }
                         dataFrame = true
-                    } else if (fin) { result = ByteArray(0); dataFrame = true }
+                    } else {
+                        receivedProgress()
+                        if (fin) { result = ByteArray(0); dataFrame = true }
+                    }
                 }
             }
             if (dataFrame) break
@@ -132,6 +160,8 @@ internal class WebSocketTransport private constructor(
 
     companion object {
         private val random = SecureRandom()
+        private val KEEP_ALIVE_INTERVAL = TimeUnit.SECONDS.toNanos(30)
+        private val KEEP_ALIVE_REPLY_TIMEOUT = TimeUnit.SECONDS.toNanos(15)
         private const val GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
         fun connect(host: String, domain: String, io: SessionIo, port: Int = 443, factory: SSLSocketFactory = SSLContext.getDefault().socketFactory, sni: String? = null, timeoutMs: Int = 8_000): WebSocketTransport {
@@ -140,7 +170,10 @@ internal class WebSocketTransport private constructor(
         }
 
         /** Internal seam permits loopback protocol fixtures without weakening production TLS. */
-        internal fun upgrade(socket: Socket, domain: String, io: SessionIo, timeoutMs: Int = HANDSHAKE_TIMEOUT_MS): WebSocketTransport {
+        internal fun upgrade(
+            socket: Socket, domain: String, io: SessionIo, timeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
+            keepAliveClock: () -> Long = System::nanoTime,
+        ): WebSocketTransport {
             val input = BufferedInputStream(socket.getInputStream(), STREAM_CHUNK_BYTES)
             try {
                 io.operation("ws-upgrade", timeoutMs, socket) {
@@ -162,7 +195,7 @@ internal class WebSocketTransport private constructor(
                     validateUpgrade(response.toString("US-ASCII"), key)
                     socket.soTimeout = 0
                 }
-                return WebSocketTransport(socket, input, io)
+                return WebSocketTransport(socket, input, io, keepAliveClock)
             } catch (failure: Exception) { io.abort(socket); throw failure }
         }
 

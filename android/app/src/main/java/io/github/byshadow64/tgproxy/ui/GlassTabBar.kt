@@ -2,6 +2,7 @@ package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FloatSpringSpec
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -36,15 +37,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -52,10 +57,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -72,25 +74,26 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
-import kotlin.math.sin
+import kotlin.math.sqrt
 
-private data class LensTravel(
-    val page: Float,
-    val trailingPage: Float = page,
-    val speed: Float = 0f,
-    val followingTouch: Boolean = false,
-    val destination: Int? = null,
-    val direction: Float = 0f,
-)
+private data class LensTravel(val page: Float, val speed: Float = 0f, val stretch: Float = 0f) {
+    fun step(position: Float, velocity: Float, target: Float, stiffness: Float, damping: Float): LensTravel {
+        val resistance = 2f * damping * sqrt(stiffness) * abs(velocity)
+        val restoringForce = stiffness * (target - position) * velocity.compareTo(0f)
+        val speedFraction = (abs(velocity) / 10f).coerceIn(0f, 1f)
+        // Acceleration pulls the glass along its travel. Braking reverses that strain.
+        val strain = 0.19f * speedFraction -
+            0.27f * ((resistance - restoringForce) / 160f).coerceIn(0f, speedFraction)
+        return LensTravel(position, velocity, stretch + 0.38f * (strain - stretch))
+    }
+}
 
-private data class LensGeometry(val center: Float, val width: Float, val height: Float, val energy: Float)
+private data class LensGeometry(val center: Float, val width: Float, val height: Float, val lift: Float)
 
 @Composable
 internal fun GlassTabBar(
@@ -98,7 +101,7 @@ internal fun GlassTabBar(
     selectedTab: Int,
     onTabSelected: (Int) -> Unit,
     onTabDropped: (Int) -> Unit,
-    lensBackdrop: @Composable (Modifier) -> Unit = {},
+    lensBackdrop: @Composable (Modifier, () -> Float) -> Unit = { _, _ -> },
     railBackdrop: @Composable (Modifier) -> Unit = {},
     pagePosition: (() -> Float)? = null,
     isPageScrolling: (() -> Boolean)? = null,
@@ -113,13 +116,16 @@ internal fun GlassTabBar(
     val tabShape = remember { RoundedCornerShape(20.dp) }
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val animation = rememberCoroutineScope()
-    var settleJob by remember { mutableStateOf<Job?>(null) }
+    var travelJob by remember { mutableStateOf<Job?>(null) }
+    var followJob by remember { mutableStateOf<Job?>(null) }
+    var dragTarget by remember { mutableFloatStateOf(0f) }
     var held by remember { mutableStateOf(false) }
+    var raised by remember { mutableStateOf(false) }
     var travel by remember { mutableStateOf<LensTravel?>(null) }
-    val lensPressure = animateFloatAsState(
-        targetValue = if (held) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.79f, stiffness = if (held) 640f else 330f),
-        label = "Tab lens pressure",
+    val lift = animateFloatAsState(
+        targetValue = if (raised) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = if (raised) 510f else 340f),
+        label = "Tab lens lift",
     )
     val animatedPosition = if (pagePosition == null) {
         animateFloatAsState(
@@ -133,71 +139,86 @@ internal fun GlassTabBar(
     }
     val geometry = {
         val pose = frame()
-        val page = pose.page
-        val press = lensPressure.value.coerceIn(0f, 1f)
-        val moving = if (travel == null) {
-            sin((page - floor(page)) * PI).toFloat().coerceIn(0f, 1f)
-        } else {
-            (abs(pose.speed) / 8f).coerceIn(0f, 1f)
-        }
-        val stretch = if (pose.followingTouch) maxOf(moving, 0.34f) else moving
-        val energy = maxOf(stretch, press * 0.63f)
-        val proximity = pose.destination?.let { 1f - (abs(it - pose.page) / 0.58f).coerceIn(0f, 1f) } ?: 0f
-        val landing = proximity * proximity * (3f - 2f * proximity)
-        val lag = (page - pose.trailingPage).coerceIn(-0.56f, 0.56f)
-        val extension = (lag * pose.direction * 0.55f).coerceIn(-0.11f, 0.29f)
-        val pageStretch = if (travel == null) 0.13f * moving else extension
-        val touchStretch = if (pose.followingTouch) 0.07f * press else 0f
-        val width = ((1.045f + pageStretch + touchStretch - 0.23f * landing * moving
-            - 0.048f * press) / labels.size).coerceAtMost(1f)
+        val heightLift = lift.value.coerceIn(0f, 1f)
+        val width = ((1f / labels.size + 0.046f * heightLift) * (1f + pose.stretch * heightLift))
+            .coerceAtMost(1f)
+        // The soft overhang lets the raised glass clear the ends of the dock.
+        val visibleInset = (width / 2f - 0.052f * heightLift).coerceAtLeast(0f)
         LensGeometry(
-            center = ((page + 0.5f - lag * 0.28f) / labels.size).coerceIn(width / 2f, 1f - width / 2f),
+            center = ((pose.page + 0.5f) / labels.size).coerceIn(visibleInset, 1f - visibleInset),
             width = width,
-            height = 0.97f - 0.12f * stretch + 0.02f * press,
-            energy = energy,
+            height = (0.90f + 0.26f * heightLift) / (1f + 0.54f * pose.stretch * heightLift),
+            lift = heightLift,
         )
     }
     val pageScrolling by rememberUpdatedState(isPageScrolling)
-    val settleLens: (Int, LensTravel) -> Unit = { target, from ->
-        settleJob?.cancel()
-        // Own the lens transition. The pager can skip intermediate pages on a long jump.
-        val direction = (target - from.page).compareTo(0f).toFloat()
-        var pose = from.copy(followingTouch = false, destination = target, direction = direction)
-        travel = pose
-        settleJob = animation.launch {
-            coroutineScope {
-                launch {
-                    Animatable(from.page).animateTo(
-                        target.toFloat(),
-                        spring(dampingRatio = 0.87f, stiffness = 265f, visibilityThreshold = 0.003f),
-                        initialVelocity = from.speed.coerceIn(-8f, 8f),
-                    ) {
-                        pose = pose.copy(page = value, speed = velocity)
-                        travel = pose
-                    }
-                }
-                Animatable(from.trailingPage).animateTo(
-                    target.toFloat(),
-                    spring(dampingRatio = 0.70f, stiffness = 153f, visibilityThreshold = 0.003f),
-                ) {
-                    pose = pose.copy(trailingPage = value)
-                    travel = pose
-                }
+    val moveLens: (Float, Boolean) -> Unit = { target, finish ->
+        val from = frame()
+        travelJob?.cancel()
+        followJob?.cancel()
+        raised = true
+        travel = from
+        travelJob = animation.launch {
+            val stiffness = 285f
+            val damping = 0.78f
+            var pose = from
+            Animatable(from.page).animateTo(
+                target,
+                spring(dampingRatio = damping, stiffness = stiffness, visibilityThreshold = 0.006f),
+                initialVelocity = from.speed.coerceIn(-18f, 18f),
+            ) {
+                pose = pose.step(value, velocity, target, stiffness, damping)
+                travel = pose
             }
-            snapshotFlow { pageScrolling?.invoke() == true }.first { !it }
-            travel = null
+            travel = LensTravel(target)
+            if (finish) {
+                // Quick taps still show the full lift. Keep control of the pose until the pager catches up.
+                snapshotFlow { lift.value >= 0.96f && pageScrolling?.invoke() != true }.first { it }
+                raised = false
+                snapshotFlow { lift.value <= 0.02f }.first { it }
+                travel = null
+            }
+        }
+    }
+    val followFinger: (Float) -> Unit = { target ->
+        dragTarget = target
+        if (followJob?.isActive != true) {
+            val from = frame()
+            travelJob?.cancel()
+            followJob = animation.launch {
+                val stiffness = 930f
+                val damping = 0.88f
+                val solver = FloatSpringSpec(damping, stiffness, 0.003f)
+                val scale = coroutineContext[MotionDurationScale]?.scaleFactor ?: 1f
+                var pose = from
+                var lastFrame = withFrameNanos { it }
+                // Keep one spring alive across pointer events so each frame carries position and velocity forward.
+                while (scale > 0f && (abs(pose.page - dragTarget) > 0.004f || abs(pose.speed) > 0.04f)) {
+                    val now = withFrameNanos { it }
+                    val elapsed = ((now - lastFrame).coerceAtMost(50_000_000L) / scale).toLong()
+                    val next = dragTarget
+                    val position = solver.getValueFromNanos(elapsed, pose.page, next, pose.speed)
+                    val velocity = solver.getVelocityFromNanos(elapsed, pose.page, next, pose.speed)
+                    pose = pose.step(position, velocity, next, stiffness, damping)
+                    travel = pose
+                    lastFrame = now
+                }
+                travel = LensTravel(dragTarget)
+            }
         }
     }
     LaunchedEffect(pageDragging) {
         if (pageDragging && !held) {
-            settleJob?.cancel()
+            travelJob?.cancel()
+            followJob?.cancel()
+            raised = false
             travel = null
         }
     }
-    val currentFrame by rememberUpdatedState(frame)
-    val currentGeometry by rememberUpdatedState(geometry)
-    val settle by rememberUpdatedState(settleLens)
+    val move by rememberUpdatedState(moveLens)
+    val follow by rememberUpdatedState(followFinger)
     val currentTab by rememberUpdatedState(selected)
+    val selectTab by rememberUpdatedState(onTabSelected)
     val dropTab by rememberUpdatedState(onTabDropped)
     val selectedTint = if (dark) lerp(colors.primary, Color.White, 0.15f) else colors.primary
 
@@ -245,14 +266,11 @@ internal fun GlassTabBar(
                         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         val trackWidth = size.width.toFloat()
                         if (trackWidth <= 0f) return@awaitEachGesture
-                        val start = currentFrame().page.coerceIn(0f, labels.lastIndex.toFloat())
-                        val logicalX = if (rtl) trackWidth - down.position.x else down.position.x
-                        val lens = currentGeometry()
-                        if (abs(logicalX / trackWidth - lens.center) > lens.width * 0.5f) return@awaitEachGesture
-
-                        val pendingSettle = settleJob?.isActive == true
-                        settleJob?.cancel()
+                        val tabsPerPixel = labels.size / trackWidth
+                        fun pageAt(x: Float): Float = (if (rtl) trackWidth - x else x) * tabsPerPixel - 0.5f
+                        val pressedTab = floor(pageAt(down.position.x) + 0.5f).toInt().coerceIn(labels.indices)
                         held = true
+                        move(pressedTab.toFloat(), false)
                         var dragging = false
                         var destination: Int? = null
                         val velocity = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
@@ -262,38 +280,32 @@ internal fun GlassTabBar(
                                 val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
                                 if (pointer.isConsumed || event.changes.any { it.id != down.id && it.pressed }) break
                                 val delta = pointer.position - down.position
-                                val tabsPerPixel = (if (rtl) -1f else 1f) * labels.size / trackWidth
-                                val shift = delta.x * tabsPerPixel
-                                val preview = (start + shift).coerceIn(0f, labels.lastIndex.toFloat())
+                                val finger = pageAt(pointer.position.x)
                                 velocity.addPosition(pointer.uptimeMillis, pointer.position)
                                 if (!pointer.pressed) {
-                                    if (dragging) {
-                                        pointer.consume()
-                                        val speed = velocity.calculateVelocity().x * tabsPerPixel
-                                        travel = travel?.copy(page = preview, speed = speed)
-                                        destination = preview.roundToInt()
-                                    }
+                                    val speed = velocity.calculateVelocity().x * tabsPerPixel * (if (rtl) -1 else 1)
+                                    val projection = (speed * 0.085f).coerceIn(-0.88f, 0.88f)
+                                    destination = if (dragging) (finger + projection).roundToInt().coerceIn(labels.indices)
+                                        else pressedTab
+                                    pointer.consume()
                                     break
                                 }
                                 if (!dragging && abs(delta.y) > viewConfiguration.touchSlop &&
                                     abs(delta.y) >= abs(delta.x)) break
                                 if (dragging || abs(delta.x) > viewConfiguration.touchSlop) {
                                     dragging = true
-                                    val speed = velocity.calculateVelocity().x * tabsPerPixel
-                                    val lag = (speed / 14f).coerceIn(-0.46f, 0.46f)
-                                    travel = LensTravel(preview, preview - lag, speed, followingTouch = true,
-                                        direction = speed.compareTo(0f).toFloat())
+                                    val end = finger.coerceIn(0f, labels.lastIndex.toFloat())
+                                    val beyond = finger - end
+                                    follow(end + beyond / (1f + abs(beyond) * 5f))
                                     pointer.consume()
                                 }
                             }
                         } finally {
                             held = false
-                            val preview = travel
-                            if ((dragging || pendingSettle) && preview != null) {
-                                val target = destination ?: currentTab
-                                if (destination != null && target != currentTab) dropTab(target)
-                                // Cancelled drags return directly instead of carrying the fling forward.
-                                settle(target, if (destination == null) preview.copy(speed = 0f) else preview)
+                            val target = destination ?: currentTab
+                            move(target.toFloat(), true)
+                            if (destination != null && (target != currentTab || pageScrolling?.invoke() == true)) {
+                                if (dragging) dropTab(target) else selectTab(target)
                             }
                         }
                     }
@@ -301,8 +313,12 @@ internal fun GlassTabBar(
             ) {
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
                     Box(Modifier.clip(railShape)) {
-                        lensBackdrop(Modifier.matchParentSize().graphicsLayer { alpha = 0.83f + 0.16f * geometry().energy })
-                        Box(Modifier.matchParentSize().lensSurface(dark) { geometry().energy })
+                        val platter = lerp(colors.surfaceVariant, colors.primary, if (dark) 0.11f else 0.17f)
+                        Box(Modifier.matchParentSize().drawBehind {
+                            drawRect(platter, alpha = 0.90f * (1f - geometry().lift))
+                        })
+                        lensBackdrop(Modifier.matchParentSize().graphicsLayer { alpha = geometry().lift }) { geometry().lift }
+                        Box(Modifier.matchParentSize().lensSheen(dark) { geometry().lift })
                     }
                 }
                 Row(
@@ -313,7 +329,7 @@ internal fun GlassTabBar(
                             center = { geometry().center.let { if (rtl) 1f - it else it } },
                             width = { geometry().width },
                             height = { geometry().height },
-                            intensity = { geometry().energy },
+                            lift = { geometry().lift },
                         ),
                 ) {
                     labels.forEachIndexed { index, label ->
@@ -334,8 +350,8 @@ internal fun GlassTabBar(
                                     indication = ripple(color = colors.primary),
                                     role = Role.Tab,
                                     onClick = {
-                                        settleLens(index, frame())
-                                        onTabSelected(index)
+                                        moveLens(index.toFloat(), true)
+                                        if (index != selected || isPageScrolling?.invoke() == true) onTabSelected(index)
                                     },
                                 )
                                 .padding(horizontal = 3.dp, vertical = 3.dp),
@@ -356,7 +372,7 @@ internal fun GlassTabBar(
                     }
                 }
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
-                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark) { geometry().energy })
+                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark) { geometry().lift })
                 }
             }
         }
@@ -381,135 +397,34 @@ private fun GlassLensPlacement(
     }
 }
 
-private fun Modifier.lensSurface(dark: Boolean, energy: () -> Float) = drawWithCache {
-    val tint = if (dark) Color(0xFF121C20) else Color(0xFFEAF2F3)
+private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache {
     val sheen = Brush.verticalGradient(
-        0.00f to Color(0xFF121820).copy(alpha = if (dark) 0.42f else 0.22f),
-        0.17f to Color.White.copy(alpha = if (dark) 0.09f else 0.23f),
-        0.34f to Color.Transparent,
-        0.68f to Color.Transparent,
-        0.88f to Color(0xFF202C33).copy(alpha = if (dark) 0.14f else 0.09f),
-        1.00f to Color(0xFF0D151D).copy(alpha = if (dark) 0.32f else 0.19f),
+        0f to Color.White.copy(alpha = if (dark) 0.19f else 0.48f),
+        0.26f to Color.White.copy(alpha = if (dark) 0.045f else 0.12f),
+        0.55f to Color.Transparent,
+        1f to Color.White.copy(alpha = if (dark) 0.09f else 0.21f),
     )
     onDrawBehind {
-        val motion = energy()
-        drawRect(tint, alpha = (if (dark) 0.101f else 0.15f) - 0.043f * motion)
-        drawRect(sheen, alpha = 0.73f + 0.27f * motion)
+        val raised = lift()
+        if (raised > 0.01f) drawRect(sheen, alpha = raised)
     }
 }
 
-private fun Modifier.lensRim(dark: Boolean, energy: () -> Float) = drawWithCache {
-    val white = Color.White
-    val cyan = Color(0xFF84ECF4)
-    val violet = Color(0xFF9B91E7)
-    val mint = Color(0xFF8EE6C5)
-    val amber = Color(0xFFECCC93)
-    val strokeWidth = 0.70.dp.toPx()
-    val inset = strokeWidth / 2
-    val edgeSize = Size((size.width - strokeWidth).coerceAtLeast(0f), (size.height - strokeWidth).coerceAtLeast(0f))
-    val edgeRadius = CornerRadius(edgeSize.minDimension / 2)
-    val rim = Brush.sweepGradient(
-        0.00f to white.copy(alpha = 0.19f),
-        0.12f to violet.copy(alpha = 0.45f),
-        0.21f to cyan.copy(alpha = 0.85f),
-        0.26f to mint.copy(alpha = 0.50f),
-        0.38f to white.copy(alpha = 0.24f),
-        0.50f to white.copy(alpha = 0.17f),
-        0.61f to amber.copy(alpha = 0.37f),
-        0.68f to violet.copy(alpha = 0.66f),
-        0.74f to cyan.copy(alpha = 0.78f),
-        0.80f to white.copy(alpha = if (dark) 0.92f else 0.99f),
-        0.88f to mint.copy(alpha = 0.50f),
-        1.00f to white.copy(alpha = 0.19f),
-        center = Offset(size.width / 2, size.height / 2),
-    )
-    val glint = Path().apply {
-        moveTo(size.width * 0.13f, size.height * 0.24f)
-        cubicTo(
-            size.width * 0.24f, size.height * 0.047f,
-            size.width * 0.72f, size.height * 0.035f,
-            size.width * 0.86f, size.height * 0.23f,
-        )
-    }
-    val reflected = Path().apply {
-        moveTo(size.width * 0.16f, size.height * 0.78f)
-        cubicTo(
-            size.width * 0.28f, size.height * 0.96f,
-            size.width * 0.74f, size.height * 0.955f,
-            size.width * 0.87f, size.height * 0.77f,
-        )
-    }
-    val topLight = Brush.horizontalGradient(
-        0.10f to Color.Transparent,
-        0.24f to violet.copy(alpha = 0.51f),
-        0.39f to cyan.copy(alpha = 0.72f),
-        0.54f to white.copy(alpha = 0.93f),
-        0.73f to mint.copy(alpha = 0.58f),
-        0.90f to Color.Transparent,
-    )
-    val warmFringe = Brush.horizontalGradient(
-        0.10f to Color.Transparent,
-        0.24f to Color(0xFFE8A2C0).copy(alpha = 0.66f),
-        0.36f to amber.copy(alpha = 0.54f),
-        0.56f to Color.Transparent,
-    )
-    val coolFringe = Brush.horizontalGradient(
-        0.36f to Color.Transparent,
-        0.57f to mint.copy(alpha = 0.54f),
-        0.73f to cyan.copy(alpha = 0.71f),
-        0.90f to Color.Transparent,
-    )
-    val bottomLight = Brush.horizontalGradient(
-        0.10f to Color.Transparent,
-        0.30f to cyan.copy(alpha = 0.70f),
-        0.52f to white.copy(alpha = 0.64f),
-        0.77f to violet.copy(alpha = 0.72f),
-        0.92f to Color.Transparent,
-    )
-    val bevel = Brush.verticalGradient(
-        0f to white.copy(alpha = if (dark) 0.30f else 0.49f),
-        0.27f to Color.Transparent,
-        0.65f to Color.Black.copy(alpha = if (dark) 0.31f else 0.16f),
-        1f to Color.Black.copy(alpha = if (dark) 0.48f else 0.22f),
-    )
-    val innerShadow = Brush.horizontalGradient(
-        0.09f to Color.Transparent,
-        0.27f to Color(0xFF070B12).copy(alpha = if (dark) 0.71f else 0.37f),
-        0.54f to Color(0xFF060813).copy(alpha = if (dark) 0.82f else 0.43f),
-        0.73f to Color(0xFF070B12).copy(alpha = if (dark) 0.70f else 0.32f),
-        0.91f to Color.Transparent,
+private fun Modifier.lensRim(dark: Boolean, lift: () -> Float) = drawWithCache {
+    val width = 0.9.dp.toPx()
+    val inset = width / 2f
+    val inner = Size((size.width - width).coerceAtLeast(0f), (size.height - width).coerceAtLeast(0f))
+    val edge = Brush.verticalGradient(
+        0f to Color.White.copy(alpha = if (dark) 0.56f else 0.78f),
+        0.34f to Color.White.copy(alpha = if (dark) 0.15f else 0.31f),
+        0.66f to Color.White.copy(alpha = if (dark) 0.07f else 0.16f),
+        1f to Color(0xFFD8F6F4).copy(alpha = if (dark) 0.42f else 0.63f),
     )
     onDrawBehind {
-        val motion = energy()
-        val strength = 0.50f + 0.50f * motion
-        val fringeStrength = 0.64f + 0.36f * motion
-        drawRoundRect(
-            brush = bevel,
-            topLeft = Offset(inset, inset),
-            size = edgeSize,
-            cornerRadius = edgeRadius,
-            style = Stroke(1.85.dp.toPx()),
-            alpha = strength * 0.73f,
-        )
-        drawRoundRect(
-            brush = rim,
-            topLeft = Offset(inset, inset),
-            size = edgeSize,
-            cornerRadius = edgeRadius,
-            style = Stroke(strokeWidth),
-            alpha = strength * 0.76f,
-        )
-        val lip = Stroke(3.2.dp.toPx(), cap = StrokeCap.Round)
-        val colorLine = Stroke(0.85.dp.toPx(), cap = StrokeCap.Round)
-        translate(top = 1.2.dp.toPx()) {
-            drawPath(glint, innerShadow, alpha = 0.77f + 0.19f * motion, style = lip)
-            drawPath(glint, warmFringe, alpha = fringeStrength, style = colorLine)
+        val raised = lift()
+        if (raised > 0.01f) {
+            drawRoundRect(edge, Offset(inset, inset), inner, CornerRadius(inner.minDimension / 2f),
+                style = Stroke(width), alpha = raised)
         }
-        translate(top = -1.1.dp.toPx()) {
-            drawPath(reflected, innerShadow, alpha = 0.67f + 0.26f * motion, style = lip)
-            drawPath(reflected, coolFringe, alpha = fringeStrength, style = colorLine)
-        }
-        drawPath(glint, topLight, alpha = strength, style = Stroke(0.85.dp.toPx(), cap = StrokeCap.Round))
-        drawPath(reflected, bottomLight, alpha = strength, style = Stroke(1.05.dp.toPx(), cap = StrokeCap.Round))
     }
 }

@@ -5,8 +5,11 @@ import org.junit.Test
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class HandshakeAndIdleTest {
     private val secret = "31".repeat(16)
@@ -78,6 +81,9 @@ class HandshakeAndIdleTest {
 
     @Test fun websocketIdleKeepaliveHasSixByteWireBoundPerThirtySeconds() {
         val received = AtomicInteger()
+        val clock = AtomicLong()
+        val pongs = LinkedBlockingQueue<Unit>()
+        val testThread = Thread.currentThread()
         LocalServer { socket ->
             serveUpgrade(socket)
             repeat(60) {
@@ -85,21 +91,59 @@ class HandshakeAndIdleTest {
                 assertEquals(9, ping.first); assertEquals(0, ping.second.size)
                 // Empty masked RFC6455 control frame: two header bytes and four mask bytes.
                 received.addAndGet(6)
+                socket.getOutputStream().apply { write(wsFrame(10, ByteArray(0))); flush() }
             }
+            socket.shutdownOutput()
             assertEquals(-1, socket.getInputStream().read())
         }.use { server ->
             SessionIo().use { io ->
-                WebSocketTransport.upgrade(io.track(Socket("127.0.0.1", server.port)), "localhost", io).use { transport ->
-                    val start = System.nanoTime()
-                    assertFalse(transport.claimKeepAlive(start + TimeUnit.SECONDS.toNanos(29)))
+                val socket = io.track(Socket("127.0.0.1", server.port))
+                val now = { clock.get().also { if (Thread.currentThread() !== testThread) pongs.offer(Unit) } }
+                WebSocketTransport.upgrade(socket, "localhost", io, keepAliveClock = now).use { transport ->
+                    val reader = FutureTask<ByteArray?> { transport.receive() }
+                    Thread(reader).apply { isDaemon = true; start() }
+                    assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(29)))
                     repeat(60) { index ->
-                        val tick = start + TimeUnit.SECONDS.toNanos((index + 1L) * 30)
+                        val tick = TimeUnit.SECONDS.toNanos((index + 1L) * 30)
+                        clock.set(tick)
                         assertTrue(transport.claimKeepAlive(tick)); assertFalse(transport.claimKeepAlive(tick))
                         transport.keepAlive()
+                        assertNotNull(pongs.poll(2, TimeUnit.SECONDS))
                     }
+                    assertNull(reader.get(2, TimeUnit.SECONDS))
                 }
             }
             server.assertSuccess(); assertEquals(360, received.get())
+        }
+    }
+
+    @Test fun websocketSilentPeerExpiresEvenWhenOutboundWritesAreActive() {
+        val clock = AtomicLong()
+        LocalServer { socket ->
+            serveUpgrade(socket)
+            val data = readClientWs(socket)
+            assertEquals(2, data.first)
+            assertArrayEquals(byteArrayOf(42), data.second)
+            val ping = readClientWs(socket)
+            assertEquals(9, ping.first)
+            assertArrayEquals(ByteArray(0), ping.second)
+            assertEquals(-1, socket.getInputStream().read())
+        }.use { server ->
+            SessionIo().use { io ->
+                val socket = io.track(Socket("127.0.0.1", server.port))
+                WebSocketTransport.upgrade(socket, "localhost", io, keepAliveClock = clock::get).use { transport ->
+                    clock.set(TimeUnit.SECONDS.toNanos(29))
+                    transport.send(byteArrayOf(42))
+                    clock.set(TimeUnit.SECONDS.toNanos(30))
+                    assertTrue(transport.claimKeepAlive(clock.get()))
+                    transport.keepAlive()
+                    assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(44)))
+                    assertFalse(socket.isClosed)
+                    assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(45)))
+                    assertTrue(socket.isClosed)
+                }
+            }
+            server.assertSuccess()
         }
     }
 

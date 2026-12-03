@@ -27,6 +27,7 @@ internal class DirectRoutePlanner(
     private val setupTimeoutMillis: Long = 8_000,
     private val useRelays: Boolean = true,
     private val hedgeMillis: Long = 150,
+    private val setupNowNanos: () -> Long = System::nanoTime,
     private val onAttemptFailure: (DirectRoute, EngineStage?) -> Unit = { _, _ -> },
 ) : AutoCloseable {
     private val connectRoute = connector ?: { route: DirectRoute, io: SessionIo ->
@@ -57,7 +58,7 @@ internal class DirectRoutePlanner(
         val (generation, routes) = synchronized(this) { networkGeneration to plan(handshake).take(4) }
         val completed = ArrayBlockingQueue<FutureTask<Attempt>>(4)
         val attempts = mutableListOf<Attempt>()
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(setupTimeoutMillis)
+        val deadline = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(setupTimeoutMillis)
         var next = 0; var running = 0; var nextLaunch = 0L
         var selected: Attempt? = null
         var setupTimedOut = false
@@ -74,9 +75,9 @@ internal class DirectRoutePlanner(
         try {
             while (true) {
                 if (io.closed) { setupTimedOut = io.timedOut; throw java.io.EOFException() }
-                val remaining = deadline - System.nanoTime()
+                val remaining = deadline - setupNowNanos()
                 if (remaining <= 0) { setupTimedOut = true; throw java.net.SocketTimeoutException() }
-                if (next < routes.size && (running == 0 || System.nanoTime() >= nextLaunch)) {
+                if (next < routes.size && (running == 0 || setupNowNanos() >= nextLaunch)) {
                     val attempt = Attempt(routes[next++], io.child())
                     attempt.task = object : FutureTask<Attempt>(Callable {
                         try {
@@ -90,15 +91,19 @@ internal class DirectRoutePlanner(
                     attempts += attempt
                     try { executor.execute(attempt.task); running++ }
                     catch (failure: java.util.concurrent.RejectedExecutionException) { attempt.io.close(); last = failure }
-                    nextLaunch = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(hedgeMillis)
+                    nextLaunch = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(hedgeMillis)
                 }
                 if (running == 0 && next == routes.size) throw last
-                val untilHedge = if (next < routes.size) (nextLaunch - System.nanoTime()).coerceAtLeast(1) else remaining
+                val untilHedge = if (next < routes.size) (nextLaunch - setupNowNanos()).coerceAtLeast(1) else remaining
                 val task = completed.poll(minOf(remaining, untilHedge, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS) ?: continue
                 running--
                 try {
                     val result = task.get()
                     if (io.closed || result.io.closed) throw java.io.EOFException()
+                    if (deadline - setupNowNanos() <= 0) {
+                        setupTimedOut = true
+                        throw java.net.SocketTimeoutException()
+                    }
                     result.io.activateTransfer(); selected = result
                     return@operation RoutedTransport(result.transport.get()!!, result.route, this, generation)
                 } catch (failure: java.util.concurrent.ExecutionException) {

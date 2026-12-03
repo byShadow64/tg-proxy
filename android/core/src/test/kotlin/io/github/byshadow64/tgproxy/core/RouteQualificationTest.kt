@@ -4,6 +4,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class RouteQualificationTest {
     private val media = ClientHandshake(2, true, TransportProtocol.PADDED_INTERMEDIATE, ByteArray(48))
@@ -119,6 +121,29 @@ class RouteQualificationTest {
                         assertTrue(planner.plan(media).isEmpty())
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun routeCompletedByTheWorkerAtTheDeadlineDoesNotBecomeTheWinner() {
+        val setupClock = AtomicLong(0)
+        val transportClosed = AtomicBoolean()
+        val transport = object : BinaryTransport {
+            override fun send(bytes: ByteArray) = error("Timed-out route must never receive client data")
+            override fun receive(): ByteArray? = null
+            override fun close() { transportClosed.set(true) }
+        }
+        DirectRoutePlanner(
+            connector = { _, _ ->
+                setupClock.set(TimeUnit.SECONDS.toNanos(8))
+                transport
+            },
+            useRelays = false,
+            setupNowNanos = setupClock::get,
+        ).use { planner ->
+            SessionIo().use { io ->
+                assertThrows(java.net.SocketTimeoutException::class.java) { planner.connect(media, io) }
+                await(transportClosed::get)
             }
         }
     }

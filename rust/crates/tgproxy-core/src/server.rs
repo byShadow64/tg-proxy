@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::admission::{Admission, Permit};
@@ -29,6 +29,7 @@ use crate::websocket::{WebSocketKind, WebSocketRoute};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIENTS: usize = 256;
 const MAX_CLIENTS_PER_ADDRESS: usize = 64;
 pub(crate) const COPY_BUFFER_SIZE: usize = 64 * 1024;
@@ -400,6 +401,14 @@ impl ProxyServer {
                 accepted = self.listener.accept() => {
                     let (client, peer) = match accepted {
                         Ok(accepted) => accepted,
+                        // An interrupted accept or a peer departing during accept
+                        // does not invalidate the listening socket.
+                        Err(error) if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) => continue,
                         Err(error) => break Err(error),
                     };
                     self.stats.accepted.fetch_add(1, Relaxed);
@@ -639,10 +648,26 @@ async fn forward(
         let payload = &mut buffer[..received];
         decode.apply_keystream(payload);
         encode.apply_keystream(payload);
-        destination.write_all(payload).await?;
-        destination.flush().await?;
+        write_relay_chunk(&mut destination, payload).await?;
         counter.fetch_add(received as u64, Relaxed);
     }
+}
+
+pub(crate) async fn write_relay_chunk(
+    destination: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+) -> io::Result<()> {
+    let deadline = Instant::now() + RELAY_WRITE_TIMEOUT;
+    let result = timeout_at(deadline, async {
+        destination.write_all(payload).await?;
+        destination.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    result
 }
 
 #[cfg(test)]

@@ -4,6 +4,17 @@ use crate::obfuscated::fixtures::{client_init, relay_peer};
 const SECRET: [u8; 16] = [0x5a; 16];
 const TEST_LIMIT: Duration = Duration::from_secs(3);
 
+#[tokio::test(start_paused = true)]
+async fn relay_write_releases_when_a_peer_stops_reading() {
+    let (mut writer, _slow_peer) = tokio::io::duplex(1);
+    let started = tokio::time::Instant::now();
+    let error = write_relay_chunk(&mut writer, b"local relay data")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), RELAY_WRITE_TIMEOUT);
+}
+
 async fn fixture(
     policy: impl Fn(SocketAddr, SocketAddr) -> bool + Send + Sync + 'static,
 ) -> (

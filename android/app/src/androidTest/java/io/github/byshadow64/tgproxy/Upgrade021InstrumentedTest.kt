@@ -20,6 +20,10 @@ class Upgrade021InstrumentedTest {
     private data class Baseline(val id: String, val code: Long, val name: String, val nextName: String, val sha256: String)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("upgrade031Phase") -> Baseline(
+            "upgrade031", 22L, "0.1.20-dev", "0.1.21-dev",
+            "fcc7e6b676644b696bb66b47056a4651ebac5ae3ff091278ce8696861d980d8e",
+        )
         args.containsKey("upgrade030Phase") -> Baseline(
             "upgrade030", 21L, "0.1.19-dev", "0.1.20-dev",
             "1f87a611d6e45c01bab80651a73a5825125acd927d3cb61e840f8d44cf4538cd",

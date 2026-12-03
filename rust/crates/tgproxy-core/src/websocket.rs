@@ -59,6 +59,7 @@ const MAX_DNS_ADDRESSES: usize = 8;
 const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const KEEPALIVE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum WebSocketKind {
@@ -468,9 +469,24 @@ fn preferred_addresses(source: impl Iterator<Item = SocketAddr>) -> Vec<SocketAd
             addresses.push(candidate);
         }
     }
-    addresses.sort_by_key(SocketAddr::is_ipv6);
-    addresses.truncate(MAX_DNS_ADDRESSES);
-    addresses
+    // Keep an IPv4 lead without spending the entire setup deadline on that
+    // family before an IPv6 address has a chance.
+    let (ipv4, ipv6): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|address| address.ip().to_canonical().is_ipv4());
+    let mut ipv4 = ipv4.into_iter();
+    let mut ipv6 = ipv6.into_iter();
+    let mut ordered = Vec::with_capacity(MAX_DNS_ADDRESSES);
+    for index in 0..MAX_DNS_ADDRESSES {
+        let next = if index % 2 == 0 {
+            ipv4.next().or_else(|| ipv6.next())
+        } else {
+            ipv6.next().or_else(|| ipv4.next())
+        };
+        let Some(address) = next else { break };
+        ordered.push(address);
+    }
+    ordered
 }
 
 async fn connect_resolved(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
@@ -600,6 +616,30 @@ async fn write_boundary(
     }
 }
 
+async fn peer_liveness<F: Future<Output = io::Result<()>>>(
+    mut inbound: watch::Receiver<Instant>,
+    mut send_ping: impl FnMut() -> F,
+) -> io::Result<()> {
+    loop {
+        let last_read = *inbound.borrow_and_update();
+        sleep_until(last_read + KEEPALIVE_INTERVAL).await;
+        if *inbound.borrow() > last_read {
+            continue;
+        }
+        send_ping().await?;
+        // A successful local write alone says nothing about the peer. Allow
+        // a Pong or other valid incoming progress to satisfy the probe.
+        let deadline = Instant::now() + KEEPALIVE_REPLY_TIMEOUT;
+        let received_at = *timeout_at(deadline, inbound.wait_for(|at| *at > last_read))
+            .await
+            .map_err(timed_out)?
+            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        if received_at >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+}
+
 enum UpstreamWriter<'a> {
     Desktop(SplitSink<&'a mut Socket, Message>),
     Android(WriteHalf<&'a mut Wire>),
@@ -674,12 +714,7 @@ async fn transfer(
     let (mut client_source, mut client_destination) = tokio::io::split(client);
     let android = feedback.is_some();
     let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
-    let activity = Mutex::new(Instant::now());
-    let mark_activity = || {
-        if android {
-            *activity.lock().expect("WebSocket activity") = Instant::now();
-        }
-    };
+    let (inbound, received) = watch::channel(Instant::now());
     let mut socket = Some(socket);
     let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
     let (result, upstream_ended) = {
@@ -708,7 +743,6 @@ async fn transfer(
                 to_relay.lock().await.binary(packet).await
             })
             .await?;
-            mark_activity();
             stats.add_upload(written);
             Ok::<_, io::Error>(())
         };
@@ -758,7 +792,9 @@ async fn transfer(
             };
             loop {
                 let message = from_relay.next(&mut input).await?;
-                mark_activity();
+                if android {
+                    inbound.send_replace(Instant::now());
+                }
                 let bytes: &[u8] = match message {
                     Receive::Streamed(data) => data,
                     Receive::Buffered(Message::Binary(ref data)) => data,
@@ -767,7 +803,6 @@ async fn transfer(
                             to_relay.lock().await.control(10, data).await
                         })
                         .await?;
-                        mark_activity();
                         continue;
                     }
                     Receive::Close(data) => {
@@ -823,19 +858,12 @@ async fn transfer(
             if !android {
                 return pending().await;
             }
-            loop {
-                let next_ping = *activity.lock().expect("WebSocket activity") + KEEPALIVE_INTERVAL;
-                sleep_until(next_ping).await;
-                let should_ping = Instant::now()
-                    >= *activity.lock().expect("WebSocket activity") + KEEPALIVE_INTERVAL;
-                if should_ping {
-                    write_boundary(true, async {
-                        to_relay.lock().await.control(9, Vec::new()).await
-                    })
-                    .await?;
-                    mark_activity();
-                }
-            }
+            peer_liveness(received, || {
+                write_boundary(true, async {
+                    to_relay.lock().await.control(9, Vec::new()).await
+                })
+            })
+            .await
         };
         tokio::select! {
             result = first_reply_deadline(android, replies) => (result, true),
@@ -1289,6 +1317,29 @@ mod tests {
                 "149.154.167.220:443".parse().unwrap(),
                 "[2606:4700::1]:443".parse().unwrap()
             ]
+        );
+    }
+
+    #[test]
+    fn dns_keeps_ipv6_near_the_front_of_a_long_ipv4_answer() {
+        let ipv4 = (50..60).map(|last| SocketAddr::from(([149, 154, 167, last], 443)));
+        let ipv6: [SocketAddr; 2] = [
+            "[2606:4700::1]:443".parse().unwrap(),
+            "[2606:4700::2]:443".parse().unwrap(),
+        ];
+        let ordered = preferred_addresses(ipv4.clone().chain(ipv6));
+
+        assert_eq!(ordered.len(), MAX_DNS_ADDRESSES);
+        assert_eq!(ordered[0], ipv4.clone().next().unwrap());
+        assert_eq!(ordered[1], ipv6[0]);
+        assert_eq!(ordered[3], ipv6[1]);
+        assert_eq!(
+            ordered
+                .into_iter()
+                .filter(SocketAddr::is_ipv4)
+                .collect::<Vec<_>>(),
+            ipv4.take(MAX_DNS_ADDRESSES - ipv6.len())
+                .collect::<Vec<_>>()
         );
     }
 }

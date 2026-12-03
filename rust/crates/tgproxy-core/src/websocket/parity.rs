@@ -201,6 +201,38 @@ async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_websocket_needs_peer_progress_after_each_probe() {
+    use std::cell::Cell;
+    use std::future::ready;
+
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    let (inbound, received) = watch::channel(Instant::now());
+    let probes = Cell::new(0);
+    let keepalive = peer_liveness(received, || {
+        probes.set(probes.get() + 1);
+        ready(Ok(()))
+    });
+    tokio::pin!(keepalive);
+
+    assert!(keepalive.as_mut().poll(&mut context).is_pending());
+    advance(KEEPALIVE_INTERVAL).await;
+    assert!(keepalive.as_mut().poll(&mut context).is_pending());
+    assert_eq!(probes.get(), 1);
+
+    // A healthy idle peer keeps the session open by responding to the probe.
+    advance(KEEPALIVE_REPLY_TIMEOUT / 2).await;
+    inbound.send_replace(Instant::now());
+    assert!(keepalive.as_mut().poll(&mut context).is_pending());
+    advance(KEEPALIVE_INTERVAL).await;
+    assert!(keepalive.as_mut().poll(&mut context).is_pending());
+    assert_eq!(probes.get(), 2);
+
+    // The local send succeeded again, but the peer stopped answering.
+    advance(KEEPALIVE_REPLY_TIMEOUT).await;
+    assert_eq!(keepalive.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
 async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_change() {
     let routes = [
         Destination::dns(
