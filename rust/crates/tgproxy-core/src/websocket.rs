@@ -44,6 +44,7 @@ use crate::packets::Packets;
 use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
 
 mod android;
+mod media;
 #[cfg(test)]
 mod parity;
 
@@ -127,6 +128,7 @@ pub(crate) struct OpenWebSocket {
 struct RouteHealth {
     cooldowns: HashMap<Destination, Instant>,
     preferred: Option<Destination>,
+    media: media::Routes,
 }
 
 #[derive(Default)]
@@ -243,7 +245,9 @@ impl WebSocketRoute {
             .iter()
             .filter(|target| !health.cooldowns.contains_key(*target))
             .collect();
-        if let Some(preferred) = &health.preferred
+        if key.is_some_and(|dc| dc.media) {
+            health.media.order(&mut healthy, now);
+        } else if let Some(preferred) = &health.preferred
             && let Some(index) = healthy.iter().position(|target| *target == preferred)
         {
             healthy[..=index].rotate_right(1);
@@ -261,6 +265,7 @@ impl WebSocketRoute {
         health
             .cooldowns
             .insert(destination.clone(), Instant::now() + COOLDOWN);
+        health.media.forget(destination);
         if health.preferred.as_ref() == Some(destination) {
             health.preferred = None;
         }
@@ -273,7 +278,9 @@ impl WebSocketRoute {
         }
         let health = state.health.entry(Some(key)).or_default();
         health.cooldowns.remove(destination);
-        health.preferred = Some(destination.clone());
+        if !key.media {
+            health.preferred = Some(destination.clone());
+        }
     }
 
     pub(crate) async fn relay(
@@ -570,6 +577,20 @@ struct RouteFeedback<'a> {
     generation: u64,
 }
 
+impl RouteFeedback<'_> {
+    fn observe_media(&self, sample: media::Observation, now: Instant) {
+        let mut state = self.route.state.lock().expect("WebSocket route state");
+        if state.generation == self.generation {
+            state
+                .health
+                .entry(Some(self.key))
+                .or_default()
+                .media
+                .observe(self.destination, sample, now);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FirstReply {
     WaitingForRequest,
@@ -792,6 +813,9 @@ async fn transfer(
             }
         };
         let downlink = async {
+            let media_feedback = feedback.as_ref().filter(|feedback| feedback.key.media);
+            let mut media_transfer = media::MediaTransfer::default();
+            let mut first_media_request = None;
             let mut input = if android {
                 vec![0; COPY_BUFFER_SIZE]
             } else {
@@ -799,8 +823,9 @@ async fn transfer(
             };
             loop {
                 let message = from_relay.next(&mut input).await?;
-                if android {
-                    inbound.send_replace(Instant::now());
+                let received_at = android.then(Instant::now);
+                if let Some(received_at) = received_at {
+                    inbound.send_replace(received_at);
                 }
                 let mut owned;
                 let shared;
@@ -843,8 +868,9 @@ async fn transfer(
                     DownlinkData::Writable(bytes) => bytes.len(),
                     DownlinkData::Shared(bytes) => bytes.len(),
                 };
+                let first_reply = *reply.borrow();
                 if size != 0
-                    && matches!(*reply.borrow(), FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
+                    && matches!(first_reply, FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
                 {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
@@ -862,7 +888,25 @@ async fn transfer(
                     feedback
                         .route
                         .confirm(feedback.key, feedback.destination, feedback.generation);
+                    if media_feedback.is_some()
+                        && let FirstReply::WaitingForReply(deadline) = first_reply
+                    {
+                        first_media_request = Some(deadline - FIRST_REPLY_TIMEOUT);
+                    }
                 }
+                // Short reads may contain only an MTProto transport acknowledgement.
+                // Preserve the request time for the next chunk if it is still fresh.
+                let mut first_response = if size > 4 {
+                    first_media_request
+                        .take()
+                        .zip(received_at)
+                        .and_then(|(sent_at, received_at)| {
+                            received_at.checked_duration_since(sent_at)
+                        })
+                        .filter(|elapsed| *elapsed < FIRST_REPLY_TIMEOUT)
+                } else {
+                    None
+                };
                 // Shared desktop frames retain their original bytes. Allocate
                 // scratch only for this message and reuse it across its writes.
                 let mut scratch = Vec::new();
@@ -886,6 +930,19 @@ async fn transfer(
                     })
                     .await?;
                     stats.add_download(payload.len());
+                    if let Some(feedback) = media_feedback {
+                        let delivered_at = Instant::now();
+                        if let Some(elapsed) = first_response.take() {
+                            feedback.observe_media(
+                                media::Observation::FirstResponse(elapsed),
+                                delivered_at,
+                            );
+                        }
+                        if let Some(sample) = media_transfer.delivered(payload.len(), delivered_at)
+                        {
+                            feedback.observe_media(sample, delivered_at);
+                        }
+                    }
                 }
             }
         };
