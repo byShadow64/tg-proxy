@@ -1,5 +1,6 @@
 package io.github.byshadow64.tgproxy
 
+import io.github.byshadow64.tgproxy.core.UpdateFailureCode
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -59,5 +60,36 @@ class UpdatePolicyTest {
         val invalidated = installing.installationFailed(hasVerifiedApk = false)
         assertEquals(UpdatePhase.ERROR, invalidated.phase)
         assertEquals(R.string.update_install_error, invalidated.errorRes)
+    }
+
+    @Test fun networkLossKeepsVerifiedApkAndSignedOfferUsable() {
+        val checking = UpdateUiState(
+            phase = UpdatePhase.CHECKING, version = "0.1.23-dev",
+            notes = "Verified test offer", bytes = 4096, total = 4096, lastChecked = 100L,
+        )
+        val cached = checking.transferFailed(UpdateFailureCode.NETWORK, UpdatePhase.READY)
+        assertEquals(checking.copy(phase = UpdatePhase.READY, errorRes = R.string.update_network_error), cached)
+        assertFalse(cached.busy)
+        val partial = checking.copy(phase = UpdatePhase.DOWNLOADING, bytes = 1024)
+        assertEquals(
+            partial.copy(phase = UpdatePhase.AVAILABLE, bytes = 0, errorRes = R.string.update_network_error),
+            partial.transferFailed(UpdateFailureCode.TIMEOUT, UpdatePhase.AVAILABLE),
+        )
+        assertEquals(UpdatePhase.ERROR, checking.transferFailed(UpdateFailureCode.NETWORK).phase)
+    }
+
+    @Test fun verificationAndHttpFailuresKeepTheCachedActionsUnavailable() {
+        val checking = UpdateUiState(phase = UpdatePhase.CHECKING, bytes = 1024, total = 1024)
+        for (code in listOf(UpdateFailureCode.INVALID_METADATA, UpdateFailureCode.SIGNATURE,
+            UpdateFailureCode.HASH, UpdateFailureCode.SIZE, UpdateFailureCode.TLS, UpdateFailureCode.HTTP)
+        ) {
+            val failed = checking.transferFailed(code, UpdatePhase.READY)
+            assertEquals(code.name, UpdatePhase.ERROR, failed.phase)
+            assertEquals(0L, failed.bytes)
+            assertEquals(
+                if (code == UpdateFailureCode.HTTP) R.string.update_network_error else R.string.update_verification_error,
+                failed.errorRes,
+            )
+        }
     }
 }

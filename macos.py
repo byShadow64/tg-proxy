@@ -6,7 +6,6 @@ import subprocess
 import sys
 import threading
 import time
-import webbrowser
 from typing import Any, Callable, Optional
 
 try:
@@ -71,7 +70,6 @@ except ImportError:
     NSApplication = None
     NSApplicationActivationPolicyAccessory = None
 
-from proxy import get_link_host
 from ui.ctk_theme import (
     CONFIG_DIALOG_FRAME_PAD,
     CONFIG_DIALOG_SIZE,
@@ -99,6 +97,7 @@ from utils.tray_common import (
     acquire_lock,
     bootstrap,
     check_ipv6_warning,
+    connection_config,
     ensure_dirs,
     load_config,
     load_icon,
@@ -252,35 +251,35 @@ def _refresh_tray_menu() -> None:
 
 
 def _on_open_in_telegram(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+    url = tg_proxy_url(connection_config(_config))
     log.info("Opening proxy link in Telegram")
     try:
-        if subprocess.call(["open", url]) != 0:
-            raise OSError("open command failed")
-    except OSError:
-        try:
-            if not webbrowser.open(url):
-                raise OSError("webbrowser.open returned False")
-        except OSError:
-            try:
-                if pyperclip is not None:
-                    pyperclip.copy(url)
-                else:
-                    subprocess.run(["pbcopy"], input=url.encode(), check=True)
-                _show_info(t("dialog.open_tg_fail_clipboard", url=url))
-            except (OSError, subprocess.SubprocessError) as exc:
-                _show_error(t("dialog.copy_fail", error=exc))
+        subprocess.run(["open", url], check=True, timeout=5,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        if _copy_proxy_link(url):
+            _show_info(t("dialog.open_tg_fail_clipboard"))
+        else:
+            _show_error(t("dialog.open_tg_unavailable"))
 
 
-def _on_copy_link(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+def _copy_proxy_link(url: str) -> bool:
     try:
         if pyperclip is not None:
             pyperclip.copy(url)
         else:
-            subprocess.run(["pbcopy"], input=url.encode(), check=True)
-    except (OSError, subprocess.SubprocessError) as exc:
-        _show_error(t("dialog.copy_fail", error=exc))
+            subprocess.run(["pbcopy"], input=url.encode(), check=True, timeout=5,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        log.warning("Clipboard copy failed")
+        return False
+    return True
+
+
+def _on_copy_link(icon=None, item=None) -> None:
+    url = tg_proxy_url(connection_config(_config))
+    if not _copy_proxy_link(url):
+        _show_error(t("dialog.copy_fail"))
 
 
 def _on_restart(icon=None, item=None) -> None:
@@ -405,9 +404,10 @@ def _show_first_run() -> None:
         check_ipv6_warning(_show_info)
         return
 
-    host = _config.get("host", DEFAULT_CONFIG["host"])
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    secret = _config.get("secret", DEFAULT_CONFIG["secret"])
+    connection = connection_config(_config)
+    host = connection.get("host", DEFAULT_CONFIG["host"])
+    port = connection.get("port", DEFAULT_CONFIG["port"])
+    secret = connection.get("secret", DEFAULT_CONFIG["secret"])
     theme = ctk_theme_for_platform()
     width, height = FIRST_RUN_SIZE
     root = create_ctk_toplevel(
@@ -444,12 +444,10 @@ def _show_first_run() -> None:
 def _build_menu():
     if pystray is None:
         return None
-    host = _config.get("host", DEFAULT_CONFIG["host"])
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    link_host = get_link_host(host)
+
     return pystray.Menu(
         pystray.MenuItem(
-            t("tray.open_telegram", host=link_host, port=port),
+            t("dashboard.open_telegram"),
             _on_open_in_telegram,
             default=True,
         ),

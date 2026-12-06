@@ -20,6 +20,7 @@ import io.github.byshadow64.tgproxy.core.AndroidUpdateManifest
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.core.HttpsUpdateTransport
 import io.github.byshadow64.tgproxy.core.UpdateException
+import io.github.byshadow64.tgproxy.core.UpdateFailureCode
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +58,22 @@ internal fun UpdateUiState.installationFailed(hasVerifiedApk: Boolean) = copy(
     phase = if (hasVerifiedApk) UpdatePhase.READY else UpdatePhase.ERROR,
     errorRes = R.string.update_install_error,
 )
+
+private val UpdateFailureCode?.isTransientConnectionFailure: Boolean
+    get() = this == UpdateFailureCode.NETWORK || this == UpdateFailureCode.TIMEOUT
+
+private val UpdateUiState.hasCachedAction: Boolean
+    get() = phase == UpdatePhase.AVAILABLE || phase == UpdatePhase.READY
+
+internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase: UpdatePhase? = null): UpdateUiState {
+    val phase = if (code.isTransientConnectionFailure) cachedPhase ?: UpdatePhase.ERROR else UpdatePhase.ERROR
+    return copy(
+        phase = phase,
+        bytes = if (phase == UpdatePhase.READY) total else 0,
+        errorRes = if (code.isTransientConnectionFailure || code == UpdateFailureCode.HTTP)
+            R.string.update_network_error else R.string.update_verification_error,
+    )
+}
 
 /** Separate from the proxy profile/lifecycle. Only authenticated public update metadata is persisted. */
 object UpdateManager {
@@ -240,6 +257,7 @@ object UpdateManager {
     fun check(manual: Boolean = true, done: () -> Unit = {}, token: AtomicBoolean = AtomicBoolean(false)): Boolean {
         if (!initializedReady.isCompleted || !manual && (!state.value.automatic || !automaticCheckDue())) return false
         return launchTask(if (manual) "manual" else "automatic-check", done, token) { cancellation ->
+            var keepCachedAction = state.value.hasCachedAction
             mutable.update { it.copy(phase = UpdatePhase.CHECKING, errorRes = 0) }
             try {
                 kotlin.check(preferences.edit().putLong("attempted", System.currentTimeMillis()).commit())
@@ -264,6 +282,7 @@ object UpdateManager {
                     kotlin.check(temp.renameTo(metadata))
                     manifest = candidate
                     show(candidate, UpdatePhase.AVAILABLE)
+                    keepCachedAction = true
                     if (apk.isFile) {
                         try {
                             validateApk(apk, candidate, cancellation)
@@ -273,7 +292,7 @@ object UpdateManager {
                     } else if (canAutoDownload()) fetch(candidate, cancellation, automatic = true)
                     notifyAvailable()
                 }
-            } catch (error: Exception) { failure(error, cancellation) }
+            } catch (error: Exception) { failure(error, cancellation, keepCachedAction) }
         }
     }
 
@@ -281,8 +300,9 @@ object UpdateManager {
         if (!initializedReady.isCompleted) return
         val candidate = manifest ?: return
         launchTask("manual") { token ->
+            val keepCachedAction = state.value.hasCachedAction
             try { fetch(candidate, token, automatic = false); notifyAvailable() }
-            catch (error: Exception) { failure(error, token) }
+            catch (error: Exception) { failure(error, token, keepCachedAction) }
         }
     }
 
@@ -290,8 +310,9 @@ object UpdateManager {
         val candidate = manifest ?: return false
         if (!canAutoDownload()) return false
         return launchTask("automatic-download", done, token) { cancellation ->
+            val keepCachedAction = state.value.hasCachedAction
             try { fetch(candidate, cancellation, automatic = true); notifyAvailable() }
-            catch (error: Exception) { failure(error, cancellation) }
+            catch (error: Exception) { failure(error, cancellation, keepCachedAction) }
         }
     }
 
@@ -339,6 +360,12 @@ object UpdateManager {
         }
     }
 
+    private fun reverifyOffer(candidate: AndroidUpdateManifest): AndroidUpdateManifest =
+        AndroidUpdateProtocol.verify(candidate.encoded()).also {
+            require(it.versionCode > installedCode() && it.minSdk <= Build.VERSION.SDK_INT)
+            acceptVersion(it)
+        }
+
     private fun hasVerifiedApk(): Boolean {
         val candidate = manifest ?: return false
         return verifiedApkSha == candidate.sha256 && apk.isFile && apk.length() == candidate.size
@@ -351,7 +378,7 @@ object UpdateManager {
             bytes = if (phase == UpdatePhase.READY) candidate.size else 0, total = candidate.size, errorRes = 0) }
     }
 
-    private fun failure(error: Exception, token: AtomicBoolean) {
+    private fun failure(error: Exception, token: AtomicBoolean, keepCachedAction: Boolean = false) {
         if (token.get()) {
             mutable.update { it.copy(phase = when {
                 hasVerifiedApk() -> UpdatePhase.READY
@@ -360,9 +387,17 @@ object UpdateManager {
             }, bytes = 0, errorRes = 0) }
             return
         }
-        val id = if (error is UpdateException && error.code.name in setOf("NETWORK", "HTTP", "TIMEOUT"))
-            R.string.update_network_error else R.string.update_verification_error
-        mutable.update { it.copy(phase = UpdatePhase.ERROR, errorRes = id) }
+        val code = (error as? UpdateException)?.code
+        val resumePhase = try {
+            if (keepCachedAction && code.isTransientConnectionFailure) manifest?.let {
+                reverifyOffer(it)
+                if (hasVerifiedApk()) UpdatePhase.READY else UpdatePhase.AVAILABLE
+            } else null
+        } catch (_: Exception) {
+            mutable.update { it.transferFailed(null) }
+            return
+        }
+        mutable.update { it.transferFailed(code, resumePhase) }
     }
 
     @Suppress("DEPRECATION")
@@ -405,19 +440,20 @@ object UpdateManager {
             var validatedApk = false
             try {
                 mutable.update { it.copy(phase = UpdatePhase.VERIFYING, errorRes = 0) }
-                validateApk(apk, candidate, token)
-                verifiedApkSha = candidate.sha256
+                val offer = reverifyOffer(candidate)
+                validateApk(apk, offer, token)
+                verifiedApkSha = offer.sha256
                 validatedApk = true
                 reconcileSessions(null)
                 val installer = context.packageManager.packageInstaller
                 val parameters = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                    setAppPackageName(context.packageName); setSize(candidate.size)
+                    setAppPackageName(context.packageName); setSize(offer.size)
                     if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
                 }
                 val newSession = installer.createSession(parameters)
                 sessionId = newSession
                 installer.openSession(newSession).use { session ->
-                    session.openWrite("base.apk", 0, candidate.size).use { output ->
+                    session.openWrite("base.apk", 0, offer.size).use { output ->
                         apk.inputStream().use { input ->
                             val buffer = ByteArray(65536)
                             while (true) { kotlin.check(!token.get()); val n = input.read(buffer); if (n < 0) break; output.write(buffer, 0, n) }

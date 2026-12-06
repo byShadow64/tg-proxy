@@ -13,6 +13,8 @@ python3 -m venv .venv
 .venv/bin/tg-ws-proxy-tray-macos
 ```
 
-Use `.venv/bin/tg-ws-proxy` for the console proxy. Configure Telegram Desktop
-with an MTProto proxy at `127.0.0.1:1443` and the secret from settings.
+Use `.venv/bin/tg-ws-proxy` for the console proxy. Select **Open in Telegram**
+in the menu bar, or use **Copy link** to copy the running proxy address and
+secret. For manual setup, add an MTProto proxy in Telegram Desktop at
+`127.0.0.1:1443` by default and enter the secret from settings.
 See [building from source](BuildFromSource.md).

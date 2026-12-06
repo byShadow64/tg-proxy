@@ -30,7 +30,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.UpdatePhase
 import io.github.byshadow64.tgproxy.UpdateUiState
+import io.github.byshadow64.tgproxy.core.UpdateFailureCode
 import io.github.byshadow64.tgproxy.installationFailed
+import io.github.byshadow64.tgproxy.transferFailed
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -66,6 +68,26 @@ class UpdateCardFeedbackTest {
         compose.onAllNodesWithText(text(R.string.update_network_error)).assertCountEquals(1)
         compose.onNodeWithTag("update_error").assertDoesNotExist()
         compose.onNodeWithTag("update_check").assertIsEnabled()
+    }
+
+    @Test fun connectionLossDuringCheckKeepsOfflineInstallInRussian() {
+        var installs = 0
+        val state = UpdateUiState(phase = UpdatePhase.CHECKING, version = "0.1.23-dev", total = 4096)
+            .transferFailed(UpdateFailureCode.NETWORK, UpdatePhase.READY)
+        render(state, "ru", dark = true, actions = TgProxyActions(onInstallUpdate = { installs++ }))
+        compose.onNodeWithTag("update_error").assertTextEquals(text(R.string.update_network_error, "ru"))
+        compose.onNodeWithTag("update_install").performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, installs) }
+    }
+
+    @Test fun downloadTimeoutKeepsManualRetryInEnglish() {
+        var downloads = 0
+        val state = UpdateUiState(phase = UpdatePhase.DOWNLOADING, version = "0.1.23-dev", bytes = 1024, total = 4096)
+            .transferFailed(UpdateFailureCode.TIMEOUT, UpdatePhase.AVAILABLE)
+        render(state, "en", actions = TgProxyActions(onDownloadUpdate = { downloads++ }))
+        compose.onNodeWithTag("update_error").assertTextEquals(text(R.string.update_network_error, "en"))
+        compose.onNodeWithTag("update_download").performScrollTo().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, downloads) }
     }
 
     @Test fun noSuccessfulCheckDoesNotInventTimestamp() {
