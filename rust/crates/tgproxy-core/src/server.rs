@@ -377,7 +377,7 @@ impl ProxyServer {
                         dialer.reset();
                         #[cfg(feature = "websocket")]
                         if let Some(websocket) = &self.config.websocket {
-                            websocket.reset();
+                            websocket.network_changed();
                         }
                     } else {
                         network = None;

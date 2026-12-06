@@ -19,6 +19,7 @@ use tokio_rustls::{
 };
 
 use crate::Transport;
+use crate::dns::Resolver;
 use crate::routes::valid_hostname;
 use crate::websocket::connect_dns;
 
@@ -192,7 +193,7 @@ impl CfHttp2Lane {
         let connector = TlsConnector::from(Arc::new(config));
         let deadline = Instant::now() + SETUP_TIMEOUT;
         let lane = timeout_at(deadline, async {
-            let socket = connect_dns(host).await?;
+            let socket = connect_dns(&Resolver::new(), host).await?;
             socket.set_nodelay(true)?;
             let tls = connector.connect(name, socket).await?;
             if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
