@@ -45,6 +45,9 @@ class MainActivity : ComponentActivity() {
         window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         AppRuntime.initialize(this)
         UpdateManager.initialize(this)
+        if (UpdatePolicy.isLauncherStart(intent.action, intent.hasCategory(Intent.CATEGORY_LAUNCHER), savedInstanceState != null)) {
+            UpdateManager.startup()
+        }
         acceptUpdateIntent(intent)
         acceptHelperLink(intent)
         setContent {
@@ -110,7 +113,6 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
-        UpdateManager.foreground()
         if (UpdateManager.state.value.phase == UpdatePhase.CONFIRM) openUpdateInstaller(automatic = true)
     }
     private fun acceptUpdateIntent(request: Intent?) {

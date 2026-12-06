@@ -4,6 +4,7 @@ import android.app.job.JobScheduler
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.test.core.app.ActivityScenario
@@ -66,21 +67,20 @@ class UpdateRuntimeInstrumentedTest {
             .put("observedPhases", phases.joinToString(",")).put("privateFixture", true))
     }
 
-    @Test fun automaticPreferenceSchedulesAndCancelsOnlyOwnJobs() {
+    @Test fun automaticPreferenceDoesNotScheduleLegacyJobs() {
         val prefs = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
         val auto = prefs.getBoolean("automatic", true); val wifi = prefs.getBoolean("wifi", true)
         UpdateManager.initialize(context)
+        waitFor { UpdateManager.isInitializedReady && !UpdateManager.state.value.busy }
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        assertNull(scheduler.getPendingJob(6106))
+        assertNull(scheduler.getPendingJob(6108))
         try {
             UpdateManager.options(false, false)
-            val scheduler = context.getSystemService(JobScheduler::class.java)
-            assertNull(scheduler.getPendingJob(6106))
             UpdateManager.options(true, true)
-            val job = scheduler.getPendingJob(6106)
-            assertNotNull(job)
-            assertEquals(24 * 60 * 60 * 1000L, job!!.intervalMillis)
-            assertEquals(UpdateJobService::class.java.name, job.service.className)
-            assertTrue(job.isPersisted)
             assertTrue(UpdateManager.state.value.automatic)
+            assertNull(scheduler.getPendingJob(6106))
+            assertNull(scheduler.getPendingJob(6108))
         } finally { UpdateManager.options(auto, wifi) }
     }
 
@@ -91,7 +91,7 @@ class UpdateRuntimeInstrumentedTest {
         UpdateManager.initialize(context)
         try {
             UpdateManager.options(automatic = false, wifi = wifi)
-            UpdateManager.cancelBackground()
+            UpdateManager.cancel()
             waitFor { UpdateManager.isInitializedReady && !UpdateManager.state.value.busy }
             val before = UpdateManager.state.value
             val completed = CountDownLatch(1)
@@ -104,11 +104,12 @@ class UpdateRuntimeInstrumentedTest {
         }
     }
 
-    @Test fun installerReceiverAndJobArePermissionProtected() {
+    @Test fun installerReceiverIsPrivateAndSilentInstallPermissionIsDeclared() {
         val receiver = context.packageManager.getReceiverInfo(android.content.ComponentName(context, UpdateInstallReceiver::class.java), 0)
         assertFalse(receiver.exported)
-        val service = context.packageManager.getServiceInfo(android.content.ComponentName(context, UpdateJobService::class.java), 0)
-        assertEquals("android.permission.BIND_JOB_SERVICE", service.permission)
+        @Suppress("DEPRECATION")
+        val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+        assertTrue("android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" in info.requestedPermissions.orEmpty())
     }
 
     @Test fun installedVersionCannotBeInstalledAgain() {
@@ -157,6 +158,11 @@ class UpdateRuntimeInstrumentedTest {
         // This test belongs only to an isolated PRIVATE lower-version updater fixture.
         assertTrue("PRIVATE_CLIENT_REQUIRED", context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty().contains("update-test"))
         val auto = InstrumentationRegistry.getArguments().getString("updateLiveAuto") == "1"
+        // This scenario stops at a verified download, without allowing the fixture to install it.
+        assumeTrue(
+            "Disable the install-from-source permission for this download-only scenario",
+            !auto || !context.packageManager.canRequestPackageInstalls(),
+        )
         val prefs = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
         // Freeze only this private fixture's updater before restoration can schedule work.
         assertTrue(prefs.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
@@ -182,7 +188,7 @@ class UpdateRuntimeInstrumentedTest {
         assertFalse(File(cache, "verified.apk").exists())
         assertFalse(File(cache, "manifest.json").exists())
         assertFalse(cache.listFiles().orEmpty().any { it.name.startsWith("tg-update-") && it.name.endsWith(".part") })
-        assertTrue(prefs.edit().putLong("attempted", 0).putLong("checked", 0).putLong("download_attempt", 0).commit())
+        assertTrue(prefs.edit().putLong("checked", 0).commit())
         emit("update-live-fresh-cache", JSONObject().put("api", Build.VERSION.SDK_INT)
             .put("updaterCacheClearedWhileIdle", true).put("rollbackFloorPreserved", true)
             .put("proxyProfileTouched", false).put("privateFixture", true))
@@ -199,11 +205,11 @@ class UpdateRuntimeInstrumentedTest {
         }
         try {
             UpdateManager.options(auto, auto)
-            ActivityScenario.launch(MainActivity::class.java).use {
-                if (auto) UpdateManager.foreground() else {
+            ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use {
+                if (auto) UpdateManager.startup() else {
                     var accepted = false
                     val checked = AtomicBoolean(false)
-                    waitFor { if (!accepted) accepted = UpdateManager.check(true, done = { checked.set(true) }); accepted }
+                    waitFor { if (!accepted) accepted = UpdateManager.check(done = { checked.set(true) }); accepted }
                     // A restored AVAILABLE state predates this check. Await this invocation's
                     // completion, rather than mistaking an old state for its result.
                     waitFor(25000) { checked.get() }

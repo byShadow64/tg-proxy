@@ -3,9 +3,7 @@ package io.github.byshadow64.tgproxy
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.job.JobInfo
 import android.app.job.JobScheduler
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -39,16 +37,10 @@ data class UpdateUiState(
     val busy get() = phase in setOf(UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING, UpdatePhase.INSTALLING)
 }
 
-/** Pure decisions shared by foreground and scheduled work; clock correction must not disable checks forever. */
 internal object UpdatePolicy {
-    const val DAY = 24 * 60 * 60 * 1000L
-    const val RETRY = 30 * 60 * 1000L
-    fun elapsed(now: Long, previous: Long, interval: Long): Boolean =
-        previous <= 0 || now < previous || now - previous >= interval
-    fun automaticCheckDue(now: Long, checked: Long, attempted: Long): Boolean =
-        elapsed(now, checked, DAY) && elapsed(now, attempted, RETRY)
-    fun retryDelay(now: Long, attempted: Long): Long =
-        if (elapsed(now, attempted, RETRY)) 0 else RETRY - (now - attempted)
+    fun isLauncherStart(action: String?, launcherCategory: Boolean, restoring: Boolean): Boolean =
+        action == Intent.ACTION_MAIN && launcherCategory && !restoring
+
     fun acceptsVersion(code: Long, hash: String, highestCode: Long, highestHash: String?): Boolean =
         highestCode >= 0 && code >= highestCode &&
             (highestCode == 0L || code > highestCode || hash == highestHash)
@@ -77,8 +69,6 @@ internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase:
 
 /** Separate from the proxy profile/lifecycle. Only authenticated public update metadata is persisted. */
 object UpdateManager {
-    private const val JOB_ID = 6106
-    internal const val DOWNLOAD_JOB_ID = 6108
     private const val NOTIFICATION_ID = 6107
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutable = MutableStateFlow(UpdateUiState())
@@ -106,14 +96,17 @@ object UpdateManager {
     private val metadata get() = File(directory, "manifest.json")
     private val transport = HttpsUpdateTransport()
 
+    internal fun cancelLegacyJobs(cancelJob: (Int) -> Unit) {
+        // Jobs persisted by older releases can survive a package update.
+        cancelJob(6106)
+        cancelJob(6108)
+    }
+
     @Synchronized fun initialize(value: Context, incomingSession: Int? = null) {
         if (::context.isInitialized) return
+        cancelLegacyJobs(value.getSystemService(JobScheduler::class.java)::cancel)
         if (value.packageName != AndroidUpdateProtocol.PACKAGE_NAME) {
             // A side-by-side build must never offer an APK for a different package.
-            value.getSystemService(JobScheduler::class.java).apply {
-                cancel(JOB_ID)
-                cancel(DOWNLOAD_JOB_ID)
-            }
             return
         }
         context = value.applicationContext
@@ -121,7 +114,6 @@ object UpdateManager {
             wifiDownload = preferences.getBoolean("wifi", true), lastChecked = preferences.getLong("checked", 0))
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel("updates", context.getString(R.string.update_title), NotificationManager.IMPORTANCE_DEFAULT))
-        schedule()
         launchTask("restore", done = { initializedReady.complete(Unit) }, allowInstalling = true) { token ->
             try {
                 // A cold receiver may be delivering a committed session's result. Keep only its matching record.
@@ -152,14 +144,13 @@ object UpdateManager {
         }
     }
 
-    fun foreground() {
+    fun startup() {
         if (!::context.isInitialized) return
         scope.launch {
             initializedReady.await()
-            if (!state.value.automatic || installing()) return@launch
-            if (canAutoDownload()) downloadAutomatic(AtomicBoolean(false))
-            else if (automaticCheckDue()) check(false)
-            schedulePendingDownload()
+            if (state.value.automatic) {
+                launchTask("automatic-startup") { token -> checkOffer(token, atStartup = true) }
+            }
         }
     }
 
@@ -167,133 +158,78 @@ object UpdateManager {
         if (!::context.isInitialized) return
         preferences.edit().putBoolean("automatic", automatic).putBoolean("wifi", wifi).apply()
         mutable.update { it.copy(automatic = automatic, wifiDownload = wifi) }
-        if (!automatic && owner?.startsWith("automatic") == true) cancel?.set(true)
-        if (!wifi && owner == "automatic-download") cancel?.set(true)
-        schedule()
-        scope.launch {
-            initializedReady.await()
-            schedulePendingDownload()
-            if (canAutoDownload()) downloadAutomatic(AtomicBoolean(false))
-        }
+        if (!automatic && owner == "automatic-startup") cancel?.set(true)
     }
 
-    private fun schedule() {
-        val scheduler = context.getSystemService(JobScheduler::class.java)
-        if (!state.value.automatic) { scheduler.cancel(JOB_ID); scheduler.cancel(DOWNLOAD_JOB_ID); return }
-        if (scheduler.getPendingJob(JOB_ID) == null) {
-            scheduler.schedule(JobInfo.Builder(JOB_ID, ComponentName(context, UpdateJobService::class.java))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setRequiresBatteryNotLow(true)
-                .setPeriodic(UpdatePolicy.DAY).setPersisted(true).build())
-        }
-    }
-
-    /** One pending download job waits for an unmetered network; it does not poll unavailable networks. */
-    private fun schedulePendingDownload() {
-        if (!initializedReady.isCompleted) return
-        val scheduler = context.getSystemService(JobScheduler::class.java)
-        if (!state.value.automatic || !state.value.wifiDownload || manifest == null || hasVerifiedApk() || installing()) {
-            scheduler.cancel(DOWNLOAD_JOB_ID)
-            return
-        }
-        if (busy.get() || scheduler.getPendingJob(DOWNLOAD_JOB_ID) != null) return
-        val delay = UpdatePolicy.retryDelay(System.currentTimeMillis(), preferences.getLong("download_attempt", 0))
-        scheduler.schedule(JobInfo.Builder(DOWNLOAD_JOB_ID, ComponentName(context, UpdateJobService::class.java))
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED).setRequiresBatteryNotLow(true)
-            .setBackoffCriteria(UpdatePolicy.RETRY, JobInfo.BACKOFF_POLICY_LINEAR)
-            .setMinimumLatency(delay).setPersisted(true).build())
-    }
-
-    /** Retry through Android after completion/constraint loss, never by polling the network. */
-    internal fun shouldRescheduleDownload(): Boolean {
-        if (!::context.isInitialized || !state.value.automatic || !state.value.wifiDownload) return false
-        // A persisted job may be stopped while its signed cache is still restoring.
-        // Retain it conservatively; background() waits for verification before any download.
-        if (!initializedReady.isCompleted) return true
-        return manifest != null && !hasVerifiedApk() && !installing()
-    }
-
-    /** The JobService owns this token even while the controller is still restoring. */
-    fun background(token: AtomicBoolean, downloadOnly: Boolean, done: () -> Unit) {
-        if (!::context.isInitialized) { done(); return }
-        scope.launch {
-            initializedReady.await()
-            if (token.get() || !state.value.automatic || installing()) { done(); return@launch }
-            val started = if (downloadOnly || canAutoDownload()) {
-                if (canAutoDownload()) downloadAutomatic(token, done) else false
-            } else if (automaticCheckDue()) check(false, done, token) else false
-            if (!started) done()
-        }
-    }
-
-    fun cancelBackground() { if (owner?.startsWith("automatic") == true) cancel?.set(true) }
     fun cancel() { cancel?.set(true) }
 
     private fun installing() = installerActive || state.value.phase in setOf(UpdatePhase.INSTALLING, UpdatePhase.CONFIRM)
-    private fun automaticCheckDue() = UpdatePolicy.automaticCheckDue(System.currentTimeMillis(),
-        preferences.getLong("checked", 0), preferences.getLong("attempted", 0))
-    private fun canAutoDownload(): Boolean = state.value.automatic && state.value.wifiDownload &&
-        manifest != null && !hasVerifiedApk() && !installing() && wifiUnmetered() &&
-        UpdatePolicy.elapsed(System.currentTimeMillis(), preferences.getLong("download_attempt", 0), UpdatePolicy.RETRY)
+    private fun canAutoDownload() = state.value.automatic && state.value.wifiDownload && wifiUnmetered()
 
     private fun launchTask(
         source: String,
         done: () -> Unit = {},
-        token: AtomicBoolean = AtomicBoolean(false),
         allowInstalling: Boolean = false,
         block: suspend (AtomicBoolean) -> Unit,
     ): Boolean {
-        if (token.get() || !allowInstalling && installing() || !busy.compareAndSet(false, true)) return false
+        if (!allowInstalling && installing() || !busy.compareAndSet(false, true)) return false
+        val token = AtomicBoolean(false)
         cancel = token; owner = source
         scope.launch {
             try { block(token) }
             finally {
                 cancel = null; owner = null; busy.set(false)
-                try { done() } finally { schedulePendingDownload() }
+                done()
             }
         }
         return true
     }
 
-    fun check(manual: Boolean = true, done: () -> Unit = {}, token: AtomicBoolean = AtomicBoolean(false)): Boolean {
-        if (!initializedReady.isCompleted || !manual && (!state.value.automatic || !automaticCheckDue())) return false
-        return launchTask(if (manual) "manual" else "automatic-check", done, token) { cancellation ->
-            var keepCachedAction = state.value.hasCachedAction
-            mutable.update { it.copy(phase = UpdatePhase.CHECKING, errorRes = 0) }
-            try {
-                kotlin.check(preferences.edit().putLong("attempted", System.currentTimeMillis()).commit())
-                val candidate = AndroidUpdateProtocol.verify(transport.fetchManifest {
-                    if (!manual && !state.value.automatic) cancellation.set(true)
-                    cancellation.get()
-                })
-                kotlin.check(!cancellation.get())
-                require(candidate.minSdk <= Build.VERSION.SDK_INT)
-                acceptVersion(candidate)
-                val now = System.currentTimeMillis()
-                kotlin.check(preferences.edit().putLong("checked", now).commit())
-                mutable.update { it.copy(lastChecked = now) }
-                if (candidate.versionCode <= installedCode()) {
-                    cleanupFiles()
-                    mutable.update { it.copy(phase = UpdatePhase.CURRENT, version = "", notes = "", bytes = 0, total = 0) }
-                } else {
-                    val previous = manifest
-                    if (previous?.sha256 != candidate.sha256) discardApk()
-                    val temp = File(directory, "manifest.tmp")
-                    temp.writeBytes(candidate.encoded())
-                    kotlin.check(temp.renameTo(metadata))
-                    manifest = candidate
-                    show(candidate, UpdatePhase.AVAILABLE)
-                    keepCachedAction = true
-                    if (apk.isFile) {
-                        try {
-                            validateApk(apk, candidate, cancellation)
-                            verifiedApkSha = candidate.sha256
-                            show(candidate, UpdatePhase.READY)
-                        } catch (error: Exception) { discardApk(); throw error }
-                    } else if (canAutoDownload()) fetch(candidate, cancellation, automatic = true)
-                    notifyAvailable()
+    fun check(done: () -> Unit = {}): Boolean {
+        if (!initializedReady.isCompleted) return false
+        return launchTask("manual", done) { checkOffer(it, atStartup = false) }
+    }
+
+    private fun checkOffer(cancellation: AtomicBoolean, atStartup: Boolean) {
+        var keepCachedAction = state.value.hasCachedAction
+        mutable.update { it.copy(phase = UpdatePhase.CHECKING, errorRes = 0) }
+        try {
+            val candidate = AndroidUpdateProtocol.verify(transport.fetchManifest {
+                if (atStartup && !state.value.automatic) cancellation.set(true)
+                cancellation.get()
+            })
+            kotlin.check(!cancellation.get())
+            require(candidate.minSdk <= Build.VERSION.SDK_INT)
+            acceptVersion(candidate)
+            val now = System.currentTimeMillis()
+            kotlin.check(preferences.edit().putLong("checked", now).commit())
+            mutable.update { it.copy(lastChecked = now) }
+            if (candidate.versionCode <= installedCode()) {
+                cleanupFiles()
+                mutable.update { it.copy(phase = UpdatePhase.CURRENT, version = "", notes = "", bytes = 0, total = 0) }
+            } else {
+                val previous = manifest
+                if (previous?.sha256 != candidate.sha256) discardApk()
+                val temp = File(directory, "manifest.tmp")
+                temp.writeBytes(candidate.encoded())
+                kotlin.check(temp.renameTo(metadata))
+                manifest = candidate
+                show(candidate, UpdatePhase.AVAILABLE)
+                keepCachedAction = true
+                if (apk.isFile) {
+                    try {
+                        validateApk(apk, candidate, cancellation)
+                        verifiedApkSha = candidate.sha256
+                        show(candidate, UpdatePhase.READY)
+                    } catch (error: Exception) { discardApk(); throw error }
+                } else if (atStartup && canAutoDownload()) fetch(candidate, cancellation, automatic = true)
+                if (atStartup && state.value.automatic && !cancellation.get() && hasVerifiedApk() &&
+                    context.packageManager.canRequestPackageInstalls()) {
+                    installVerifiedOffer(candidate, cancellation, automatic = true)
                 }
-            } catch (error: Exception) { failure(error, cancellation, keepCachedAction) }
-        }
+                if (state.value.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) notifyAvailable()
+            }
+        } catch (error: Exception) { failure(error, cancellation, keepCachedAction) }
     }
 
     fun download() {
@@ -303,16 +239,6 @@ object UpdateManager {
             val keepCachedAction = state.value.hasCachedAction
             try { fetch(candidate, token, automatic = false); notifyAvailable() }
             catch (error: Exception) { failure(error, token, keepCachedAction) }
-        }
-    }
-
-    private fun downloadAutomatic(token: AtomicBoolean, done: () -> Unit = {}): Boolean {
-        val candidate = manifest ?: return false
-        if (!canAutoDownload()) return false
-        return launchTask("automatic-download", done, token) { cancellation ->
-            val keepCachedAction = state.value.hasCachedAction
-            try { fetch(candidate, cancellation, automatic = true); notifyAvailable() }
-            catch (error: Exception) { failure(error, cancellation, keepCachedAction) }
         }
     }
 
@@ -331,9 +257,8 @@ object UpdateManager {
             }
         }
         verifiedApkSha = null
-        kotlin.check(preferences.edit().putLong("download_attempt", System.currentTimeMillis()).commit())
         fun cancelled(): Boolean {
-            if (automatic && (!state.value.automatic || !state.value.wifiDownload || !wifiUnmetered())) token.set(true)
+            if (automatic && !canAutoDownload()) token.set(true)
             return token.get()
         }
         kotlin.check(!cancelled())
@@ -430,52 +355,56 @@ object UpdateManager {
         require(signers(archive) == setOf(candidate.signerSha256) && signers(archive) == signers(installed))
     }
 
-    /** Called only by an explicit Install click after Android's per-source permission. */
     fun install() {
         if (!initializedReady.isCompleted || installing() || !context.packageManager.canRequestPackageInstalls()) return
         val candidate = manifest ?: return
         if (state.value.phase !in setOf(UpdatePhase.READY, UpdatePhase.ERROR)) return
-        launchTask("install") { token ->
-            var sessionId: Int? = null
-            var validatedApk = false
-            try {
-                mutable.update { it.copy(phase = UpdatePhase.VERIFYING, errorRes = 0) }
-                val offer = reverifyOffer(candidate)
-                validateApk(apk, offer, token)
-                verifiedApkSha = offer.sha256
-                validatedApk = true
-                reconcileSessions(null)
-                val installer = context.packageManager.packageInstaller
-                val parameters = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-                    setAppPackageName(context.packageName); setSize(offer.size)
-                    if (Build.VERSION.SDK_INT >= 31) setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+        launchTask("install") { installVerifiedOffer(candidate, it, automatic = false) }
+    }
+
+    private fun installVerifiedOffer(candidate: AndroidUpdateManifest, token: AtomicBoolean, automatic: Boolean) {
+        var sessionId: Int? = null
+        var validatedApk = false
+        try {
+            mutable.update { it.copy(phase = UpdatePhase.VERIFYING, errorRes = 0) }
+            val offer = reverifyOffer(candidate)
+            validateApk(apk, offer, token)
+            verifiedApkSha = offer.sha256
+            validatedApk = true
+            reconcileSessions(null)
+            val installer = context.packageManager.packageInstaller
+            val parameters = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(context.packageName); setSize(offer.size)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    setRequireUserAction(if (automatic) PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED
+                        else PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
                 }
-                val newSession = installer.createSession(parameters)
-                sessionId = newSession
-                installer.openSession(newSession).use { session ->
-                    session.openWrite("base.apk", 0, offer.size).use { output ->
-                        apk.inputStream().use { input ->
-                            val buffer = ByteArray(65536)
-                            while (true) { kotlin.check(!token.get()); val n = input.read(buffer); if (n < 0) break; output.write(buffer, 0, n) }
-                        }
-                        session.fsync(output)
-                    }
-                    kotlin.check(!token.get())
-                    kotlin.check(preferences.edit().putInt("session", newSession).commit())
-                    installerActive = true
-                    mutable.update { it.copy(phase = UpdatePhase.INSTALLING) }
-                    val intent = Intent(context, UpdateInstallReceiver::class.java).setAction(context.packageName + ".UPDATE_RESULT")
-                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
-                    kotlin.check(!token.get())
-                    session.commit(PendingIntent.getBroadcast(context, newSession, intent, flags).intentSender)
-                }
-            } catch (error: Exception) {
-                sessionId?.let { abandonOwnedSession(it) }
-                preferences.edit().remove("session").apply()
-                installerActive = false
-                if (!validatedApk && !token.get()) verifiedApkSha = null
-                if (validatedApk && !token.get()) showInstallFailure() else failure(error, token)
             }
+            val newSession = installer.createSession(parameters)
+            sessionId = newSession
+            installer.openSession(newSession).use { session ->
+                session.openWrite("base.apk", 0, offer.size).use { output ->
+                    apk.inputStream().use { input ->
+                        val buffer = ByteArray(65536)
+                        while (true) { kotlin.check(!token.get()); val n = input.read(buffer); if (n < 0) break; output.write(buffer, 0, n) }
+                    }
+                    session.fsync(output)
+                }
+                kotlin.check(!token.get())
+                kotlin.check(preferences.edit().putInt("session", newSession).commit())
+                installerActive = true
+                mutable.update { it.copy(phase = UpdatePhase.INSTALLING) }
+                val intent = Intent(context, UpdateInstallReceiver::class.java).setAction(context.packageName + ".UPDATE_RESULT")
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                kotlin.check(!token.get())
+                session.commit(PendingIntent.getBroadcast(context, newSession, intent, flags).intentSender)
+            }
+        } catch (error: Exception) {
+            sessionId?.let { abandonOwnedSession(it) }
+            preferences.edit().remove("session").apply()
+            installerActive = false
+            if (!validatedApk && !token.get()) verifiedApkSha = null
+            if (validatedApk && !token.get()) showInstallFailure() else failure(error, token)
         }
     }
 
