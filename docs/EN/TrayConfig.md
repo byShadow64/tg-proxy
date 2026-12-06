@@ -20,6 +20,7 @@ The tray application stores data in:
   "pool_size": 4,
   "log_max_mb": 5,
   "check_updates": true,
+  "auto_install_updates": true,
   "cfproxy": true,
   "h2": true,
   "cfproxy_user_domain_enabled": false,
@@ -33,5 +34,7 @@ The tray application stores data in:
 }
 ```
 
-The `check_updates` key: when `true`, performs a request to GitHub and compares the current version with the latest release (notification and link to download page only).  
-On Windows, the config may contain `autostart` (auto-start on system login).
+On Windows, `check_updates` enables one automatic check at startup, and
+`auto_install_updates` allows TG Proxy to download and install a verified update.
+If automatic installation is off, install available updates from the dashboard.
+`autostart` launches TG Proxy when you sign in to Windows.

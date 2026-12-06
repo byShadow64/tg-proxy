@@ -169,8 +169,9 @@ class DashboardRecoveryTest(unittest.TestCase):
     def test_dashboard_flag_opens_window_before_tray_event_loop(self):
         import windows as app
 
-        for enabled in (True, False):
-            with self.subTest(enabled=enabled), ExitStack() as stack:
+        for enabled, pending_ack, automatic in ((True, True, True), (False, True, True),
+                                                 (True, False, True), (False, False, False)):
+            with self.subTest(dashboard=enabled, pending_ack=pending_ack, automatic=automatic), ExitStack() as stack:
                 icon = mock.Mock()
                 manager = mock.Mock()
                 show = stack.enter_context(mock.patch.object(app, "_on_show_dashboard"))
@@ -182,14 +183,17 @@ class DashboardRecoveryTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(app, "Image", object()))
                 stack.enter_context(mock.patch.object(app, "_config", {}))
                 stack.enter_context(mock.patch.object(app, "_tray_icon", None))
-                stack.enter_context(mock.patch.object(app, "load_config", return_value={}))
+                settings = {"auto_install_updates": automatic}
+                stack.enter_context(mock.patch.object(app, "load_config", return_value=settings))
                 acknowledge = stack.enter_context(mock.patch.object(app, "acknowledge_update"))
-                stack.enter_context(mock.patch.object(app, "update_ack_pending", return_value=True))
+                stack.enter_context(mock.patch.object(app, "update_ack_pending", return_value=pending_ack))
+                check = stack.enter_context(mock.patch.object(app, "check_update_async"))
+                update = stack.enter_context(mock.patch.object(app, "_trigger_update_flow"))
                 stack.enter_context(mock.patch.object(app, "proxy_listener_ready", return_value=True))
                 stack.enter_context(mock.patch.object(app, "_startup_ack_thread", None))
                 stack.enter_context(mock.patch.object(app, "_exiting", False))
                 stack.enter_context(mock.patch.object(app, "is_windows_dark_theme", return_value=False))
-                for name in ("bootstrap", "start_proxy", "check_update_async", "_show_first_run",
+                for name in ("bootstrap", "start_proxy", "_show_first_run",
                              "check_ipv6_warning", "load_icon", "_build_menu", "stop_proxy"):
                     stack.enter_context(mock.patch.object(app, name))
                 app.run_tray()
@@ -197,9 +201,16 @@ class DashboardRecoveryTest(unittest.TestCase):
                 self.assertEqual(manager.mock_calls, expected)
                 acknowledge.assert_not_called()
                 icon.run.call_args.kwargs["setup"](icon)
-                app._startup_ack_thread.join(timeout=2)
                 self.assertTrue(icon.visible)
-                acknowledge.assert_called_once_with()
+                if pending_ack:
+                    app._startup_ack_thread.join(timeout=2)
+                    acknowledge.assert_called_once_with()
+                    check.assert_not_called()
+                else:
+                    acknowledge.assert_not_called()
+                    check.assert_called_once_with(settings, mock.ANY, mock.ANY, interval=None)
+                    check.call_args.args[2]("99.0.0", "")
+                    update.assert_called_once_with(automatic=automatic)
 
 
 if __name__ == "__main__":

@@ -444,14 +444,16 @@ class UpdateFlowTest(unittest.TestCase):
         caller = threading.get_ident()
         worker = []
 
-        def perform(selected):
+        def perform(selected, *, automatic):
             self.assertEqual(selected, asset)
+            self.assertTrue(automatic)
             worker.append(threading.get_ident())
             finished.set()
 
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(app, '_update_flow_lock', threading.Lock()))
             stack.enter_context(mock.patch.object(app, '_exiting', False))
+            stack.enter_context(mock.patch.object(app, '_config', {}))
             stack.enter_context(mock.patch.object(app, '_tray_icon', None))
             stack.enter_context(mock.patch.object(app, 'IS_FROZEN', True))
             stack.enter_context(mock.patch.object(app, 'get_status', return_value={'has_update': True, 'latest': '99.0.0'}))
@@ -464,7 +466,7 @@ class UpdateFlowTest(unittest.TestCase):
             self.assertTrue(finished.wait(3))
             self.assertTrue(app._update_flow_lock.acquire(timeout=3))
             app._update_flow_lock.release()
-            perform_mock.assert_called_once_with(asset)
+            perform_mock.assert_called_once_with(asset, automatic=True)
             self.assertNotEqual(worker, [caller])
             prompt.assert_not_called()
             browser.assert_not_called()
@@ -493,3 +495,36 @@ class UpdateFlowTest(unittest.TestCase):
             app._update_flow_lock.release()
             perform.assert_not_called()
             prompt.assert_not_called()
+
+    def test_unattended_installation_failure_leaves_the_proxy_running_without_a_dialog(self):
+        app = self.windows
+        with mock.patch.object(app, 'apply_update', side_effect=OSError('synthetic')), \
+                mock.patch.object(app, 'stop_proxy') as stop, \
+                mock.patch.object(app, '_show_error') as report, \
+                mock.patch.object(app.os, '_exit') as exit_process, \
+                self.assertLogs(app.log, level='ERROR'):
+            app._perform_update({}, automatic=True)
+        stop.assert_not_called()
+        report.assert_not_called()
+        exit_process.assert_not_called()
+
+    def test_opt_out_during_unattended_download_cancels_the_installer_handoff(self):
+        app = self.windows
+
+        def prepare(asset, stop_for_update):
+            app._config['auto_install_updates'] = False
+            stop_for_update()
+
+        with mock.patch.object(app, '_config', {}), \
+                mock.patch.object(app, '_exiting', False), \
+                mock.patch.object(app, 'apply_update', side_effect=prepare), \
+                mock.patch.object(app, 'stop_proxy') as stop, \
+                mock.patch.object(app, 'release_lock') as unlock, \
+                mock.patch.object(app, '_show_error') as report, \
+                mock.patch.object(app.os, '_exit') as exit_process, \
+                self.assertLogs(app.log, level='ERROR'):
+            app._perform_update({}, automatic=True)
+        stop.assert_not_called()
+        unlock.assert_not_called()
+        report.assert_not_called()
+        exit_process.assert_not_called()

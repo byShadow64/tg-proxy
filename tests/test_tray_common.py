@@ -63,6 +63,35 @@ class CheckUpdateAsyncTest(unittest.TestCase):
             callback()
             self.assertEqual(check.call_count, 2)
 
+    def test_startup_only_checks_once_and_never_arms_a_timer(self):
+        status = {'has_update': True, 'latest': '2.0.0', 'html_url': 'https://x.invalid/r'}
+        handler = mock.Mock()
+        with mock.patch.object(tray_common.threading, 'Thread') as thread, \
+                mock.patch.object(tray_common.threading, 'Timer') as timer, \
+                mock.patch.object(tray_common.time, 'sleep'), \
+                mock.patch('utils.update_check.run_check') as check, \
+                mock.patch('utils.update_check.get_status', return_value=status):
+            tray_common.check_update_async({}, lambda: False, handler, interval=None)
+            thread.call_args.kwargs['target']()
+
+        check.assert_called_once_with(tray_common.__version__)
+        handler.assert_called_once_with('2.0.0', 'https://x.invalid/r')
+        timer.assert_not_called()
+
+    def test_disabling_checks_during_startup_does_not_handle_the_offer(self):
+        cfg = {'check_updates': True}
+        handler = mock.Mock()
+        with mock.patch.object(tray_common.threading, 'Thread') as thread, \
+                mock.patch.object(tray_common.threading, 'Timer') as timer, \
+                mock.patch.object(tray_common.time, 'sleep'), \
+                mock.patch('utils.update_check.run_check', side_effect=lambda _: cfg.update(check_updates=False)), \
+                mock.patch('utils.update_check.get_status', return_value={'has_update': True}):
+            tray_common.check_update_async(cfg, lambda: False, handler, interval=None)
+            thread.call_args.kwargs['target']()
+
+        handler.assert_not_called()
+        timer.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
