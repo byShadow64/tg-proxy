@@ -1,40 +1,28 @@
 package io.github.byshadow64.tgproxy
 
+import android.content.Intent
+
 import io.github.byshadow64.tgproxy.core.UpdateFailureCode
 import org.junit.Assert.*
 import org.junit.Test
 
 class UpdatePolicyTest {
-    @Test fun failedAutomaticAttemptHasCooldownButInitialCheckDoesNot() {
-        val now = 10 * UpdatePolicy.DAY
-        assertTrue(UpdatePolicy.automaticCheckDue(now, 0, 0))
-        assertFalse(UpdatePolicy.automaticCheckDue(now + 1, 0, now))
-        assertFalse(UpdatePolicy.automaticCheckDue(now + UpdatePolicy.RETRY - 1, 0, now))
-        assertTrue(UpdatePolicy.automaticCheckDue(now + UpdatePolicy.RETRY, 0, now))
+    @Test fun freshLauncherActivityIsEligibleButRestoredActivityIsNot() {
+        assertTrue(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = false))
+        assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = true))
     }
 
-    @Test fun successfulCheckWaitsADayRegardlessOfShorterRetryWindow() {
-        val checked = 10 * UpdatePolicy.DAY
-        assertFalse(UpdatePolicy.automaticCheckDue(checked + UpdatePolicy.RETRY, checked, checked))
-        assertFalse(UpdatePolicy.automaticCheckDue(checked + UpdatePolicy.DAY - 1, checked, checked))
-        assertTrue(UpdatePolicy.automaticCheckDue(checked + UpdatePolicy.DAY, checked, checked))
+    @Test fun incomingLinkNotificationAndNonLauncherMainAreNotStartupAttempts() {
+        assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_VIEW, launcherCategory = true, restoring = false))
+        assertFalse(UpdatePolicy.isLauncherStart(null, launcherCategory = false, restoring = false))
+        assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = false, restoring = false))
     }
 
-    @Test fun clockCorrectionDoesNotSuppressChecksIndefinitely() {
-        val beforeCorrection = 12 * UpdatePolicy.DAY
-        val corrected = 10 * UpdatePolicy.DAY
-        assertTrue(UpdatePolicy.automaticCheckDue(corrected, beforeCorrection, beforeCorrection))
-        // Recording a new attempt at the corrected time immediately restores the cooldown.
-        assertFalse(UpdatePolicy.automaticCheckDue(corrected + 1, beforeCorrection, corrected))
-        assertEquals(0L, UpdatePolicy.retryDelay(corrected, beforeCorrection))
-    }
-
-    @Test fun pendingDownloadRetriesAreBoundedAndInitialDownloadIsImmediate() {
-        val now = 10 * UpdatePolicy.DAY
-        assertEquals(0L, UpdatePolicy.retryDelay(now, 0))
-        assertEquals(UpdatePolicy.RETRY, UpdatePolicy.retryDelay(now, now))
-        assertEquals(1L, UpdatePolicy.retryDelay(now + UpdatePolicy.RETRY - 1, now))
-        assertEquals(0L, UpdatePolicy.retryDelay(now + UpdatePolicy.RETRY, now))
+    @Test fun legacyCancellationTargetsOnlyTheRetiredUpdateJobs() {
+        val cancelled = mutableListOf<Int>()
+        UpdateManager.cancelLegacyJobs { cancelled.add(it) }
+        assertEquals(2, cancelled.size)
+        assertEquals(setOf(6106, 6108), cancelled.toSet())
     }
 
     @Test fun rememberedHigherVersionCannotBeReplacedOrReplayedWithDifferentBytes() {

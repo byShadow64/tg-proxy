@@ -21,7 +21,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -93,11 +92,10 @@ class RustRuntimeInstrumentedTest {
             assertFalse(UpdateManager.isInitializedReady)
             assertFalse(UpdateManager.check())
             assertEquals(UpdatePhase.IDLE, UpdateManager.state.value.phase)
-            val finished = AtomicBoolean()
-            UpdateManager.background(AtomicBoolean(), false) { finished.set(true) }
-            assertTrue(finished.get())
-            val jobs = context.getSystemService(JobScheduler::class.java).allPendingJobs
-            assertTrue(jobs.none { job -> job.service.className == UpdateJobService::class.java.name })
+            UpdateManager.startup()
+            val scheduler = context.getSystemService(JobScheduler::class.java)
+            assertTrue(scheduler.getPendingJob(6106) == null)
+            assertTrue(scheduler.getPendingJob(6108) == null)
         }
     }
 
