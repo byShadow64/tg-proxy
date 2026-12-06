@@ -458,7 +458,8 @@ class UpdateFlowTest(unittest.TestCase):
             stack.enter_context(mock.patch.object(app, 'find_asset', return_value=asset))
             perform_mock = stack.enter_context(mock.patch.object(app, '_perform_update', side_effect=perform))
             prompt = stack.enter_context(mock.patch.object(app, 'update_ctk_form'))
-            browser = stack.enter_context(mock.patch.object(app.webbrowser, 'open'))
+            browser = stack.enter_context(mock.patch('webbrowser.open'))
+            system_open = stack.enter_context(mock.patch.object(app.os, 'startfile'))
             app._trigger_update_flow(automatic=True)
             self.assertTrue(finished.wait(3))
             self.assertTrue(app._update_flow_lock.acquire(timeout=3))
@@ -467,6 +468,7 @@ class UpdateFlowTest(unittest.TestCase):
             self.assertNotEqual(worker, [caller])
             prompt.assert_not_called()
             browser.assert_not_called()
+            system_open.assert_not_called()
 
     def test_automatic_flow_without_matching_verified_asset_does_not_prompt(self):
         app = self.windows
