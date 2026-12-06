@@ -891,9 +891,9 @@ def check_update_async(
     cfg: dict,
     is_exiting: Callable[[], bool],
     on_update: Callable[[str, str], None],
-    *, interval: float = 3600,
+    *, interval: Optional[float] = 3600,
 ) -> None:
-    """Check on startup and periodically while the application is running.
+    """Check on startup, with optional periodic checks while running.
 
     on_update(version, release_page_url) is called from the worker thread
     when a newer version is available.
@@ -901,15 +901,18 @@ def check_update_async(
     if not cfg.get("check_updates", True):
         return
 
+    def enabled() -> bool:
+        return not is_exiting() and bool(cfg.get("check_updates", True))
+
     def _work() -> None:
-        if is_exiting() or not cfg.get("check_updates", True):
+        if not enabled():
             return
         try:
             from utils.update_check import RELEASES_PAGE_URL, get_status, run_check
 
             run_check(__version__)
             st = get_status()
-            if not st.get("has_update") or is_exiting():
+            if not st.get("has_update") or not enabled():
                 return
             on_update(
                 st.get("latest") or "?",
@@ -918,7 +921,7 @@ def check_update_async(
         except Exception as exc:
             log.warning("Update check failed: %s", repr(exc))
         finally:
-            if not is_exiting() and cfg.get("check_updates", True):
+            if interval is not None and enabled():
                 timer = threading.Timer(max(60, interval), _work)
                 timer.daemon = True
                 timer.start()

@@ -307,7 +307,7 @@ def update_ctk_form(
     ctk_run_dialog(_build)
 
 
-def _perform_update(asset: dict, set_status=None) -> None:
+def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
     restarting = False
 
     def _step(msg: str) -> None:
@@ -317,6 +317,9 @@ def _perform_update(asset: dict, set_status=None) -> None:
 
     def _before_restart() -> None:
         nonlocal restarting
+        if automatic and (_exiting or not _config.get("check_updates", True)
+                          or not _config.get("auto_install_updates", True)):
+            raise RuntimeError("Automatic update was cancelled before installation")
         _step(t("update.restarting"))
         if not stop_proxy():
             raise TimeoutError("The proxy did not stop; the update was cancelled")
@@ -336,19 +339,14 @@ def _perform_update(asset: dict, set_status=None) -> None:
         msg = t("update.error", msg=exc)
         if set_status:
             set_status(msg)
-        else:
+        elif not automatic:
             _show_error(msg)
         return
     os._exit(0)
 
 
 def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:
-    """Show the update dialog for an update already known to be available.
-
-    Reused by the tray "Update" item and the settings dialog's "Update"
-    button, so an update can still be started after the initial startup
-    prompt was skipped/closed.
-    """
+    """Install an offered update unattended or open its manual update dialog."""
     if not _update_flow_lock.acquire(blocking=False):
         return
 
@@ -365,10 +363,10 @@ def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:
             asset = find_asset(asset_name(), status=st) if IS_FROZEN else None
 
             if automatic:
-                if asset is not None:
-                    _perform_update(asset)
-                else:
+                if asset is None:
                     log.warning("Automatic update has no verified asset for this build")
+                elif _config.get("check_updates", True) and _config.get("auto_install_updates", True):
+                    _perform_update(asset, automatic=True)
                 return
 
             update_ctk_form(
@@ -800,9 +798,18 @@ def run_tray() -> None:
 
     bootstrap(_config)
 
+    start_proxy(_config, _show_error)
+    # The installer restarts the app to confirm listener health, including
+    # on rollback. A new check there could immediately retry a failed update.
+    if not update_ack_pending():
+        check_update_async(
+            _config, lambda: _exiting,
+            lambda version, url: _trigger_update_flow(automatic=bool(_config.get("auto_install_updates", True))),
+            interval=None,
+        )
+
     if pystray is None or Image is None or ctk is None:
         log.error("pystray, Pillow or customtkinter not installed; running in console mode")
-        start_proxy(_config, _show_error)
         _acknowledge_when_proxy_ready()
         try:
             while True:
@@ -811,9 +818,6 @@ def run_tray() -> None:
             stop_proxy()
         return
 
-    start_proxy(_config, _show_error)
-    check_update_async(_config, lambda: _exiting, lambda version, url: _trigger_update_flow(
-        automatic=bool(_config.get("auto_install_updates", True))))
     _show_first_run()
     check_ipv6_warning(_show_info)
 

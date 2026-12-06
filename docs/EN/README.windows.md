@@ -36,9 +36,14 @@ verification. See [Helper](../RU/Helper.md) and [SSH setup](../SSH_SETUP.md).
 
 ## Updates and portable mode
 
-The client shows what's new in the available version and reports download progress.
-It verifies the file before installation. A second launch activates the existing
-panel. Normal updates retain settings, and failed executable replacement uses rollback.
+TG Proxy checks for updates once when it starts. With automatic installation enabled,
+it downloads the new version, verifies the manifest signature and file SHA-256,
+installs the update and restarts. Settings are preserved. If the new version fails
+to start, the installer restores the previous executable.
+
+Use **Settings → Updates** to turn off automatic checks or installation. You can
+check for and install updates from the dashboard, which shows the release notes
+and download progress.
 
 Use `--portable` or a `TgWsProxy_data` directory beside the executable for portable
 mode. An empty portable profile starts with independent settings. Retain that
