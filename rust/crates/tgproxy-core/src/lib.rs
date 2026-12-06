@@ -4,6 +4,8 @@ mod admission;
 #[cfg(feature = "cf-http2")]
 pub mod cf_http;
 mod dial;
+#[cfg(feature = "websocket")]
+mod dns;
 #[cfg(feature = "fake-tls")]
 mod fake_tls;
 #[cfg(feature = "helper")]

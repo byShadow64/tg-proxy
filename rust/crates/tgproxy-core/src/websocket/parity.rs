@@ -20,6 +20,77 @@ fn encrypted_packet() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn media_and_short_replies_keep_exact_bytes_and_counts_in_both_modes() {
+    let lengths = [7, 0, COPY_BUFFER_SIZE * 3 + 13, 19, COPY_BUFFER_SIZE + 1];
+    let media_key = DataCenter { media: true, ..KEY };
+    let media_byte = |message: usize, offset: usize| (message + offset % 251) as u8;
+
+    for key in [None, Some(media_key)] {
+        timeout(Duration::from_secs(5), async {
+            let (destination, roots, accepted) =
+                serve_test_socket(false, "kws2.web.telegram.org").await;
+            let route = WebSocketRoute::with_roots(roots);
+            let opened = route
+                .open(key, &[destination], &[0x5a; INIT_LEN])
+                .await
+                .unwrap()
+                .unwrap();
+            let mut upstream = accepted.await.unwrap().unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap().into_data(),
+                [0x5a; INIT_LEN].as_slice()
+            );
+            let (mut client, mut relay) = tokio::io::duplex(8192);
+            let stats = ProxyStats::default();
+            let client_cipher = || Cipher::new(&[8; 32].into(), &[9; 16].into());
+            let relay_stream = route.relay(
+                key,
+                opened,
+                &mut relay,
+                [cipher(), cipher(), cipher(), client_cipher()],
+                Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+                &stats,
+            );
+            let peer =
+                async {
+                    let send = async {
+                        let mut encryption = cipher();
+                        for (message, length) in lengths.into_iter().enumerate() {
+                            let mut bytes: Vec<_> = (0..length)
+                                .map(|offset| media_byte(message, offset))
+                                .collect();
+                            encryption.apply_keystream(&mut bytes);
+                            upstream.send(Message::Binary(bytes.into())).await.unwrap();
+                        }
+                    };
+                    let receive =
+                        async {
+                            let mut decryption = client_cipher();
+                            for (message, length) in lengths.into_iter().enumerate() {
+                                let mut bytes = vec![0; length];
+                                client.read_exact(&mut bytes).await.unwrap();
+                                decryption.apply_keystream(&mut bytes);
+                                assert!(bytes.iter().enumerate().all(|(offset, byte)| {
+                                    *byte == media_byte(message, offset)
+                                }));
+                            }
+                        };
+                    tokio::join!(send, receive);
+                    upstream.close(None).await.unwrap();
+                };
+            let (result, ()) = tokio::join!(relay_stream, peer);
+            result.unwrap();
+            assert_eq!(
+                stats.snapshot().bytes_down,
+                lengths.iter().sum::<usize>() as u64
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application_bytes() {
     timeout(Duration::from_secs(5), async {
         let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;

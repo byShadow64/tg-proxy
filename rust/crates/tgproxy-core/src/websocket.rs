@@ -4,7 +4,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use crate::DataCenter;
+use crate::dns::Resolver;
 use crate::obfuscated::{Cipher, INIT_LEN};
 use crate::packets::Packets;
 use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
@@ -138,6 +139,7 @@ pub(crate) struct WebSocketRoute {
     tls: Arc<ClientConfig>,
     verifier: Arc<WebPkiServerVerifier>,
     dial_slots: Semaphore,
+    resolver: Resolver,
     state: Mutex<RouteState>,
     rotation: AtomicUsize,
 }
@@ -147,6 +149,11 @@ impl WebSocketRoute {
         let mut state = self.state.lock().expect("WebSocket route state");
         state.generation = state.generation.wrapping_add(1);
         state.health.clear();
+    }
+
+    pub(crate) fn network_changed(&self) {
+        self.resolver.reset();
+        self.reset();
     }
 
     fn generation(&self) -> u64 {
@@ -178,6 +185,7 @@ impl WebSocketRoute {
             tls: Arc::new(tls),
             verifier,
             dial_slots: Semaphore::new(8),
+            resolver: Resolver::new(),
             state: Mutex::default(),
             rotation: AtomicUsize::default(),
         }
@@ -414,23 +422,17 @@ impl WebSocketRoute {
         if let Some(address) = destination.address {
             return TcpStream::connect(address).await;
         }
-        connect_dns(&destination.domain).await
+        connect_dns(&self.resolver, &destination.domain).await
     }
 }
 
-pub(crate) async fn connect_dns(domain: &str) -> io::Result<TcpStream> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let slots = SLOTS.get_or_init(|| Arc::new(Semaphore::new(2)));
-    let domain = domain.to_owned();
-    let permit = Arc::clone(slots).acquire_owned().await.expect("DNS pool");
-    let addresses = tokio::task::spawn_blocking(move || {
-        // System DNS isn't cancellable. The permit stays in the worker.
-        let _permit = permit;
-        let source = (domain.as_str(), 443).to_socket_addrs()?;
-        Ok::<_, io::Error>(preferred_addresses(source))
-    })
-    .await
-    .map_err(io::Error::other)??;
+pub(crate) async fn connect_dns(resolver: &Resolver, domain: &str) -> io::Result<TcpStream> {
+    let addresses = resolver
+        .resolve(domain, |name| {
+            let source = (name, 443).to_socket_addrs()?;
+            Ok(preferred_addresses(source))
+        })
+        .await?;
     connect_resolved(&addresses).await
 }
 
@@ -670,7 +672,7 @@ enum UpstreamReader<'a> {
 }
 
 enum Receive<'a> {
-    Streamed(&'a [u8]),
+    Streamed(&'a mut [u8]),
     Buffered(Message),
     Ping(Vec<u8>),
     Pong,
@@ -688,13 +690,18 @@ impl UpstreamReader<'_> {
                 })
             }
             Self::Android(socket) => Ok(match socket.next(buffer).await? {
-                android::Frame::Data(count) => Receive::Streamed(&buffer[..count]),
+                android::Frame::Data(count) => Receive::Streamed(&mut buffer[..count]),
                 android::Frame::Ping(payload) => Receive::Ping(payload),
                 android::Frame::Pong => Receive::Pong,
                 android::Frame::Close(payload) => Receive::Close(payload),
             }),
         }
     }
+}
+
+enum DownlinkData<'a> {
+    Writable(&'a mut [u8]),
+    Shared(&'a [u8]),
 }
 
 async fn transfer(
@@ -795,9 +802,20 @@ async fn transfer(
                 if android {
                     inbound.send_replace(Instant::now());
                 }
-                let bytes: &[u8] = match message {
-                    Receive::Streamed(data) => data,
-                    Receive::Buffered(Message::Binary(ref data)) => data,
+                let mut owned;
+                let shared;
+                let mut data = match message {
+                    Receive::Streamed(data) => DownlinkData::Writable(data),
+                    Receive::Buffered(Message::Binary(data)) => match data.try_into_mut() {
+                        Ok(data) => {
+                            owned = data;
+                            DownlinkData::Writable(&mut owned)
+                        }
+                        Err(data) => {
+                            shared = data;
+                            DownlinkData::Shared(&shared)
+                        }
+                    },
                     Receive::Ping(data) => {
                         write_boundary(true, async {
                             to_relay.lock().await.control(10, data).await
@@ -821,13 +839,17 @@ async fn transfer(
                     }
                     _ => continue,
                 };
-                if !bytes.is_empty()
+                let size = match &data {
+                    DownlinkData::Writable(bytes) => bytes.len(),
+                    DownlinkData::Shared(bytes) => bytes.len(),
+                };
+                if size != 0
                     && matches!(*reply.borrow(), FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
                 {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 if let Some(feedback) = &feedback
-                    && !bytes.is_empty()
+                    && size != 0
                     && reply.send_if_modified(|phase| {
                         if *phase == FirstReply::Confirmed {
                             false
@@ -841,12 +863,25 @@ async fn transfer(
                         .route
                         .confirm(feedback.key, feedback.destination, feedback.generation);
                 }
-                for segment in bytes.chunks(COPY_BUFFER_SIZE) {
-                    let mut payload = segment.to_vec();
-                    relay_read.apply_keystream(&mut payload);
-                    client_write.apply_keystream(&mut payload);
+                // Shared desktop frames retain their original bytes. Allocate
+                // scratch only for this message and reuse it across its writes.
+                let mut scratch = Vec::new();
+                for offset in (0..size).step_by(COPY_BUFFER_SIZE) {
+                    let range = offset..size.min(offset + COPY_BUFFER_SIZE);
+                    let payload = match &mut data {
+                        DownlinkData::Writable(bytes) => &mut bytes[range],
+                        DownlinkData::Shared(bytes) => {
+                            let segment = &bytes[range];
+                            scratch.clear();
+                            scratch.reserve_exact(segment.len());
+                            scratch.extend_from_slice(segment);
+                            &mut scratch
+                        }
+                    };
+                    relay_read.apply_keystream(payload);
+                    client_write.apply_keystream(payload);
                     write_boundary(android, async {
-                        client_destination.write_all(&payload).await?;
+                        client_destination.write_all(payload).await?;
                         client_destination.flush().await
                     })
                     .await?;
