@@ -56,3 +56,38 @@ class WindowsSettingsSafetyTest(unittest.TestCase):
         links = [parse_qs(urlsplit(call.args[0]).query) for call in clipboard.copy.call_args_list]
         self.assertEqual(links[0], {"server": ["127.0.0.2"], "port": ["15203"], "secret": ["dd" + "1" * 32]})
         self.assertEqual(links[1]["port"], ["15204"])
+
+    def test_open_link_uses_the_registered_windows_handler(self):
+        import windows
+
+        config = dict(tray_common.DEFAULT_CONFIG, port=15204, secret="2" * 32)
+        with patch.object(windows, "connection_config", return_value=config), \
+                patch.object(windows.os, "startfile") as open_link, \
+                patch.object(windows, "pyperclip") as clipboard:
+            windows._on_open_in_telegram()
+        open_link.assert_called_once_with(tray_common.tg_proxy_url(config))
+        clipboard.copy.assert_not_called()
+
+    def test_open_link_fallback_does_not_display_or_log_the_proxy_key(self):
+        import windows
+
+        config = dict(tray_common.DEFAULT_CONFIG, secret="2" * 32)
+        link = tray_common.tg_proxy_url(config)
+        clipboard = Mock()
+        with patch.object(windows, "connection_config", return_value=config), \
+                patch.object(windows.os, "startfile", side_effect=OSError(link)), \
+                patch.object(windows, "pyperclip", clipboard), \
+                patch.object(windows, "_show_info") as info, \
+                patch.object(windows, "_show_error") as error, \
+                self.assertLogs(windows.log, level="INFO") as messages:
+            windows._on_open_in_telegram()
+            clipboard.copy.assert_called_once_with(link)
+            info.assert_called_once_with(windows.t("dialog.open_tg_fail_clipboard"))
+            error.assert_not_called()
+            clipboard.copy.side_effect = RuntimeError(link)
+            windows._on_open_in_telegram()
+            error.assert_called_once_with(windows.t("dialog.open_tg_unavailable"))
+
+        self.assertNotIn(config["secret"], repr(info.call_args))
+        self.assertNotIn(config["secret"], repr(error.call_args))
+        self.assertNotIn(config["secret"], "\n".join(messages.output))

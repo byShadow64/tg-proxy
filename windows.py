@@ -17,7 +17,6 @@ set_application_identity()
 import os
 import threading
 import time
-import webbrowser
 import winreg
 
 from pathlib import Path
@@ -460,23 +459,20 @@ def _on_open_in_telegram(icon=None, item=None) -> None:
     url = tg_proxy_url(connection_config(_config))
     log.info("Opening proxy link in Telegram")
     try:
-        if not webbrowser.open(url):
-            raise RuntimeError
-    except Exception:
-        log.info("Browser open failed, copying to clipboard")
-        if pyperclip is None:
-            _show_error(
-                t("dialog.open_tg_fail_manual", url=url)
-            )
-            return
-        try:
-            pyperclip.copy(url)
-            _show_info(
-                t("dialog.open_tg_fail_clipboard", url=url)
-            )
-        except Exception as exc:
-            log.error("Clipboard copy failed: %s", exc)
-            _show_error(t("dialog.copy_fail", error=exc))
+        os.startfile(url)
+        return
+    except OSError:
+        log.info("Windows could not open the Telegram link")
+    if pyperclip is None:
+        _show_error(t("dialog.open_tg_unavailable"))
+        return
+    try:
+        pyperclip.copy(url)
+    except Exception as exc:
+        log.warning("Clipboard copy failed (%s)", type(exc).__name__)
+        _show_error(t("dialog.open_tg_unavailable"))
+    else:
+        _show_info(t("dialog.open_tg_fail_clipboard"))
 
 
 def _on_copy_link(icon=None, item=None) -> None:
@@ -488,8 +484,8 @@ def _on_copy_link(icon=None, item=None) -> None:
     try:
         pyperclip.copy(url)
     except Exception as exc:
-        log.error("Clipboard copy failed: %s", exc)
-        _show_error(t("dialog.copy_fail", error=exc))
+        log.warning("Clipboard copy failed (%s)", type(exc).__name__)
+        _show_error(t("dialog.copy_fail"))
 
 
 def _on_restart(icon=None, item=None) -> None:

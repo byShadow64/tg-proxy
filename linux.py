@@ -13,11 +13,11 @@ import pyperclip
 import pystray
 from PIL import Image, ImageTk
 
-from proxy import __version__, get_link_host
+from proxy import __version__
 
 from utils.tray_common import (
     APP_NAME, DEFAULT_CONFIG, FIRST_RUN_MARKER, IS_FROZEN, LOG_FILE,
-    acquire_lock, bootstrap, check_ipv6_warning, check_update_async,
+    acquire_lock, bootstrap, check_ipv6_warning, check_update_async, connection_config,
     ctk_run_dialog, ensure_ctk_thread, ensure_dirs, load_config, load_icon,
     log, quit_ctk, release_lock, restart_proxy,
     save_config, start_proxy, stop_proxy, tg_proxy_url,
@@ -80,24 +80,39 @@ def _apply_window_icon(root) -> None:
 
 
 def _on_open_in_telegram(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+    url = tg_proxy_url(connection_config(_config))
+    # On some desktops the launcher lives as long as the application it starts.
+    threading.Thread(target=_open_telegram_link, args=(url,),
+                     daemon=True, name="telegram-open").start()
+
+
+def _open_telegram_link(url: str) -> None:
     log.info("Opening proxy link in Telegram")
     try:
+        subprocess.run(["xdg-open", url], check=True, env=relaunch_env(),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.SubprocessError):
+        if _copy_proxy_link(url):
+            _show_info(t("dialog.open_tg_fail_clipboard"))
+        else:
+            _show_error(t("dialog.open_tg_unavailable"))
+
+
+def _copy_proxy_link(url: str) -> bool:
+    try:
         pyperclip.copy(url)
-        _show_info(t("dialog.copy_ok", url=url))
-    except Exception as exc:
-        log.error("Clipboard copy failed: %s", exc)
-        _show_error(t("dialog.copy_fail", error=exc))
+    except (OSError, pyperclip.PyperclipException, subprocess.SubprocessError):
+        log.warning("Clipboard copy failed")
+        return False
+    return True
 
 
 def _on_copy_link(icon=None, item=None) -> None:
-    url = tg_proxy_url(_config)
+    url = tg_proxy_url(connection_config(_config))
     log.info("Copying proxy link to clipboard")
-    try:
-        pyperclip.copy(url)
-    except Exception as exc:
-        log.error("Clipboard copy failed: %s", exc)
-        _show_error(t("dialog.copy_fail", error=exc))
+    if not _copy_proxy_link(url):
+        _show_error(t("dialog.copy_fail"))
 
 
 def _on_restart(icon=None, item=None) -> None:
@@ -196,9 +211,10 @@ def _show_first_run() -> None:
         FIRST_RUN_MARKER.touch()
         return
 
-    host = _config.get("host", DEFAULT_CONFIG["host"])
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    secret = _config.get("secret", DEFAULT_CONFIG["secret"])
+    connection = connection_config(_config)
+    host = connection.get("host", DEFAULT_CONFIG["host"])
+    port = connection.get("port", DEFAULT_CONFIG["port"])
+    secret = connection.get("secret", DEFAULT_CONFIG["secret"])
 
     def _build(done: threading.Event) -> None:
         theme = ctk_theme_for_platform()
@@ -296,11 +312,8 @@ def _install_update(kind: str, asset: dict, page_url: str) -> None:
 
 
 def _build_menu():
-    host = _config.get("host", DEFAULT_CONFIG["host"])
-    port = _config.get("port", DEFAULT_CONFIG["port"])
-    link_host = get_link_host(host)
     items = [
-        pystray.MenuItem(t("tray.open_telegram", host=link_host, port=port), _on_open_in_telegram, default=True),
+        pystray.MenuItem(t("dashboard.open_telegram"), _on_open_in_telegram, default=True),
         pystray.MenuItem(t("tray.copy_link"), _on_copy_link),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(t("tray.restart"), _on_restart),
