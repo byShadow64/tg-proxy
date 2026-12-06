@@ -225,6 +225,88 @@ async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
 }
 
 #[tokio::test]
+async fn media_route_learns_from_a_forwarded_response_after_its_first_request() {
+    timeout(Duration::from_secs(5), async {
+        let key = DataCenter { media: true, ..KEY };
+        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let previously_measured = Destination::dns(
+            "kws2.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        );
+        let route = WebSocketRoute::with_roots(roots);
+        let routes = [previously_measured, active.clone()];
+        RouteFeedback {
+            route: &route,
+            key,
+            destination: &routes[0],
+            generation: route.generation(),
+        }
+        .observe_media(
+            media::Observation::FirstResponse(Duration::from_secs(2)),
+            Instant::now(),
+        );
+        let opened = route
+            .open(Some(key), &[active], &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(128);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            Some(key),
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        let peer = async {
+            let request = encrypted_packet();
+            client.write_all(&request).await.unwrap();
+            assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            upstream
+                .send(Message::Binary(vec![4; 4].into()))
+                .await
+                .unwrap();
+            let mut short = [0; 4];
+            client.read_exact(&mut short).await.unwrap();
+            assert_eq!(short, [4; 4]);
+            assert_eq!(
+                route.candidates(Some(key), &routes),
+                vec![&routes[0], &routes[1]]
+            );
+
+            upstream
+                .send(Message::Binary(vec![5; 64].into()))
+                .await
+                .unwrap();
+            let mut body = [0; 64];
+            client.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, [5; 64]);
+            upstream.close(None).await.unwrap();
+            assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
+        };
+        let (result, ()) = tokio::join!(transfer, peer);
+        result.unwrap();
+        assert_eq!(
+            route.candidates(Some(key), &routes),
+            vec![&routes[1], &routes[0]]
+        );
+        assert_eq!(stats.snapshot().bytes_up, 8);
+        assert_eq!(stats.snapshot().bytes_down, 68);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn streaming_parser_defers_coalesced_bytes_until_after_upgrade() {
     let response = b"HTTP/1.1 101 WebSocket\r\n\r\n";
     let raw = [response.as_slice(), &[0x82, 2, 17, 18]].concat();
@@ -348,6 +430,77 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
     planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
         planner.candidates(Some(KEY), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
+    let routes = [
+        Destination::dns(
+            "route-a.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Direct,
+        ),
+        Destination::dns(
+            "route-b.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+    ];
+    let worker = [Destination::dns(
+        "worker.example.org".into(),
+        "/apiws".into(),
+        WebSocketKind::Worker,
+    )];
+    let key = DataCenter { media: true, ..KEY };
+    let route = WebSocketRoute::telegram();
+    let feedback = RouteFeedback {
+        route: &route,
+        key,
+        destination: &routes[1],
+        generation: route.generation(),
+    };
+    let measure = || {
+        feedback.observe_media(
+            media::Observation::FirstResponse(Duration::from_millis(40)),
+            Instant::now(),
+        );
+    };
+
+    measure();
+    assert_eq!(
+        route.candidates(Some(key), &routes),
+        vec![&routes[1], &routes[0]]
+    );
+    for other in [
+        KEY,
+        DataCenter { id: 4, ..key },
+        DataCenter { test: true, ..key },
+    ] {
+        assert_eq!(
+            route.candidates(Some(other), &routes),
+            vec![&routes[0], &routes[1]]
+        );
+    }
+    assert_eq!(route.candidates(Some(key), &worker), vec![&worker[0]]);
+
+    route.cool_down(Some(key), &routes[1], feedback.generation);
+    assert_eq!(route.candidates(Some(key), &routes), vec![&routes[0]]);
+    advance(COOLDOWN).await;
+    assert_eq!(
+        route.candidates(Some(key), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+    measure();
+    assert_eq!(
+        route.candidates(Some(key), &routes),
+        vec![&routes[1], &routes[0]]
+    );
+    route.network_changed();
+    measure();
+    assert_eq!(
+        route.candidates(Some(key), &routes),
         vec![&routes[0], &routes[1]]
     );
 }
