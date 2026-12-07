@@ -107,9 +107,45 @@ class UpdateRuntimeInstrumentedTest {
     @Test fun installerReceiverIsPrivateAndSilentInstallPermissionIsDeclared() {
         val receiver = context.packageManager.getReceiverInfo(android.content.ComponentName(context, UpdateInstallReceiver::class.java), 0)
         assertFalse(receiver.exported)
+        val restartReceiver = context.packageManager.getReceiverInfo(
+            android.content.ComponentName(context, ProxyPackageReplacedReceiver::class.java), 0,
+        )
+        assertFalse(restartReceiver.exported)
         @Suppress("DEPRECATION")
         val info = context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
         assertTrue("android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" in info.requestedPermissions.orEmpty())
+    }
+
+    @Test fun prepareProxyForPackageReplacement() {
+        val arguments = InstrumentationRegistry.getArguments()
+        val mode = arguments.getString("proxyReplacementFixture")
+        assumeTrue(mode in listOf("running", "stopped"))
+        assumeTrue("Only owned Android emulators may exercise package replacement", Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val target = checkNotNull(arguments.getString("proxyReplacementTarget")).toLong()
+        assertTrue(target > BuildConfig.VERSION_CODE)
+        val port = java.net.ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        ActivityScenario.launch<MainActivity>(Intent(context, MainActivity::class.java)).use { activity ->
+            waitFor { AppRuntime.state.value.hasSavedSettings && !AppRuntime.state.value.isSaving }
+            activity.onActivity { AppRuntime.save(io.github.byshadow64.tgproxy.ui.ProxySettingsUi(localPort = port.toString())) }
+            waitFor { !AppRuntime.state.value.isSaving && AppRuntime.state.value.settings.localPort == port.toString() }
+            activity.onActivity {
+                androidx.core.content.ContextCompat.startForegroundService(it,
+                    Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START))
+            }
+            waitFor { AppRuntime.runningSettings()?.port == port }
+            assertFalse(ProxyUpdateResume.pending(context, target))
+            ProxyUpdateResume.arm(context, 42, target)
+            assertTrue(ProxyUpdateResume.pending(context, target))
+            if (mode == "stopped") {
+                activity.onActivity { it.startService(Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_STOP)) }
+                waitFor { AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPED }
+                assertFalse(ProxyUpdateResume.pending(context, target))
+            }
+            emit("proxy-replacement-ready", JSONObject().put("expectedToResume", mode == "running").put("port", port))
+            // The host now replaces the APK while the instrumentation and original process are alive.
+            Thread.sleep(90_000)
+            fail("PACKAGE_REPLACEMENT_NOT_PERFORMED")
+        }
     }
 
     @Test fun installedVersionCannotBeInstalledAgain() {

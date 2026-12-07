@@ -54,8 +54,9 @@ from utils.tray_common import (
     acquire_lock, bootstrap, check_ipv6_warning, check_update_async, connection_config, ctk_run_dialog,
     diagnostics_snapshot,
     ensure_ctk_thread, ensure_dirs, load_config, load_icon, log,
-    proxy_running, proxy_listener_ready, quit_ctk, release_lock, restart_proxy,
-    save_config, start_proxy, stop_proxy, tg_proxy_url,
+    proxy_running, proxy_listener_ready, quit_ctk, recover_proxy_after_update_stop,
+    release_lock, restart_proxy, save_config, start_proxy, stop_proxy,
+    stop_proxy_for_update, tg_proxy_url,
 )
 from utils.update_check import find_asset, get_status
 from utils.windows_update import apply_update, asset_name
@@ -81,6 +82,7 @@ _config: dict = {}
 _exiting = False
 _win_mutex_handle = None
 _update_flow_lock = threading.Lock()
+_update_install_lock = threading.Lock()
 _dashboard_window = None
 _dashboard_view = None
 _dashboard_opening = False
@@ -308,7 +310,14 @@ def update_ctk_form(
 
 
 def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
+    if not _update_install_lock.acquire(blocking=False):
+        if set_status:
+            set_status(t("dashboard.update_progress_busy"))
+        return
+
     restarting = False
+    pending_stop = None
+    recovery_started = False
 
     def _step(msg: str) -> None:
         log.info("Update: %s", msg)
@@ -316,23 +325,35 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
             set_status(msg)
 
     def _before_restart() -> None:
-        nonlocal restarting
-        if automatic and (_exiting or not _config.get("check_updates", True)
-                          or not _config.get("auto_install_updates", True)):
-            raise RuntimeError("Automatic update was cancelled before installation")
+        nonlocal restarting, pending_stop
+        if _exiting or (automatic and (not _config.get("check_updates", True)
+                                     or not _config.get("auto_install_updates", True))):
+            raise RuntimeError("Update was cancelled before installation")
         _step(t("update.restarting"))
-        if not stop_proxy():
+        stopped, pending_stop = stop_proxy_for_update()
+        if not stopped:
             raise TimeoutError("The proxy did not stop; the update was cancelled")
         restarting = True
         release_lock()
         _release_win_mutex()
 
-    _step(t("update.downloading"))
+    def _recover() -> None:
+        try:
+            recover_proxy_after_update_stop(pending_stop, _config, _show_error, lambda: _exiting)
+        finally:
+            _update_install_lock.release()
+
     try:
+        _step(t("update.downloading"))
         apply_update(asset, _before_restart)
     except Exception as exc:
         log.exception("Update failed")
-        if restarting:
+        if pending_stop is not None and not _exiting:
+            # The installer has cancelled the transaction. Preserve ownership
+            # and wait off the UI thread for the interrupted shutdown to finish.
+            threading.Thread(target=_recover, daemon=True, name="update-recovery").start()
+            recovery_started = True
+        elif restarting and not _exiting:
             mutex = _acquire_win_mutex()
             if mutex is True or mutex is None and acquire_lock():
                 start_proxy(_config, _show_error)
@@ -341,8 +362,11 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
             set_status(msg)
         elif not automatic:
             _show_error(msg)
-        return
-    os._exit(0)
+    else:
+        os._exit(0)
+    finally:
+        if not recovery_started:
+            _update_install_lock.release()
 
 
 def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:

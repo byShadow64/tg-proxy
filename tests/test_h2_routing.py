@@ -1,4 +1,5 @@
 """H2 belongs to CF fallback, never to the direct route."""
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -94,3 +95,52 @@ class H2RoutingTest(unittest.IsolatedAsyncioTestCase):
                         h2_pool=pool, proto_tag=PROTO_TAG_INTERMEDIATE)
                 self.assertTrue(result)
                 self.assertEqual(calls, expected)
+
+    async def test_cf_route_setups_share_one_deadline_before_trying_direct_tcp(self):
+        loop = asyncio.get_running_loop()
+        clock = loop.time()
+        attempts = []
+
+        async def connect(host, domain, *, timeout, **kwargs):
+            nonlocal clock
+            attempts.append((host, timeout))
+            clock += timeout
+            raise asyncio.TimeoutError()
+
+        async def open_h2(*args):
+            nonlocal clock
+            clock += 2
+            return None
+
+        domains = [f'relay{index}.example' for index in range(20)]
+        pool = SimpleNamespace(open=AsyncMock(side_effect=open_h2))
+        with patch.object(loop, 'time', side_effect=lambda: clock), \
+                patch.object(proxy_config, 'fallback_cfproxy', True), \
+                patch.object(proxy_config, 'cfproxy_worker_domains', ['worker.example']), \
+                patch.object(bridge.cf_worker_pool, 'get', AsyncMock(return_value=None)), \
+                patch.object(bridge.balancer, 'get_domains_for_dc', return_value=domains), \
+                patch.object(bridge.RawWebSocket, 'connect', side_effect=connect), \
+                patch.object(bridge, 'CF_FALLBACK_TIMEOUT', 12.0), \
+                patch.object(bridge, 'CF_WS_ATTEMPT_TIMEOUT', 3.0), \
+                patch.object(bridge, '_tcp_fallback', AsyncMock(return_value=True)) as tcp:
+            self.assertTrue(await bridge.do_fallback(
+                Mock(), Mock(), b'', 'test', 2, False, True, '', Mock(),
+                h2_pool=pool, proto_tag=PROTO_TAG_INTERMEDIATE))
+        self.assertEqual(attempts, [('worker.example', 3.0), ('kws2.relay0.example', 3.0),
+                                    ('kws2.relay1.example', 3.0), ('kws2.relay2.example', 1.0)])
+        pool.open.assert_awaited_once()
+        tcp.assert_awaited_once()
+
+    async def test_cf_socket_is_closed_if_sending_relay_init_fails(self):
+        websocket = Mock(send=AsyncMock(side_effect=ConnectionResetError), close=AsyncMock())
+        with patch.object(proxy_config, 'fallback_cfproxy', True), \
+                patch.object(proxy_config, 'cfproxy_worker_domains', []), \
+                patch.object(bridge.balancer, 'get_domains_for_dc', return_value=['relay.example']), \
+                patch.object(bridge.balancer, 'update_domain_for_dc'), \
+                patch.object(bridge.RawWebSocket, 'connect', return_value=websocket), \
+                patch.object(bridge, 'bridge_ws_reencrypt', AsyncMock()) as relay:
+            with self.assertRaises(ConnectionResetError):
+                await bridge.do_fallback(Mock(), Mock(), b'init', 'test', 2, False, False, '', Mock())
+        websocket.send.assert_awaited_once_with(b'init')
+        websocket.close.assert_awaited_once()
+        relay.assert_not_awaited()

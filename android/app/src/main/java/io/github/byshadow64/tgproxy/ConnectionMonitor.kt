@@ -11,9 +11,11 @@ import android.net.NetworkCapabilities
 import android.net.RouteInfo
 import android.os.Build
 import android.os.PowerManager
+import android.system.OsConstants
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.IdentityHashMap
 
@@ -27,6 +29,7 @@ internal data class DefaultNetworkPath(
     val privateDnsActive: Boolean,
     val privateDnsServer: String?,
     val routes: Set<RouteInfo>,
+    val temporaryIpv6: Set<InetAddress> = emptySet(),
 )
 
 /** The source has no network probes; tokens identify successive platform default networks. */
@@ -134,12 +137,16 @@ internal class AndroidDefaultNetworkSource(
                 val privateDns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     properties.isPrivateDnsActive to properties.privateDnsServerName
                 } else false to null
+                val linkAddresses = properties.linkAddresses
                 listener.onPathChanged(network, DefaultNetworkPath(
                     properties.interfaceName,
-                    properties.linkAddresses.map { it.address to it.prefixLength }.toSet(),
+                    linkAddresses.map { it.address to it.prefixLength }.toSet(),
                     properties.dnsServers.toList(),
                     privateDns.first, privateDns.second,
                     properties.routes.toSet(),
+                    linkAddresses.mapNotNullTo(mutableSetOf()) {
+                        it.address.takeIf { address -> address is Inet6Address && it.flags and OsConstants.IFA_F_TEMPORARY != 0 }
+                    },
                 ))
             }
 

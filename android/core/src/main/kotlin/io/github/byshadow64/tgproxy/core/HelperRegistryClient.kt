@@ -15,6 +15,7 @@ import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 enum class RegistryFailureCode { INVALID_ADDRESS, NOT_CONFIGURED, UNKNOWN_HELPER, DEVICE_NOT_REGISTERED, DEVICE_DENIED, RATE_LIMITED, UNVERIFIED_REGISTRY, REJECTED, TIMEOUT, CANCELLED }
@@ -150,25 +151,34 @@ class HelperRegistryClient(
     private val lock = ReentrantLock()
     private var registered = false
     private var cached: RegisteredHelperLease? = null
-    private class Negative(val code: RegistryFailureCode, val untilNanos: Long)
+    private val networkEpoch = AtomicLong()
+    private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long) {
+        fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 &&
+            (code != RegistryFailureCode.TIMEOUT || epoch == currentEpoch)
+    }
     private val negatives = object : LinkedHashMap<String, Negative>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Negative>?) = size > 8
     }
     private var serviceNegative: Negative? = null
+
+    /** A timeout on the previous path must not hold back the new one. Do not wait for an in-flight request. */
+    fun networkChanged() { networkEpoch.incrementAndGet() }
 
     fun lease(input: String, forceRefresh: Boolean = false, cancelled: () -> Boolean = { false }): RegisteredHelperLease {
         val target = numericIp(input)
         try {
             while (!lock.tryLock(50, TimeUnit.MILLISECONDS)) checkCancelled(cancelled)
         } catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw RegistryException(RegistryFailureCode.CANCELLED) }
+        val epoch = networkEpoch.get()
         var negativeHit = false
         try {
             checkCancelled(cancelled)
             val now = clockSeconds()
             if (!forceRefresh) {
                 cached?.let { if (it.ip == target && it.expiresAt - now >= 30 && now >= it.issuedAt - 30) return it }
-                val negative = serviceNegative?.takeIf { it.untilNanos - monotonicNanos() > 0 }
-                    ?: negatives[target]?.takeIf { it.untilNanos - monotonicNanos() > 0 }
+                val nowNanos = monotonicNanos()
+                val negative = serviceNegative?.takeIf { it.active(nowNanos, epoch) }
+                    ?: negatives[target]?.takeIf { it.active(nowNanos, epoch) }
                 if (negative != null) { negativeHit = true; throw RegistryException(negative.code) }
             }
             if (!registered) register(cancelled)
@@ -187,19 +197,19 @@ class HelperRegistryClient(
             negatives.remove(target); serviceNegative = null
             return result
         } catch (e: RegistryException) {
-            if (!negativeHit && e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS)) rememberFailure(target, e)
+            if (!negativeHit && e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS)) rememberFailure(target, e, epoch)
             throw e
         }
         catch (_: Exception) {
-            val failure = RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY); rememberFailure(target, failure); throw failure
+            val failure = RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY); rememberFailure(target, failure, epoch); throw failure
         }
         finally { lock.unlock() }
     }
 
-    private fun rememberFailure(target: String, failure: RegistryException) {
+    private fun rememberFailure(target: String, failure: RegistryException, epoch: Long) {
         val seconds = if (failure.code in setOf(RegistryFailureCode.DEVICE_DENIED, RegistryFailureCode.RATE_LIMITED))
             maxOf(60, failure.cooldownSeconds ?: 60).coerceAtMost(300) else 15
-        val negative = Negative(failure.code, monotonicNanos() + TimeUnit.SECONDS.toNanos(seconds))
+        val negative = Negative(failure.code, monotonicNanos() + TimeUnit.SECONDS.toNanos(seconds), epoch)
         negatives[target] = negative
         if (failure.code != RegistryFailureCode.UNKNOWN_HELPER) serviceNegative = negative
     }

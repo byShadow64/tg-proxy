@@ -231,6 +231,35 @@ class HelperRegistryClientTest {
         assertEquals(0, identity.proofs) // No reused or fabricated challenge, no background retry.
     }
 
+    @Test fun networkChangeRetiresOldTimeoutsButRespectsRegistryCooldowns() {
+        val server = Registry()
+        var requests = 0
+        var changedDuringOldRequest = false
+        var rateLimited = false
+        lateinit var client: HelperRegistryClient
+        client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+            if (path == "/v1/register" && rateLimited) {
+                requests++
+                throw RegistryHttpException(429, "rate_limited", 60)
+            }
+            if (path == "/v1/challenge" && !changedDuringOldRequest) {
+                requests++
+                changedDuringOldRequest = true
+                client.networkChanged()
+                throw RegistryException(RegistryFailureCode.TIMEOUT)
+            }
+            server.post(path, body, cancel)
+        }, server.signer.public.encoded, server.identity) { server.now }
+
+        assertEquals(RegistryFailureCode.TIMEOUT, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+        rateLimited = true
+        assertEquals(RegistryFailureCode.RATE_LIMITED, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+        assertEquals(2, requests)
+        client.networkChanged()
+        assertEquals(RegistryFailureCode.RATE_LIMITED, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+        assertEquals(2, requests)
+    }
+
     @Test fun garbageCollectedRegistrationUsesSameKeyAndRetriesEnrollmentOnlyOnce() {
         val registry = Registry(); var missing = false; var alwaysMissing = false
         val transport = RegistryTransport { path, body, cancel ->

@@ -396,11 +396,15 @@ object UpdateManager {
                 mutable.update { it.copy(phase = UpdatePhase.INSTALLING) }
                 val intent = Intent(context, UpdateInstallReceiver::class.java).setAction(context.packageName + ".UPDATE_RESULT")
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                runCatching { ProxyUpdateResume.arm(context, newSession, offer.versionCode) }
                 kotlin.check(!token.get())
                 session.commit(PendingIntent.getBroadcast(context, newSession, intent, flags).intentSender)
             }
         } catch (error: Exception) {
-            sessionId?.let { abandonOwnedSession(it) }
+            sessionId?.let {
+                abandonOwnedSession(it)
+                runCatching { ProxyUpdateResume.cancel(context, it) }
+            }
             preferences.edit().remove("session").apply()
             installerActive = false
             if (!validatedApk && !token.get()) verifiedApkSha = null
@@ -416,6 +420,7 @@ object UpdateManager {
             if (session.appPackageName == context.packageName && session.sessionId != keep) abandonOwnedSession(session.sessionId)
         }
         if (keep == null) {
+            runCatching { if (!ProxyUpdateResume.pending(context)) ProxyUpdateResume.cancel(context, saved) }
             preferences.edit().remove("session").apply()
             installerActive = false
             confirmation.replace(null)
@@ -470,6 +475,7 @@ object UpdateManager {
 
     private fun finishFailedInstallation(session: Int) {
         abandonOwnedSession(session)
+        runCatching { ProxyUpdateResume.cancel(context, session) }
         preferences.edit().remove("session").apply()
         installerActive = false
         confirmation.replace(null)

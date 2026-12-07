@@ -789,6 +789,35 @@ def stop_proxy() -> bool:
         return True
 
 
+def stop_proxy_for_update() -> tuple[bool, Optional[tuple[threading.Thread, int]]]:
+    """Record an unfinished stop initiated by this update, if any."""
+    with _proxy_lifecycle_lock:
+        thread = _proxy_thread
+        request = _proxy_stop_requested
+        recoverable = thread is not None and request is not None and not request.is_set()
+        stopped = stop_proxy()
+        return stopped, (thread, _proxy_diagnostics_state[0]) if not stopped and recoverable else None
+
+
+def recover_proxy_after_update_stop(
+    pending: tuple[threading.Thread, int], cfg: dict,
+    on_error: Callable[[str], None], is_exiting: Callable[[], bool],
+) -> bool:
+    """Restore only the worker this update stopped, after it really exits."""
+    thread, generation = pending
+    while thread is not threading.current_thread():
+        with _proxy_lifecycle_lock:
+            if (is_exiting() or _proxy_thread is not thread
+                    or _proxy_diagnostics_state[0] != generation):
+                return False
+            if not thread.is_alive():
+                log.info("Restoring proxy after cancelled update")
+                return start_proxy(cfg, on_error)
+        # A later manual stop, restart or app exit can supersede this request.
+        thread.join(timeout=0.25)
+    return False
+
+
 def restart_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
     with _proxy_lifecycle_lock:
         log.info("Restarting proxy...")
