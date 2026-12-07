@@ -16,13 +16,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 
 /** No Telegram peer: a real running background listener must not poll routes or move payload. */
 @RunWith(AndroidJUnit4::class)
 class IdleTrafficInstrumentedTest {
-    private fun waitUntil(label: String, condition: () -> Boolean) {
-        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+    private fun waitUntil(label: String, timeoutMillis: Long = 20_000, condition: () -> Boolean) {
+        val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
         while (System.nanoTime() < end) {
             if (condition()) return
             Thread.sleep(40)
@@ -58,6 +60,7 @@ class IdleTrafficInstrumentedTest {
                 android.os.ParcelFileDescriptor.AutoCloseInputStream(
                     instrumentation.uiAutomation.executeShellCommand("input keyevent 3")
                 ).use { it.readBytes() }
+                waitUntil("IDLE_ACTIVITY_STILL_VISIBLE") { AppRuntime.visibleMainActivities.value == 0 }
                 Thread.sleep(20_000)
                 val after = AppRuntime.state.value.metrics
                 val rxAfter = TrafficStats.getUidRxBytes(uid)
@@ -72,13 +75,24 @@ class IdleTrafficInstrumentedTest {
                     assertTrue("IDLE_UNSOLICITED_RX", rxAfter - rx in 0L..16_384L)
                     assertTrue("IDLE_UNSOLICITED_TX", txAfter - tx in 0L..16_384L)
                 }
+                val port = requireNotNull(AppRuntime.state.value.runningPort)
+                // Accept a fresh connection while the UI is hidden and the idle ticker is waiting.
+                Socket(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port).use {
+                    waitUntil("IDLE_SAMPLING_MISSED_NEW_CONNECTION", 2_500) {
+                        AppRuntime.state.value.metrics.activeConnections == 1
+                    }
+                }
+                waitUntil("IDLE_SAMPLING_MISSED_CONNECTION_CLOSE", 2_500) {
+                    AppRuntime.state.value.metrics.activeConnections == 0
+                }
                 val result = JSONObject().put("actualProductionService", true).put("homeBackgroundSeconds", 20)
                     .put("noTelegramPeer", true).put("payloadBytesSent", after.bytesSent - before.bytesSent)
                     .put("payloadBytesReceived", after.bytesReceived - before.bytesReceived)
                     .put("uidCountersAvailable", countersAvailable)
                     .put("uidRxDelta", if (countersAvailable) rxAfter - rx else JSONObject.NULL)
                     .put("uidTxDelta", if (countersAvailable) txAfter - tx else JSONObject.NULL)
-                    .put("backgroundServiceAlive", true).put("dozeOrPhysicalOemTested", false)
+                    .put("backgroundServiceAlive", true).put("newConnectionResumesMetrics", true)
+                    .put("dozeOrPhysicalOemTested", false)
                 instrumentation.sendStatus(0, Bundle().apply {
                     putString("tgproxy_receipt_name", "idle-background-traffic")
                     putString("tgproxy_receipt_json", result.toString())

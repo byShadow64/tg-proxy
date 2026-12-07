@@ -46,8 +46,8 @@ android {
         applicationId = "io.github.byshadow64.tgproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 29
-        versionName = "0.1.27-dev"
+        versionCode = 30
+        versionName = "0.1.28-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "RUST_PROXY", "false")
     }

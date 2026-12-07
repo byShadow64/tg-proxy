@@ -20,6 +20,19 @@ const INVALID_CONFIGURATION: i32 = -3;
 const PORT_UNAVAILABLE: i32 = -4;
 const PROBE: i64 = 0;
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+const COUNTER_COUNT: usize = 9;
+
+type JniEnv = *mut *const JniArrayFunctions;
+
+// JNI specifies GetArrayLength and SetLongArrayRegion at offsets 171 and 212.
+// The intervening entries are pointers and are never called or inspected here.
+#[repr(C)]
+struct JniArrayFunctions {
+    before_get_array_length: [*const c_void; 171],
+    get_array_length: unsafe extern "system" fn(JniEnv, *mut c_void) -> i32,
+    before_set_long_array_region: [*const c_void; 40],
+    set_long_array_region: unsafe extern "system" fn(JniEnv, *mut c_void, i32, i32, *const i64),
+}
 
 struct RunningProxy {
     generation: i64,
@@ -114,30 +127,44 @@ fn with_running<R>(generation: i64, read: impl FnOnce(&RunningProxy) -> R) -> Op
     (running.generation == generation && !*running.shutdown.borrow()).then(|| read(running))
 }
 
-fn metric(generation: i64, field: i32) -> i64 {
-    with_running(generation, |run| {
-        let stats = run.stats.snapshot();
-        let value = match field {
-            0 => stats.active,
-            1 => stats.accepted,
-            2 => stats.bytes_up,
-            3 => stats.bytes_down,
-            4 => stats
-                .websocket_connections
-                .saturating_sub(stats.relay_connections)
-                .saturating_sub(stats.worker_connections)
-                .saturating_add(stats.tcp_connections),
-            5 => stats
-                .relay_connections
-                .saturating_add(stats.worker_connections),
-            6 => stats.denied,
-            7 => stats.invalid_handshakes,
-            8 => stats.upstream_failures,
-            _ => return i64::from(FAILED),
-        };
-        i64::try_from(value).unwrap_or(i64::MAX)
-    })
-    .unwrap_or(i64::from(FAILED))
+// The VM supplies the current thread's JNI interface and a local long[] reference.
+// Copy the native counters before entering the VM with no proxy locks held.
+unsafe fn write_snapshot(env: *mut c_void, generation: i64, counters: *mut c_void) -> i32 {
+    let env = env.cast::<*const JniArrayFunctions>();
+    if env.is_null() || counters.is_null() {
+        return FAILED;
+    }
+    let length = COUNTER_COUNT as i32;
+    // SAFETY: The caller guarantees a valid JNI interface and long[] reference.
+    let functions = unsafe { &**env };
+    if unsafe { (functions.get_array_length)(env, counters) } != length {
+        return FAILED;
+    }
+    let Some(stats) = with_running(generation, |run| run.stats.snapshot()) else {
+        return FAILED;
+    };
+    // Counter order matches the Android bridge.
+    let values: [i64; COUNTER_COUNT] = [
+        stats.active,
+        stats.accepted,
+        stats.bytes_up,
+        stats.bytes_down,
+        stats
+            .websocket_connections
+            .saturating_sub(stats.relay_connections)
+            .saturating_sub(stats.worker_connections)
+            .saturating_add(stats.tcp_connections),
+        stats
+            .relay_connections
+            .saturating_add(stats.worker_connections),
+        stats.denied,
+        stats.invalid_handshakes,
+        stats.upstream_failures,
+    ]
+    .map(|value| i64::try_from(value).unwrap_or(i64::MAX));
+    // SAFETY: The array length was checked and the VM copies the complete buffer.
+    unsafe { (functions.set_long_array_region)(env, counters, 0, length, values.as_ptr()) };
+    0
 }
 
 fn await_activity(generation: i64, known: i32) -> i32 {
@@ -193,7 +220,7 @@ fn start_android(port: i32, maximum: i32, high: i64, low: i64) -> Result<i64, i3
     Ok(generation)
 }
 
-// Only primitive values cross JNI. The environment and receiver are never dereferenced.
+// The probe and the production bridge share the same local listener and statistics.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_byshadow64_tgproxy_RustProxyInstrumentedTest_nativeStart(
     _env: *mut c_void,
@@ -221,11 +248,14 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_RustProxyInstrumentedTe
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_byshadow64_tgproxy_RustProxyInstrumentedTest_nativeActive(
-    _env: *mut c_void,
+/// # Safety
+/// Called by the JVM with its current JNI interface and a local long[] reference.
+pub unsafe extern "system" fn Java_io_github_byshadow64_tgproxy_RustProxyInstrumentedTest_nativeSnapshot(
+    env: *mut c_void,
     _test: *mut c_void,
+    counters: *mut c_void,
 ) -> i32 {
-    catch_unwind(|| i32::try_from(metric(PROBE, 0)).unwrap_or(FAILED)).unwrap_or(FAILED)
+    catch_unwind(|| unsafe { write_snapshot(env, PROBE, counters) }).unwrap_or(FAILED)
 }
 
 #[unsafe(no_mangle)]
@@ -233,7 +263,7 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     _env: *mut c_void,
     _bridge: *mut c_void,
 ) -> i32 {
-    3
+    4
 }
 
 #[unsafe(no_mangle)]
@@ -287,13 +317,15 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_nativeMetric(
-    _env: *mut c_void,
+/// # Safety
+/// Called by the JVM with its current JNI interface and a local long[] reference.
+pub unsafe extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_nativeSnapshot(
+    env: *mut c_void,
     _bridge: *mut c_void,
     generation: i64,
-    field: i32,
-) -> i64 {
-    catch_unwind(|| metric(generation, field)).unwrap_or(i64::from(FAILED))
+    counters: *mut c_void,
+) -> i32 {
+    catch_unwind(|| unsafe { write_snapshot(env, generation, counters) }).unwrap_or(FAILED)
 }
 
 #[unsafe(no_mangle)]

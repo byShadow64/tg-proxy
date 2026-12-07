@@ -10,6 +10,7 @@ class RustProxyEngine(
 ) : ProxyEngineController {
     @Volatile private var generation = 0L
     private var last = EngineStats()
+    private val counters = LongArray(RustProxyBridge.COUNTER_COUNT)
     private var denied = 0L
     private var invalidHandshakes = 0L
     private var upstreamFailures = 0L
@@ -77,29 +78,26 @@ class RustProxyEngine(
     @Synchronized override fun snapshot(): EngineStats {
         val current = generation
         if (current == 0L) return last.asStopped()
-        val active = RustProxyBridge.nativeMetric(current, RustProxyBridge.ACTIVE)
-        if (active < 0L) return last.asStopped()
+        if (RustProxyBridge.nativeSnapshot(current, counters) != 0) return last.asStopped()
         val next = EngineStats(
             state = EngineState.RUNNING,
             port = config.port,
-            activeConnections = active.toInt(),
-            totalConnections = metric(current, RustProxyBridge.ACCEPTED),
-            bytesUp = metric(current, RustProxyBridge.BYTES_UP),
-            bytesDown = metric(current, RustProxyBridge.BYTES_DOWN),
-            directConnections = metric(current, RustProxyBridge.TELEGRAM_CONNECTIONS),
-            relayConnections = metric(current, RustProxyBridge.RELAY_CONNECTIONS),
+            activeConnections = counters[RustProxyBridge.ACTIVE].toInt(),
+            totalConnections = counters[RustProxyBridge.ACCEPTED],
+            bytesUp = counters[RustProxyBridge.BYTES_UP],
+            bytesDown = counters[RustProxyBridge.BYTES_DOWN],
+            directConnections = counters[RustProxyBridge.TELEGRAM_CONNECTIONS],
+            relayConnections = counters[RustProxyBridge.RELAY_CONNECTIONS],
         )
         val previous = last
         last = next
         if (next.directConnections > previous.directConnections) emit(EventCode.ROUTE_CONNECTED, route = RouteKind.DIRECT_WSS)
         if (next.relayConnections > previous.relayConnections) emit(EventCode.ROUTE_CONNECTED, route = RouteKind.RELAY_WSS)
-        denied = reportIncreased(denied, metric(current, RustProxyBridge.DENIED), EventCode.CONNECTION_LIMIT)
-        invalidHandshakes = reportIncreased(invalidHandshakes, metric(current, RustProxyBridge.INVALID_HANDSHAKES), EventCode.INVALID_HANDSHAKE)
-        upstreamFailures = reportIncreased(upstreamFailures, metric(current, RustProxyBridge.UPSTREAM_FAILURES), EventCode.UPSTREAM_UNAVAILABLE)
+        denied = reportIncreased(denied, counters[RustProxyBridge.DENIED], EventCode.CONNECTION_LIMIT)
+        invalidHandshakes = reportIncreased(invalidHandshakes, counters[RustProxyBridge.INVALID_HANDSHAKES], EventCode.INVALID_HANDSHAKE)
+        upstreamFailures = reportIncreased(upstreamFailures, counters[RustProxyBridge.UPSTREAM_FAILURES], EventCode.UPSTREAM_UNAVAILABLE)
         return last
     }
-
-    private fun metric(current: Long, field: Int) = RustProxyBridge.nativeMetric(current, field).coerceAtLeast(0L)
 
     private fun reportIncreased(previous: Long, current: Long, code: EventCode): Long {
         if (current > previous) emit(code)
@@ -137,11 +135,12 @@ private object RustProxyBridge {
     const val DENIED = 6
     const val INVALID_HANDSHAKES = 7
     const val UPSTREAM_FAILURES = 8
+    const val COUNTER_COUNT = 9
 
     private val compatible: Boolean by lazy {
         try {
             System.loadLibrary("tgproxy_android")
-            nativeAbiVersion() == 3
+            nativeAbiVersion() == 4
         } catch (_: LinkageError) {
             // Older/32-bit devices retain the Kotlin engine without a native library.
             false
@@ -159,6 +158,6 @@ private object RustProxyBridge {
     external fun nativeStop(generation: Long)
     external fun nativeNetworkChanged(generation: Long)
     external fun nativeRefreshRoutes(generation: Long)
-    external fun nativeMetric(generation: Long, field: Int): Long
+    external fun nativeSnapshot(generation: Long, counters: LongArray): Int
     external fun nativeAwaitActivity(generation: Long, known: Int): Int
 }
