@@ -1,4 +1,5 @@
 from contextlib import suppress
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 import socket
 import ssl
@@ -6,11 +7,11 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from helper_enrollment import EnrollmentProof, IPOwnershipVerifier, public_ip
+from helper_enrollment import EnrollmentHTTPServer, EnrollmentProof, IPOwnershipVerifier, public_ip
 from helper_registry import RegistryService, RegistryStore
 from helper_registry_agent import RegistryTransport, disable_helper, enroll_helper, generate_agent_key
 from proxy import registry_protocol as p
@@ -119,6 +120,78 @@ class HelperEnrollmentTest(unittest.TestCase):
         self.assertFalse(self.store.helper(ip="9.9.9.9", include_disabled=True)["rollback_disabled"])
         with self.assertRaisesRegex(p.RegistryError, "denied"):
             enroll_helper(self.transport, self.agent, self.registry.public_key(), "9.9.9.9", "ab" * 32, output, now=1000)
+
+
+class EnrollmentAdmissionTest(unittest.TestCase):
+    def setUp(self):
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.server = EnrollmentHTTPServer(("127.0.0.1", 0), None, tls)
+        self.addCleanup(self.server.server_close)
+
+    def accept_peer(self, address):
+        request = Mock(spec=socket.socket)
+        with patch.object(self.server, "get_request", return_value=(request, address)):
+            self.server._handle_request_noblock()
+        return request
+
+    def test_pre_tls_admission_enforces_peer_and_worker_limits(self):
+        first = ("192.0.2.1", 50000)
+        second = ("192.0.2.2", 50000)
+        third = ("192.0.2.3", 50000)
+        with patch.object(ThreadingHTTPServer, "process_request") as start_worker:
+            self.accept_peer(first)
+            self.accept_peer((first[0], 50001))
+            self.accept_peer((first[0], 50002)).close.assert_called_once()
+            second_request = self.accept_peer(second)
+            self.accept_peer((second[0], 50001))
+            for port in (50000, 50001):
+                self.accept_peer((third[0], port)).close.assert_called_once()
+            self.assertEqual(start_worker.call_count, 4)
+
+            with patch.object(self.server, "finish_request"):
+                self.server.process_request_thread(second_request, second)
+            recovered = self.accept_peer(third)
+            start_worker.assert_called_with(recovered, third)
+
+    def test_worker_start_and_tls_failures_release_peer_admission(self):
+        peer = ("192.0.2.1", 50000)
+        with patch.object(ThreadingHTTPServer, "process_request", side_effect=RuntimeError("worker start failed")):
+            self.accept_peer(peer).close.assert_called_once()
+
+        with patch.object(ThreadingHTTPServer, "process_request") as start_worker:
+            request = self.accept_peer(peer)
+            with patch.object(self.server, "finish_request", side_effect=ssl.SSLError("handshake failed")):
+                self.server.process_request_thread(request, peer)
+            request.close.assert_called_once()
+
+            self.accept_peer(peer)
+            self.accept_peer((peer[0], 50001))
+            self.assertEqual(start_worker.call_count, 3)
+
+    def test_combined_pem_serves_verifiable_enrollment_proof(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key, _ = _make_certificate(Path(directory))
+            combined = Path(directory) / "enrollment.pem"
+            combined.write_bytes(cert.read_bytes() + key.read_bytes())
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(combined, combined)
+            trust = ssl.create_default_context(cafile=str(cert))
+            trust.check_hostname = False  # Synthetic fixture certificate only.
+            agent = ec.generate_private_key(ec.SECP256R1())
+            proof = EnrollmentProof("9.9.9.9", 8444, "ab" * 32, agent, clock=lambda: 1000)
+            with EnrollmentHTTPServer(("127.0.0.1", 0), proof, tls) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True)
+                worker.start()
+                try:
+                    nonce = p.b64encode(b"n" * 32)
+                    transport = RegistryTransport(f"https://127.0.0.1:{server.server_port}")
+                    with patch("helper_registry_agent.ssl.create_default_context", return_value=trust):
+                        reply = transport._exchange("GET", "/.well-known/tgproxy-enroll?challenge=" + nonce, None)
+                    payload = IPOwnershipVerifier.verify_response(reply, proof.ip, nonce, now=1000)
+                    self.assertEqual(payload["fingerprint"], proof.fingerprint)
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=2)
 
 
 class AgentHTTPSDeadlineTest(unittest.TestCase):

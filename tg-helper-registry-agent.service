@@ -17,5 +17,6 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/tg-helper
 ReadOnlyPaths=/etc/tg-helper
+InaccessiblePaths=-/etc/tg-helper/token -/etc/tg-helper/server.key
 CapabilityBoundingSet=
 TasksMax=32

@@ -36,11 +36,10 @@ class RegistryPayloadContractTest(unittest.TestCase):
         source = (ROOT / "helper_registry_renew.sh").read_text(encoding="utf-8")
         self.assertNotIn("tg-helper.service", source)
         self.assertNotIn("server.key", source)
-        self.assertNotIn("server.crt", source)
-        self.assertIn('"/etc/letsencrypt/live/$REGISTRY_CERT_NAME"', source)
-        self.assertIn("-verify_ip", source)
-        self.assertIn("-m 0600", source)
+        self.assertIn('"/etc/letsencrypt/live/$configured_name"', source)
+        self.assertNotIn("--force-renewal", source)
         installer = (ROOT / "deploy_helper_registry.sh").read_text(encoding="utf-8")
+        self.assertIn("-verify_ip", installer)
         self.assertNotIn("--force-renewal", installer)
         prepare = (ROOT / 'deploy_helper.sh').read_text(encoding='utf-8')
         self.assertIn('chmod 0750 "$WORK_DIR/candidate/helper_registry_renew.sh"', prepare)
@@ -48,10 +47,12 @@ class RegistryPayloadContractTest(unittest.TestCase):
     def test_certbot_uses_console_entrypoint_in_candidate_and_renewal(self):
         installer = (ROOT / "deploy_helper_registry.sh").read_text(encoding="utf-8")
         renewal = (ROOT / "tg-helper-certbot-renew.service").read_text(encoding="utf-8")
-        self.assertNotIn("-m certbot", installer + renewal)
+        renewal_script = (ROOT / "helper_registry_renew.sh").read_text(encoding="utf-8")
+        self.assertNotIn("-m certbot", installer + renewal_script)
         self.assertIn('"$WORK_DIR/candidate/venv/bin/certbot" --version', installer)
         self.assertIn('"$WORK_DIR/candidate/venv/bin/certbot" certonly --standalone', installer)
-        self.assertIn('ExecStart=/opt/tg-helper/venv/bin/certbot renew ', renewal)
+        self.assertIn('ExecStart=/opt/tg-helper/helper_registry_renew.sh', renewal)
+        self.assertIn('"$INSTALL_DIR/venv/bin/certbot" renew ', renewal_script)
         commit = (ROOT / "deploy_helper.sh").read_text(encoding="utf-8").split('commit_candidate() {', 1)[1]
         self.assertLess(commit.index('CANDIDATE_MOVED=true'), commit.index('registry_relocate_entrypoints'))
         self.assertLess(commit.index('registry_relocate_entrypoints'), commit.index('systemctl start "$SERVICE"'))
@@ -248,6 +249,50 @@ ALLOW_EXISTING_PRIVATE_UPGRADE=true
 registry_preflight
 ''')
 
+    def test_existing_managed_registry_cannot_use_manual_configuration_mode(self):
+        self.execute(r'''
+printf configured > "$CREDENTIAL_DIR/registry-agent.env"
+REGISTRY_CONFIG="$REGISTRY_STATE_DIR/registry-config.json"
+REGISTRY_PUBLIC_KEY="$CREDENTIAL_DIR/registry-public.pem"
+if registry_preflight 2> "$WORK_PARENT/error"; then exit 1; fi
+grep -q 'Existing registry access must be explicitly retained' "$WORK_PARENT/error"
+[[ ! -f "$WORK_PARENT/systemctl-events" ]]
+''')
+
+    def test_finalization_requires_permanent_proof_before_starting_timers(self):
+        self.execute(r'''
+REGISTRY_MODE=true
+install() { :; }
+registry_wait_proof() {
+    [[ "$1" == "$INSTALL_DIR" && "$2" == "$CREDENTIAL_DIR/server.crt" ]] || exit 2
+    grep -q '^start tg-helper-enroll.service tg-helper-registry-agent.service$' "$WORK_PARENT/systemctl-events" || exit 3
+    return 1
+}
+if registry_finalize; then exit 1; fi
+if grep -q '^start tg-helper-registry-agent.timer' "$WORK_PARENT/systemctl-events"; then exit 1; fi
+''')
+
+    def test_certificate_reconciliation_rolls_back_and_retries_the_same_lineage(self):
+        self.execute(r'''
+source "$1/helper_registry_renew.sh"
+registry_check_certificate_destination() { :; }
+registry_stage_certificate() { cp -- "$1/current.pem" "$2"; }
+registry_wait_proof() { [[ -f "$WORK_PARENT/listener-healthy" ]]; }
+mkdir "$WORK_PARENT/lineage"
+printf previous > "$CREDENTIAL_DIR/enrollment.pem"
+printf renewed > "$WORK_PARENT/lineage/current.pem"
+if registry_reconcile_certificate "$WORK_PARENT/lineage"; then exit 1; fi
+[[ $(cat "$CREDENTIAL_DIR/enrollment.pem") == previous ]]
+[[ $(grep -c '^restart tg-helper-enroll.service$' "$WORK_PARENT/systemctl-events") == 2 ]]
+touch "$WORK_PARENT/listener-healthy"
+registry_reconcile_certificate "$WORK_PARENT/lineage"
+[[ $(cat "$CREDENTIAL_DIR/enrollment.pem") == renewed ]]
+[[ $(grep -c '^restart tg-helper-enroll.service$' "$WORK_PARENT/systemctl-events") == 3 ]]
+registry_reconcile_certificate "$WORK_PARENT/lineage"
+[[ $(grep -c '^restart tg-helper-enroll.service$' "$WORK_PARENT/systemctl-events") == 3 ]]
+[[ -z $(find "$CREDENTIAL_DIR" -name '.enrollment-update.*' -print) ]]
+''')
+
     def test_uncertain_attempt_retains_agent_identity_and_restores_exact_private_files(self):
         result = self.execute(r'''
 REGISTRY_MODE=true
@@ -255,7 +300,9 @@ for name in token server.key server.crt; do printf 'old-%s' "$name" > "$CREDENTI
 printf old-source > "$INSTALL_DIR/helper_server.py"
 printf old-unit > "$SERVICE_FILE"
 backup_current
+registry_backup_files
 REGISTRY_MUTATING=true
+REGISTRY_FILES_TOUCHED=true
 REGISTRY_ENROLL_ATTEMPTED=true
 REGISTRY_WAS_CONFIGURED=false
 CANDIDATE_MOVED=false
@@ -282,7 +329,9 @@ printf previous-config > "$REGISTRY_STATE_DIR/registry-config.json"
 printf previous-env > "$CREDENTIAL_DIR/registry-agent.env"
 printf previous-proof-unit > "$WORK_PARENT/units/tg-helper-enroll.service"
 backup_current
+registry_backup_files
 REGISTRY_MUTATING=true
+REGISTRY_FILES_TOUCHED=true
 REGISTRY_ENROLL_ATTEMPTED=true
 printf new-key > "$REGISTRY_STATE_DIR/registry-agent.key"
 printf new-env > "$CREDENTIAL_DIR/registry-agent.env"
@@ -293,6 +342,20 @@ registry_restore_files
 [[ "$(cat "$CREDENTIAL_DIR/registry-agent.env")" == previous-env ]]
 [[ "$(cat "$WORK_PARENT/units/tg-helper-enroll.service")" == previous-proof-unit ]]
 [[ ! -f "$WORK_PARENT/agent-events" ]]
+''')
+
+    def test_rollback_before_stopping_legacy_renewal_preserves_live_files(self):
+        self.execute(r'''
+REGISTRY_MODE=true
+printf previous-key > "$CREDENTIAL_DIR/enrollment.key"
+printf previous-cert > "$CREDENTIAL_DIR/enrollment.crt"
+printf previous-config > "$REGISTRY_STATE_DIR/registry-config.json"
+backup_current
+REGISTRY_MUTATING=true
+registry_restore_files
+[[ $(cat "$CREDENTIAL_DIR/enrollment.key") == previous-key ]]
+[[ $(cat "$CREDENTIAL_DIR/enrollment.crt") == previous-cert ]]
+[[ $(cat "$REGISTRY_STATE_DIR/registry-config.json") == previous-config ]]
 ''')
 
     def test_closed_active_firewall_adds_only_ports_and_rollback_preserves_ssh(self):

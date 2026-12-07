@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from helper_server import HelperServer, create_listener_servers
+from helper_server import HelperServer, close_listener_servers, create_listener_servers, write_frame
 from proxy.helper_conn import HelperConnection
 from tests.test_helper_protocol import _make_certificate
 
@@ -27,10 +27,7 @@ class TLSAdmissionTest(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         for writer in self.clients:
             writer.close()
-        for server in self.servers:
-            server.close()
-        await asyncio.gather(*(server.wait_closed() for server in self.servers))
-        await self.helper.close_clients()
+        await close_listener_servers(self.helper, self.servers)
         self.temp.cleanup()
 
     async def wait_active(self,count):
@@ -54,15 +51,27 @@ class TLSAdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.helper._per_ip)
             self.assertFalse(self.helper._tasks)
 
-    async def test_shutdown_closes_pending_handshakes_without_waiting_fifteen_seconds(self):
-        for _ in range(3):
-            _,writer=await asyncio.open_connection("127.0.0.1",self.port)
-            self.clients.append(writer)
-        await self.wait_active(3)
-        await asyncio.wait_for(self.helper.close_clients(),1)
-        self.assertEqual(self.helper._active,0)
+    async def test_shutdown_closes_active_tls_and_pending_handshakes(self):
+        async def relay(reader, writer, domain, *, secure):
+            await write_frame(writer, b"OK")
+            await reader.read(1)
+
+        self.helper._relay = relay
+        connection = await HelperConnection.connect_v2(
+            "127.0.0.1", self.port, self.fingerprint, "a" * 64, sorted(self.helper._routes)[0])
+        self.addAsyncCleanup(connection.close)
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        self.clients.append(writer)
+        await self.wait_active(2)
+
+        await asyncio.wait_for(close_listener_servers(self.helper, self.servers), 1)
+
+        self.assertIsNone(await asyncio.wait_for(connection.recv(), 1))
+        self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b"")
+        self.assertEqual(self.helper._active, 0)
         self.assertFalse(self.helper._per_ip)
         self.assertFalse(self.helper._writers)
+        self.assertFalse(self.helper._tasks)
 
     async def test_eager_real_tls_and_private_auth_still_work(self):
         received=[]

@@ -69,8 +69,10 @@ re-resolution, redirects and disabled certificate validation are rejected.
 
 The enrollment endpoint exposes public signed metadata only. It never reads or
 returns the old Helper bearer token. This 443 certificate is separate from the
-existing pinned data certificate on 8444. Renewal replaces only enrollment TLS
-files and restarts its 443 endpoint; the old data certificate/token are retained.
+existing pinned data certificate on 8444. Renewal installs the certificate and
+its matching key together, then verifies a signed enrollment response on port 443.
+If verification fails, the previous certificate is restored when available.
+The pinned data certificate and token are retained.
 The short-lived CA profile currently used by the installer has about 160 hours
 of validity, so the renewal timer and public ACME reachability are operational
 requirements. See [SSH_SETUP.md](SSH_SETUP.md) for ports, consent and failure states.

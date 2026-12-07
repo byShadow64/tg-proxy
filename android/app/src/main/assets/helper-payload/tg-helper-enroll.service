@@ -9,7 +9,7 @@ User=tg-helper
 Group=tg-helper
 WorkingDirectory=/opt/tg-helper
 EnvironmentFile=/etc/tg-helper/registry-agent.env
-ExecStart=/opt/tg-helper/venv/bin/python /opt/tg-helper/helper_enrollment.py --ip ${PUBLIC_IP} --port 8444 --private-key /var/lib/tg-helper/registry-agent.key --tls-cert /etc/tg-helper/server.crt --https-cert /etc/tg-helper/enrollment.crt --https-key /etc/tg-helper/enrollment.key
+ExecStart=/opt/tg-helper/venv/bin/python /opt/tg-helper/helper_enrollment.py --ip ${PUBLIC_IP} --port 8444 --private-key /var/lib/tg-helper/registry-agent.key --tls-cert /etc/tg-helper/server.crt --https-cert /etc/tg-helper/enrollment.pem --https-key /etc/tg-helper/enrollment.pem
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10
@@ -20,6 +20,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/etc/tg-helper /var/lib/tg-helper
+InaccessiblePaths=-/etc/tg-helper/token -/etc/tg-helper/server.key
 TasksMax=32
 
 [Install]
