@@ -18,7 +18,8 @@ import org.junit.runner.RunWith
 class RustProxyInstrumentedTest {
     private external fun nativeStart(secretHigh: Long, secretLow: Long): Int
     private external fun nativeStop(): Int
-    private external fun nativeActive(): Int
+    private external fun nativeSnapshot(counters: LongArray): Int
+    private val counters = LongArray(9)
 
     @Test fun loopbackListenerRejectsIncompleteHandshakeAndClosesActiveSockets() {
         assumeTrue("Explicit Rust probe only", InstrumentationRegistry.getArguments().getString("rustProxyProbe") == "1")
@@ -30,11 +31,17 @@ class RustProxyInstrumentedTest {
         assertTrue("Rust listener failed to bind loopback", port in 1..65535)
         try {
             assertEquals(-2, nativeStart(high, low))
+            val tooShort = LongArray(8) { -42L }
+            assertEquals(-1, nativeSnapshot(tooShort))
+            assertTrue(tooShort.all { it == -42L })
+            assertEquals(0, nativeSnapshot(counters))
+            assertTrue(counters.all { it == 0L })
             val address = InetSocketAddress("127.0.0.1", port)
             Socket().use { socket ->
                 socket.connect(address, 2_000)
                 socket.soTimeout = 2_000
                 awaitActive(1)
+                assertEquals(1L, counters[1])
                 socket.getOutputStream().write(ByteArray(63))
                 socket.shutdownOutput()
                 assertEquals(-1, socket.getInputStream().read())
@@ -44,10 +51,11 @@ class RustProxyInstrumentedTest {
                 socket.connect(address, 2_000)
                 socket.soTimeout = 2_000
                 awaitActive(1)
+                assertEquals(2L, counters[1])
                 assertEquals(0, nativeStop())
                 assertEquals(-1, socket.getInputStream().read())
             }
-            assertEquals(-1, nativeActive())
+            assertEquals(-1, nativeSnapshot(counters))
             assertThrows(ConnectException::class.java) {
                 Socket().use { it.connect(address, 2_000) }
             }
@@ -58,9 +66,11 @@ class RustProxyInstrumentedTest {
 
     private fun awaitActive(expected: Int) {
         val deadline = SystemClock.elapsedRealtime() + 2_000
-        while (nativeActive() != expected && SystemClock.elapsedRealtime() < deadline) {
+        while (nativeSnapshot(counters) == 0 && counters[0] != expected.toLong() &&
+            SystemClock.elapsedRealtime() < deadline) {
             SystemClock.sleep(10)
         }
-        assertEquals(expected, nativeActive())
+        assertEquals(0, nativeSnapshot(counters))
+        assertEquals(expected.toLong(), counters[0])
     }
 }

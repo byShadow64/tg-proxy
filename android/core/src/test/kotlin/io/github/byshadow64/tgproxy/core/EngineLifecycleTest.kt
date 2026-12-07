@@ -8,6 +8,7 @@ import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class EngineLifecycleTest {
@@ -151,6 +152,39 @@ class EngineLifecycleTest {
                 assertTrue(completed.await(1, java.util.concurrent.TimeUnit.SECONDS))
                 assertTrue(io.closed)
             }
+        }
+    }
+
+    @Test fun watchdogSleepsWithNoConnectionsAndResumesOnAdmission() {
+        val port = freePort()
+        ProxyEngine(EngineConfig(port, "08".repeat(16))).use { engine ->
+            engine.start()
+            val run = engine.javaClass.getDeclaredField("run").apply { isAccessible = true }.get(engine)
+            val watchdog = run.javaClass.getDeclaredField("watchdog").apply { isAccessible = true }
+                .get(run) as ScheduledThreadPoolExecutor
+            assertEquals(0, watchdog.poolSize)
+
+            Socket("127.0.0.1", port).use {
+                await { watchdog.completedTaskCount > 0 }
+                Socket("127.0.0.1", port).use {
+                    await { engine.snapshot().activeConnections == 2 }
+                }
+                await { engine.snapshot().activeConnections == 1 }
+                val count = watchdog.completedTaskCount
+                await { watchdog.completedTaskCount > count }
+            }
+            await { engine.snapshot().activeConnections == 0 && watchdog.queue.isEmpty() && watchdog.activeCount == 0 }
+            val idleCount = watchdog.completedTaskCount
+            Thread.sleep(250)
+            assertEquals(idleCount, watchdog.completedTaskCount)
+
+            Socket("127.0.0.1", port).use { client ->
+                await { watchdog.completedTaskCount > idleCount }
+                engine.networkChanged()
+                client.soTimeout = 2_000
+                assertEquals(-1, client.getInputStream().read())
+            }
+            await { engine.snapshot().activeConnections == 0 && watchdog.queue.isEmpty() }
         }
     }
 }

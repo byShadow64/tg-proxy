@@ -13,6 +13,8 @@ import io.github.byshadow64.tgproxy.core.*
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,6 +26,7 @@ class ProxyService : Service() {
     private val generation = AtomicInteger()
     private val engine = AtomicReference<ProxyEngineController?>(null)
     private var ticker: Job? = null
+    private val sampleRequests = Channel<Unit>(Channel.CONFLATED)
     // onStartCommand and completion below run on Main. Ignored/duplicate commands
     // still advance Android's startId and must not keep an already stopped service alive.
     private var latestStartId = 0
@@ -53,6 +56,11 @@ class ProxyService : Service() {
         AppRuntime.initialize(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.service_channel), NotificationManager.IMPORTANCE_LOW))
+        scope.launch {
+            AppRuntime.visibleMainActivities.map { it > 0 }.distinctUntilChanged().collect { visible ->
+                if (visible) sampleRequests.trySend(Unit)
+            }
+        }
         scope.launch {
             for (signal in networkChanges) operations.withLock {
                 val (run, target, change) = pendingNetworkChange.getAndSet(null) ?: return@withLock
@@ -144,9 +152,16 @@ class ProxyService : Service() {
                     return@withLock
                 }
                 val listener: (EngineEvent) -> Unit = { event -> if (run == generation.get()) {
-                    if (event.code == EventCode.CONNECTION_OPENED) wakePolicy.connectionOpened(event.activeConnections)
-                    if (event.code in setOf(EventCode.CONNECTION_OPENED, EventCode.CONNECTION_CLOSED))
-                        updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
+                    when (event.code) {
+                        EventCode.CONNECTION_OPENED -> {
+                            wakePolicy.connectionOpened(event.activeConnections)
+                            updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
+                            sampleRequests.trySend(Unit)
+                        }
+                        EventCode.CONNECTION_CLOSED ->
+                            updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
+                        else -> Unit
+                    }
                     AppRuntime.event(event)
                 } }
                 val next = createEngine(settings, listener)
@@ -165,6 +180,8 @@ class ProxyService : Service() {
                 if (!current) { engine.compareAndSet(next, null); next.stop(); return@withLock }
                 ticker?.cancel()
                 ticker = scope.launch tick@ { while (isActive) {
+                    // This snapshot covers earlier requests. New activity can still interrupt the idle wait.
+                    sampleRequests.tryReceive()
                     val stats = next.snapshot()
                     if (next is RustProxyEngine && stats.state == EngineState.STOPPED) {
                         onRustEngineStopped(run, next)
@@ -174,7 +191,11 @@ class ProxyService : Service() {
                     withContext(Dispatchers.Main.immediate) {
                         if (run == generation.get() && engine.get() === next && AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats)
                     }
-                    delay(1000)
+                    if (stats.activeConnections == 0 && AppRuntime.visibleMainActivities.value == 0 &&
+                        AppRuntime.state.value.metrics.trafficHistory.isEmpty()) {
+                        // Keep checking native listener health. Activity resumes live sampling immediately.
+                        withTimeoutOrNull(IDLE_SAMPLE_MS) { sampleRequests.receive() }
+                    } else delay(LIVE_SAMPLE_MS)
                 } }
             } catch (e: Exception) {
                 stopEngine()
@@ -277,5 +298,7 @@ class ProxyService : Service() {
         internal const val ACTION_RESTORE_AFTER_UPDATE = "io.github.byshadow64.tgproxy.RESTORE_AFTER_UPDATE"
         private const val CHANNEL = "tgproxy.connection"
         private const val NOTIFICATION = 1
+        private const val LIVE_SAMPLE_MS = 1_000L
+        private const val IDLE_SAMPLE_MS = 5_000L
     }
 }

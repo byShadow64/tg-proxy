@@ -21,6 +21,12 @@ object AppRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutable = MutableStateFlow(TgProxyUiState(status = ProxyStatus.STARTING))
     val state = mutable.asStateFlow()
+    private val visibleActivities = MutableStateFlow(0)
+    internal val visibleMainActivities = visibleActivities.asStateFlow()
+
+    internal fun mainActivityStarted() { visibleActivities.update { it + 1 } }
+    internal fun mainActivityStopped() { visibleActivities.update { (it - 1).coerceAtLeast(0) } }
+
     private val ready = CompletableDeferred<Unit>()
     private val saveMutex = Mutex()
     private val ids = AtomicLong()

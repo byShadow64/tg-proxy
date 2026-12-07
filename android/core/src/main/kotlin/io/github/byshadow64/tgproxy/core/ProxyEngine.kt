@@ -8,9 +8,9 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -127,7 +127,8 @@ class ProxyEngine internal constructor(
         val transports = ConcurrentHashMap<SessionIo, BinaryTransport>()
         val workers = boundedExecutor(config.maxConnections, "session")
         val uplinks = boundedExecutor(config.maxConnections, "uplink")
-        val watchdog: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor(daemonFactory("deadline"))
+        val watchdog = ScheduledThreadPoolExecutor(1, daemonFactory("deadline")).apply { removeOnCancelPolicy = true }
+        private var watchdogTask: ScheduledFuture<*>? = null
         val keepAlives = java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64), daemonFactory("keepalive"), ThreadPoolExecutor.AbortPolicy()).apply { allowCoreThreadTimeOut(true) }
         val acceptor = Thread({ accept() }, "tgproxy-listener").apply { isDaemon = true }
         @Volatile var closing = false
@@ -149,16 +150,21 @@ class ProxyEngine internal constructor(
             directRoutes.networkChanged()
         }
 
-        fun start() {
-            watchdog.scheduleAtFixedRate({
-                val now = System.nanoTime(); sessions.forEach { it.expire(now) }
-                transports.forEach { (io, transport) ->
-                    if (!io.closed && transport.claimKeepAlive(now)) try {
-                        keepAlives.execute { try { if (!io.closed) transport.keepAlive() } catch (_: Exception) { io.close() } }
-                    } catch (_: RejectedExecutionException) { /* Bounded best-effort keepalive; never block the deadline watchdog. */ }
-                }
-            }, 100, 100, TimeUnit.MILLISECONDS)
-            acceptor.start()
+        fun start() = acceptor.start()
+
+        private fun checkSessions() {
+            val now = System.nanoTime(); sessions.forEach { it.expire(now) }
+            transports.forEach { (io, transport) ->
+                if (!io.closed && transport.claimKeepAlive(now)) try {
+                    keepAlives.execute { try { if (!io.closed) transport.keepAlive() } catch (_: Exception) { io.close() } }
+                } catch (_: RejectedExecutionException) { /* Bounded best-effort keepalive; never block the deadline watchdog. */ }
+            }
+        }
+
+        // The Run lock serializes watchdog changes with admission and removal of sessions.
+        private fun cancelWatchdog() {
+            watchdogTask?.cancel(false)
+            watchdogTask = null
         }
 
         private fun accept() {
@@ -175,6 +181,9 @@ class ProxyEngine internal constructor(
                 synchronized(this) {
                     if (closing) { io.close(); slots.release(); return }
                     sessions.add(io); active.incrementAndGet()
+                    if (watchdogTask == null) {
+                        watchdogTask = watchdog.scheduleAtFixedRate(::checkSessions, 100, 100, TimeUnit.MILLISECONDS)
+                    }
                 }
                 emit(EventCode.CONNECTION_OPENED)
                 try { workers.execute { session(client, io) } }
@@ -188,11 +197,13 @@ class ProxyEngine internal constructor(
         private fun finish(io: SessionIo) {
             io.close()
             transports.remove(io)
-            if (sessions.remove(io)) {
+            synchronized(this) {
+                if (!sessions.remove(io)) return
                 active.decrementAndGet(); slots.release()
-                if (io.timedOut && !closing) emit(EventCode.TIMEOUT, stage = io.failureStage)
-                emit(EventCode.CONNECTION_CLOSED)
+                if (sessions.isEmpty()) cancelWatchdog()
             }
+            if (io.timedOut && !closing) emit(EventCode.TIMEOUT, stage = io.failureStage)
+            emit(EventCode.CONNECTION_CLOSED)
         }
 
         private fun session(client: Socket, io: SessionIo) {
@@ -331,7 +342,10 @@ class ProxyEngine internal constructor(
 
         override fun close() {
             val joinDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
-            synchronized(this) { closing = true }
+            synchronized(this) {
+                closing = true
+                cancelWatchdog()
+            }
             sessions.forEach { it.close() }
             directRoutes.close()
             workers.shutdownNow(); uplinks.shutdownNow(); watchdog.shutdownNow(); keepAlives.shutdownNow()

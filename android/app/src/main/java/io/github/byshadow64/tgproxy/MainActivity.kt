@@ -123,10 +123,12 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStart() {
         super.onStart()
+        AppRuntime.mainActivityStarted()
         connectionMonitor.start()
         resumeForegroundCommand()
     }
     override fun onStop() {
+        AppRuntime.mainActivityStopped()
         outgoingProxyLink = null
         connectionMonitor.stop()
         super.onStop()
