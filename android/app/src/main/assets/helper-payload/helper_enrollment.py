@@ -98,13 +98,34 @@ class EnrollmentProof:
 
 class EnrollmentHTTPServer(RegistryHTTPServer):
     """Only the explicit --registry-mode installer starts this TLS/443 listener."""
+
     def __init__(self, address, proof: EnrollmentProof, tls: ssl.SSLContext):
         self.proof, self.limiter = proof, RateLimiter(maximum=120, per_ip=10)
         self.slots = threading.BoundedSemaphore(4)
+        self._admission_lock = threading.Lock()
+        self._active_peers: dict[socket.socket, str] = {}
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         ThreadingHTTPServer.__init__(self, address, EnrollmentHandler)
         self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
+
+    def verify_request(self, request, client_address):
+        # Reserve half the TLS workers for other peers before any handshake.
+        peer = client_address[0]
+        with self._admission_lock:
+            if sum(active_peer == peer for active_peer in self._active_peers.values()) >= 2:
+                return False
+            self._active_peers[request] = peer
+        return True
+
+    def shutdown_request(self, request):
+        # This path also runs when the global worker gate rejects a socket or
+        # when a worker fails to start or complete the handshake.
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self._admission_lock:
+                self._active_peers.pop(request, None)
 
     def get_request(self):
         request, address = self.socket.accept()

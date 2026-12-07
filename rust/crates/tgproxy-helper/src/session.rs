@@ -1,20 +1,11 @@
-use std::{
-    future::Future,
-    io,
-    net::IpAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, io, net::IpAddr, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    time::{Instant, sleep_until, timeout},
+    time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
@@ -42,7 +33,6 @@ use crate::{
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_FRAME_ALLOWANCE: usize = 3;
 const UPLOAD_BUFFER_ALLOWANCE: usize = 3;
 const BASE_UPLOAD_RESERVATION: usize = UPLOAD_BUFFER_ALLOWANCE * CHUNK_LIMIT;
@@ -325,54 +315,26 @@ where
 {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut ws_write, mut ws_read) = upstream.split();
-    let active_ping = AtomicU64::new(0);
+    let phase = if lease.is_some() {
+        FramePhase::RegisteredData
+    } else {
+        FramePhase::Data
+    };
     let upload = async {
-        let mut ping_number = 0_u64;
-        let mut next_ping = Instant::now() + PING_INTERVAL;
         loop {
-            let frame = async {
-                let phase = if lease.is_some() {
-                    FramePhase::RegisteredData
-                } else {
-                    FramePhase::Data
-                };
-                let (data, reservation) =
-                    read_relay_data(&mut client_read, phase, FRAME_TIMEOUT, |size| {
-                        admission.reserve_relay(
-                            (UPLOAD_BUFFER_ALLOWANCE * size)
-                                .saturating_sub(BASE_UPLOAD_RESERVATION),
-                        )
-                    })
-                    .await?;
-                if let Some(lease) = lease {
-                    if data.is_empty() {
-                        return Err(quota_denied());
-                    }
-                    lease.charge_message(data.len()).await?;
+            let (payload, _buffered) =
+                read_relay_data(&mut client_read, phase, FRAME_TIMEOUT, |size| {
+                    admission.reserve_relay(
+                        (UPLOAD_BUFFER_ALLOWANCE * size).saturating_sub(BASE_UPLOAD_RESERVATION),
+                    )
+                })
+                .await?;
+            if let Some(lease) = lease {
+                if payload.is_empty() {
+                    return Err(quota_denied());
                 }
-                Ok::<_, io::Error>((data, reservation))
-            };
-            tokio::pin!(frame);
-            // Ping may become due mid-frame. Keep the read future in place so
-            // its already consumed header or body bytes remain accounted for.
-            let (payload, _buffered) = loop {
-                tokio::select! {
-                    payload = &mut frame => break payload?,
-                    _ = sleep_until(next_ping) => {
-                        if active_ping.load(Ordering::Acquire) != 0 {
-                            return Err(io::Error::from(io::ErrorKind::TimedOut));
-                        }
-                        ping_number = ping_number.wrapping_add(1).max(1);
-                        active_ping.store(ping_number, Ordering::Release);
-                        let ping = Message::Ping(ping_number.to_be_bytes().to_vec().into());
-                        timeout(PING_INTERVAL, ws_write.send(ping))
-                            .await
-                            .map_err(timed_out)?
-                            .map_err(websocket_failed)?;
-                        next_ping = Instant::now() + PING_INTERVAL;
-                    }
-                }
-            };
+                lease.charge_message(payload.len()).await?;
+            }
             timeout(
                 FRAME_TIMEOUT,
                 ws_write.send(Message::Binary(payload.into())),
@@ -395,17 +357,7 @@ where
                         "Unexpected WebSocket text",
                     ));
                 }
-                Message::Pong(bytes) => {
-                    if let Ok(number) = <[u8; 8]>::try_from(bytes.as_ref()).map(u64::from_be_bytes)
-                    {
-                        let _ = active_ping.compare_exchange(
-                            number,
-                            0,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                }
+                // Tungstenite queues and flushes Pong for peer-initiated Ping.
                 _ => {}
             }
         }
@@ -451,7 +403,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     #[tokio::test(start_paused = true)]
-    async fn keepalive_does_not_discard_a_partial_client_frame() {
+    async fn quiet_relay_preserves_partial_frames_and_answers_peer_ping() {
+        const WAIT: Duration = Duration::from_secs(2);
         let (mut client, mut relay_io) = duplex(128);
         let (ws_side, server_side) = duplex(128);
         let mut ws = WebSocketStream::from_raw_socket(ws_side, Role::Client, None).await;
@@ -460,36 +413,64 @@ mod tests {
         let admission = Admission::default();
         let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None, &admission), async {
             client.write_all(&[0, 0]).await.unwrap();
-            let Some(Ok(Message::Ping(ping))) = server.next().await else {
-                panic!("expected periodic ping");
-            };
-            server.send(Message::Pong(ping)).await.unwrap();
+            assert!(
+                timeout(Duration::from_secs(45), server.next())
+                    .await
+                    .is_err()
+            );
             client.write_all(&[0, 1, 0xff]).await.unwrap();
             assert_eq!(
-                server.next().await.unwrap().unwrap(),
+                timeout(WAIT, server.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
                 Message::Binary(vec![0xff].into())
             );
-            server.close(None).await.unwrap();
+            let ping = vec![1, 2, 3];
+            server
+                .send(Message::Ping(ping.clone().into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(WAIT, server.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                Message::Pong(ping.into())
+            );
+            server
+                .send(Message::Binary(vec![0x11].into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(WAIT, read_frame(&mut client, FramePhase::Data, WAIT))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                [0x11],
+            );
+            timeout(WAIT, server.close(None)).await.unwrap().unwrap();
         });
         result.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_upstream_without_pong_is_closed() {
+    async fn idle_relay_stays_open_until_upstream_closes() {
         let (_client, mut relay_io) = duplex(128);
         let (ws_side, server_side) = duplex(128);
         let mut ws = WebSocketStream::from_raw_socket(ws_side, Role::Client, None).await;
         let mut server = WebSocketStream::from_raw_socket(server_side, Role::Server, None).await;
 
-        let started = Instant::now();
         let admission = Admission::default();
         let (result, ()) = tokio::join!(relay(&mut relay_io, &mut ws, None, &admission), async {
-            assert!(matches!(server.next().await, Some(Ok(Message::Ping(_)))));
-            // Return a different payload and stop polling the WS stream. Its
-            // automatically queued Pong is replaced by this explicit Pong.
-            server.send(Message::Pong(vec![0; 8].into())).await.unwrap();
+            assert!(timeout(FRAME_TIMEOUT * 2, server.next()).await.is_err());
+            timeout(Duration::from_secs(2), server.close(None))
+                .await
+                .unwrap()
+                .unwrap();
         });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(started.elapsed(), PING_INTERVAL * 2);
+        result.unwrap();
     }
 }

@@ -9,6 +9,7 @@ REGISTRY_CONFIG=
 REGISTRY_PUBLIC_KEY=
 REGISTRY_STATE_DIR=/var/lib/tg-helper
 REGISTRY_MUTATING=false
+REGISTRY_FILES_TOUCHED=false
 REGISTRY_READY=false
 REGISTRY_ENROLL_ATTEMPTED=false
 REGISTRY_WAS_CONFIGURED=false
@@ -23,7 +24,7 @@ DATA_UFW_COMMENT=
 DATA_UFW_ATTEMPTS=()
 REGISTRY_UNITS=(tg-helper-enroll.service tg-helper-registry-agent.service tg-helper-registry-agent.timer
     tg-helper-certbot-renew.service tg-helper-certbot-renew.timer)
-REGISTRY_CREDENTIALS=(registry-agent.env registry-public.pem enrollment.crt enrollment.key)
+REGISTRY_CREDENTIALS=(registry-agent.env registry-public.pem enrollment.crt enrollment.key enrollment.pem)
 REGISTRY_STATE_FILES=(registry-agent.key registry-config.json)
 declare -A REGISTRY_WAS_ACTIVE=() REGISTRY_WAS_ENABLED=()
 
@@ -57,7 +58,7 @@ registry_validate_options() {
 
 registry_preflight() {
     [[ "$REGISTRY_MODE" == true ]] || {
-        if [[ -f "$CREDENTIAL_DIR/registry-agent.env" && -z "$REGISTRY_CONFIG" ]]; then
+        if [[ -f "$CREDENTIAL_DIR/registry-agent.env" ]]; then
             die "Existing registry access must be explicitly retained; use --registry-mode"
             return 1
         fi
@@ -351,13 +352,8 @@ PY
 registry_backup() {
     [[ "$REGISTRY_MODE" == true ]] || return 0
     install -d -m 0700 "$BACKUP_DIR/registry-credentials" "$BACKUP_DIR/registry-state" "$BACKUP_DIR/registry-units"
-    for name in "${REGISTRY_CREDENTIALS[@]}"; do
-        [[ ! -f "$CREDENTIAL_DIR/$name" ]] || cp -a -- "$CREDENTIAL_DIR/$name" "$BACKUP_DIR/registry-credentials/$name"
-    done
+    local name path
     [[ ! -f "$CREDENTIAL_DIR/registry-agent.env" ]] || REGISTRY_WAS_CONFIGURED=true
-    for name in "${REGISTRY_STATE_FILES[@]}"; do
-        [[ ! -f "$REGISTRY_STATE_DIR/$name" ]] || cp -a -- "$REGISTRY_STATE_DIR/$name" "$BACKUP_DIR/registry-state/$name"
-    done
     for name in "${REGISTRY_UNITS[@]}"; do
         path="$(dirname -- "$SERVICE_FILE")/$name"
         [[ ! -f "$path" ]] || cp -a -- "$path" "$BACKUP_DIR/registry-units/$name"
@@ -368,28 +364,62 @@ registry_backup() {
     done
 }
 
+registry_backup_files() {
+    local name
+    for name in "${REGISTRY_CREDENTIALS[@]}"; do
+        if [[ -f "$CREDENTIAL_DIR/$name" ]]; then
+            cp -a -- "$CREDENTIAL_DIR/$name" "$BACKUP_DIR/registry-credentials/$name" || return 1
+        fi
+    done
+    for name in "${REGISTRY_STATE_FILES[@]}"; do
+        if [[ -f "$REGISTRY_STATE_DIR/$name" ]]; then
+            cp -a -- "$REGISTRY_STATE_DIR/$name" "$BACKUP_DIR/registry-state/$name" || return 1
+        fi
+    done
+}
+
 registry_stop_setup() {
     if [[ "$SETUP_UNIT" == tg-helper-enroll-setup-*.service ]]; then
-        timeout 10s systemctl stop "$SETUP_UNIT" >/dev/null 2>&1 || true
+        timeout 10s systemctl stop "$SETUP_UNIT" || return 1
     fi
     SETUP_UNIT=
 }
 
-registry_copy_certificate() {
-    local lineage="/etc/letsencrypt/live/$REGISTRY_CERT_NAME"
-    for name in enrollment.crt enrollment.key enrollment.crt.new enrollment.key.new; do
-        [[ ! -L "$CREDENTIAL_DIR/$name" ]] || { die "Unsafe enrollment certificate destination"; return 1; }
+registry_stop_units() {
+    local name ok=true
+    for name in tg-helper-registry-agent.timer tg-helper-certbot-renew.timer \
+            tg-helper-registry-agent.service tg-helper-certbot-renew.service tg-helper-enroll.service; do
+        if [[ -f "$(dirname -- "$SERVICE_FILE")/$name" ]]; then
+            timeout 20s systemctl stop "$name" || ok=false
+        fi
     done
-    openssl verify -purpose sslserver -verify_ip "$PUBLIC_IP" -CAfile /etc/ssl/certs/ca-certificates.crt \
-        -untrusted "$lineage/chain.pem" "$lineage/cert.pem" >/dev/null 2>&1
-    install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 "$lineage/fullchain.pem" "$CREDENTIAL_DIR/enrollment.crt.new"
-    install -o "$SERVICE_USER" -g "$SERVICE_USER" -m 0600 "$lineage/privkey.pem" "$CREDENTIAL_DIR/enrollment.key.new"
-    mv -- "$CREDENTIAL_DIR/enrollment.crt.new" "$CREDENTIAL_DIR/enrollment.crt"
-    mv -- "$CREDENTIAL_DIR/enrollment.key.new" "$CREDENTIAL_DIR/enrollment.key"
+    [[ "$ok" == true ]]
 }
 
-registry_obtain_certificate() {
-    REGISTRY_CERT_NAME="tg-helper-ip-$(printf '%s' "$PUBLIC_IP" | openssl dgst -sha256 | awk '{print substr($NF,1,16)}')"
+registry_check_certificate_destination() {
+    local mode
+    [[ -d "$CREDENTIAL_DIR" && ! -L "$CREDENTIAL_DIR" && $(stat -c %u "$CREDENTIAL_DIR") == 0 ]] \
+        || { die "Unsafe enrollment certificate directory"; return 1; }
+    mode=$(stat -c %a "$CREDENTIAL_DIR") || return 1
+    [[ "$mode" =~ ^[0-7]{3,4}$ && $(( 8#$mode & 8#022 )) -eq 0 ]] \
+        || { die "Unsafe enrollment certificate directory permissions"; return 1; }
+    [[ ! -L "$CREDENTIAL_DIR/enrollment.pem" && ( ! -e "$CREDENTIAL_DIR/enrollment.pem" || -f "$CREDENTIAL_DIR/enrollment.pem" ) ]] \
+        || { die "Unsafe enrollment certificate destination"; return 1; }
+}
+
+registry_stage_certificate() {
+    local lineage=$1 bundle=$2 python=$3
+    # Validate the exact leaf and private key that will be served together.
+    { cat -- "$lineage/fullchain.pem" && printf '\n' && cat -- "$lineage/privkey.pem"; } > "$bundle" || return 1
+    openssl verify -purpose sslserver -verify_ip "$PUBLIC_IP" -CAfile /etc/ssl/certs/ca-certificates.crt \
+        -untrusted "$lineage/chain.pem" "$bundle" >/dev/null 2>&1 \
+        || { die "Enrollment certificate does not verify for the configured IP"; return 1; }
+    "$python" -c 'import ssl,sys; ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(sys.argv[1])' "$bundle" \
+        || { die "Enrollment certificate and private key do not match"; return 1; }
+    chown root:"$SERVICE_USER" "$bundle" && chmod 0640 "$bundle"
+}
+
+registry_obtain_certificate() (
     local lineage="/etc/letsencrypt/live/$REGISTRY_CERT_NAME"
     # Reuse a still-valid, CA/IP-verified lineage. Never force issuance on retry.
     if ! { [[ -f "$lineage/cert.pem" && -f "$lineage/chain.pem" && -f "$lineage/privkey.pem" ]] \
@@ -400,18 +430,63 @@ registry_obtain_certificate() {
             --non-interactive --agree-tos --register-unsafely-without-email --required-profile shortlived \
             --keep-until-expiring --cert-name "$REGISTRY_CERT_NAME" --ip-address "$PUBLIC_IP"
     fi
-    registry_copy_certificate
-}
+    registry_check_certificate_destination || return 1
+    staged=$(mktemp -d "$CREDENTIAL_DIR/.enrollment-update.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$staged"' EXIT
+    registry_stage_certificate "$lineage" "$staged/enrollment.pem" "$WORK_DIR/candidate/venv/bin/python" || return 1
+    mv -fT -- "$staged/enrollment.pem" "$CREDENTIAL_DIR/enrollment.pem"
+)
 
 registry_wait_proof() {
-    "$WORK_DIR/candidate/venv/bin/python" -c 'import socket,ssl,sys,time
-deadline=time.monotonic()+8
-while time.monotonic()<deadline:
- try:
-  raw=socket.create_connection(("::1" if ":" in sys.argv[1] else "127.0.0.1",443),timeout=1)
-  with ssl.create_default_context().wrap_socket(raw,server_hostname=sys.argv[1]): break
- except OSError: time.sleep(.1)
-else: raise SystemExit("The owner enrollment endpoint did not start")' "$PUBLIC_IP"
+    local runtime=$1 relay_certificate=$2
+    timeout 12s runuser -u "$SERVICE_USER" -- "$runtime/venv/bin/python" - \
+        "$runtime" "$PUBLIC_IP" "$relay_certificate" "$CREDENTIAL_DIR/enrollment.pem" \
+        "$REGISTRY_STATE_DIR/registry-agent.key" "$SECURE_PORT" <<'PY'
+import hashlib
+import http.client
+from pathlib import Path
+import secrets
+import socket
+import ssl
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from helper_enrollment import IPOwnershipVerifier
+from helper_pairing import certificate_digest
+from helper_registry import load_private_key
+from proxy.registry_protocol import MAX_JSON, b64encode, encode_public_key, parse_json
+
+ip, relay_certificate, enrollment_certificate, agent_key, port = sys.argv[2:]
+relay_fingerprint = certificate_digest(Path(relay_certificate).read_text(encoding='ascii')).hex()
+enrollment_fingerprint = certificate_digest(Path(enrollment_certificate).read_text(encoding='ascii'))
+expected_agent = encode_public_key(load_private_key(Path(agent_key)).public_key())
+context = ssl.create_default_context()
+loopback, host = ('::1', '[' + ip + ']') if ':' in ip else ('127.0.0.1', ip)
+deadline = time.monotonic() + 8
+while time.monotonic() < deadline:
+    challenge = b64encode(secrets.token_bytes(32))
+    try:
+        with socket.create_connection((loopback, 443), timeout=1) as raw:
+            with context.wrap_socket(raw, server_hostname=ip) as secure:
+                if hashlib.sha256(secure.getpeercert(binary_form=True)).digest() != enrollment_fingerprint:
+                    raise ValueError('unexpected enrollment certificate')
+                secure.sendall((f'GET /.well-known/tgproxy-enroll?challenge={challenge} HTTP/1.1\r\n'
+                                f'Host: {host}\r\nConnection: close\r\n\r\n').encode('ascii'))
+                with http.client.HTTPResponse(secure) as response:
+                    response.begin()
+                    if response.status != 200:
+                        raise ValueError('enrollment proof request failed')
+                    proof = IPOwnershipVerifier.verify_response(parse_json(response.read(MAX_JSON + 1)), ip, challenge)
+                if (proof['fingerprint'] == relay_fingerprint and proof['port'] == int(port)
+                        and proof['agent_public_key'] == expected_agent):
+                    break
+    except (OSError, ValueError, http.client.HTTPException):
+        pass
+    time.sleep(1)
+else:
+    raise SystemExit('The owner enrollment endpoint did not present its configured certificate and signed proof')
+PY
 }
 
 registry_preprovision() {
@@ -419,9 +494,11 @@ registry_preprovision() {
     MUTATING=true
     REGISTRY_MUTATING=true
     ensure_service_user
-    for name in "${REGISTRY_UNITS[@]}"; do
-        timeout 20s systemctl stop "$name" >/dev/null 2>&1 || true
-    done
+    registry_stop_units || return 1
+    # A previous installer version could renew its separate files without our
+    # lock. Snapshot the pair only after stopping its timer and service.
+    registry_backup_files || return 1
+    REGISTRY_FILES_TOUCHED=true
     install -d -o root -g "$SERVICE_USER" -m 0750 "$CREDENTIAL_DIR"
     if [[ -d "$REGISTRY_STATE_DIR" ]]; then
         [[ "$(stat -c %a "$REGISTRY_STATE_DIR")" == 700 && "$(stat -c %u "$REGISTRY_STATE_DIR")" == "$(id -u "$SERVICE_USER")" ]] \
@@ -439,6 +516,7 @@ registry_preprovision() {
     runuser -u "$SERVICE_USER" -- "$WORK_DIR/candidate/venv/bin/python" "$WORK_DIR/candidate/helper_registry_agent.py" \
         --generate-key --private-key "$REGISTRY_STATE_DIR/registry-agent.key"
     registry_prepare_firewall
+    REGISTRY_CERT_NAME="tg-helper-ip-$(printf '%s' "$PUBLIC_IP" | openssl dgst -sha256 | awk '{print substr($NF,1,16)}')"
     registry_obtain_certificate
     # Only the staged public leaf becomes group-readable before the proof starts.
     chmod 0750 "$WORK_DIR/credentials"
@@ -448,11 +526,13 @@ registry_preprovision() {
     SETUP_UNIT="tg-helper-enroll-setup-${WORK_DIR##*.}.service"
     systemd-run --unit "$SETUP_UNIT" --collect --property="User=$SERVICE_USER" --property="Group=$SERVICE_USER" \
         --property=AmbientCapabilities=CAP_NET_BIND_SERVICE --property=CapabilityBoundingSet=CAP_NET_BIND_SERVICE \
+        --property="InaccessiblePaths=-$CREDENTIAL_DIR/token -$CREDENTIAL_DIR/server.key -$WORK_DIR/credentials/token -$WORK_DIR/credentials/server.key" \
+        --property=TimeoutStopSec=5s \
         --property=NoNewPrivileges=yes --property="WorkingDirectory=$WORK_DIR/candidate" \
         "$WORK_DIR/candidate/venv/bin/python" "$WORK_DIR/candidate/helper_enrollment.py" \
         --ip "$PUBLIC_IP" --port "$SECURE_PORT" --private-key "$REGISTRY_STATE_DIR/registry-agent.key" \
-        --tls-cert "$WORK_DIR/credentials/server.crt" --https-cert "$CREDENTIAL_DIR/enrollment.crt" --https-key "$CREDENTIAL_DIR/enrollment.key"
-    registry_wait_proof
+        --tls-cert "$WORK_DIR/credentials/server.crt" --https-cert "$CREDENTIAL_DIR/enrollment.pem" --https-key "$CREDENTIAL_DIR/enrollment.pem"
+    registry_wait_proof "$WORK_DIR/candidate" "$WORK_DIR/credentials/server.crt"
     # A failed fresh installation restores the previous private relay. Keep its
     # staged new TLS identity in the root-only recovery backup as well: a lost
     # central reply may already have committed this exact public descriptor.
@@ -481,15 +561,18 @@ registry_finalize() {
     systemctl daemon-reload
     systemctl enable tg-helper-enroll.service tg-helper-registry-agent.timer tg-helper-certbot-renew.timer
     timeout 20s systemctl start tg-helper-enroll.service tg-helper-registry-agent.service
+    registry_wait_proof "$INSTALL_DIR" "$CREDENTIAL_DIR/server.crt" || return 1
     systemctl start tg-helper-registry-agent.timer tg-helper-certbot-renew.timer
 }
 
 registry_before_restore() {
     [[ "$REGISTRY_MUTATING" == true ]] || return 0
-    registry_stop_setup
-    for name in "${REGISTRY_UNITS[@]}"; do
-        timeout 15s systemctl stop "$name" >/dev/null 2>&1 || true
-    done
+    local ok=true
+    if ! registry_stop_setup; then
+        echo "The temporary enrollment listener needs owner review." >&2
+        ok=false
+    fi
+    registry_stop_units || ok=false
     if [[ "$REGISTRY_ENROLL_ATTEMPTED" == true && "$REGISTRY_WAS_CONFIGURED" == false ]]; then
         local runtime="$WORK_DIR/candidate"
         [[ "$CANDIDATE_MOVED" != true ]] || runtime="$INSTALL_DIR"
@@ -501,28 +584,32 @@ registry_before_restore() {
         fi
         echo "Enrollment was attempted; the new private agent identity is retained for owner review." >&2
     fi
-    registry_restore_firewall || echo "Registry firewall cleanup needs owner review; existing rules were not restored globally." >&2
+    if ! registry_restore_firewall; then
+        echo "Registry firewall cleanup needs owner review." >&2
+        ok=false
+    fi
+    [[ "$ok" == true ]]
 }
 
 registry_restore_files() {
     [[ "$REGISTRY_MUTATING" == true ]] || return 0
-    local ok=true
-    for name in "${REGISTRY_CREDENTIALS[@]}"; do
-        if [[ -f "$BACKUP_DIR/registry-credentials/$name" ]]; then
-            cp -a --remove-destination -- "$BACKUP_DIR/registry-credentials/$name" "$CREDENTIAL_DIR/$name" || ok=false
-        else
-            rm -f -- "$CREDENTIAL_DIR/$name" || ok=false
-        fi
-    done
-    for name in "${REGISTRY_STATE_FILES[@]}"; do
-        if [[ -f "$BACKUP_DIR/registry-state/$name" ]]; then
-            cp -a --remove-destination -- "$BACKUP_DIR/registry-state/$name" "$REGISTRY_STATE_DIR/$name" || ok=false
-        else
-            if [[ "$name" != registry-agent.key || "$REGISTRY_ENROLL_ATTEMPTED" != true ]]; then
+    local ok=true name path
+    if [[ "$REGISTRY_FILES_TOUCHED" == true ]]; then
+        for name in "${REGISTRY_CREDENTIALS[@]}"; do
+            if [[ -f "$BACKUP_DIR/registry-credentials/$name" ]]; then
+                cp -a --remove-destination -- "$BACKUP_DIR/registry-credentials/$name" "$CREDENTIAL_DIR/$name" || ok=false
+            else
+                rm -f -- "$CREDENTIAL_DIR/$name" || ok=false
+            fi
+        done
+        for name in "${REGISTRY_STATE_FILES[@]}"; do
+            if [[ -f "$BACKUP_DIR/registry-state/$name" ]]; then
+                cp -a --remove-destination -- "$BACKUP_DIR/registry-state/$name" "$REGISTRY_STATE_DIR/$name" || ok=false
+            elif [[ "$name" != registry-agent.key || "$REGISTRY_ENROLL_ATTEMPTED" != true ]]; then
                 rm -f -- "$REGISTRY_STATE_DIR/$name" || ok=false
             fi
-        fi
-    done
+        done
+    fi
     for name in "${REGISTRY_UNITS[@]}"; do
         path="$(dirname -- "$SERVICE_FILE")/$name"
         if [[ -f "$BACKUP_DIR/registry-units/$name" ]]; then

@@ -1,5 +1,6 @@
-use std::{fs::Metadata, io, path::Path, sync::Arc};
+use std::{fs::Metadata, io, path::Path, sync::Arc, time::Duration};
 
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio_rustls::{
     TlsConnector,
@@ -78,8 +79,19 @@ impl TelegramUpstream {
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let socket = TcpStream::connect((route.domain(), 443)).await?;
         socket.set_nodelay(true)?;
+        // Telegram can close API WebSocket connections after a client Ping.
+        enable_upstream_tcp_keepalive(&socket);
         self.0.connect(name, socket).await
     }
+}
+
+fn enable_upstream_tcp_keepalive(socket: &TcpStream) {
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(socket).set_tcp_keepalive(&keepalive);
 }
 
 fn require_secret_file(metadata: &Metadata) -> io::Result<()> {
@@ -99,4 +111,36 @@ fn require_secret_file(metadata: &Metadata) -> io::Result<()> {
 
 fn invalid_credentials() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "Invalid Helper credentials")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connected_upstream_socket_enables_tcp_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, peer) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let client = client.unwrap();
+        let _peer = peer.unwrap();
+        enable_upstream_tcp_keepalive(&client);
+        let socket = SockRef::from(&client);
+        assert!(socket.keepalive().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                socket.tcp_keepalive_time().unwrap(),
+                Duration::from_secs(60)
+            );
+            assert_eq!(
+                socket.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(10),
+            );
+            assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
+        }
+    }
 }

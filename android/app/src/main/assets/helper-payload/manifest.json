@@ -8,13 +8,13 @@
     },
     {
       "path": "deploy_helper.sh",
-      "size": 17978,
-      "sha256": "2c1a3135873f9cbda64b554e4c9e756397f195c6c733e98ee8ba64fb1de7de0d"
+      "size": 18147,
+      "sha256": "cce02f643c6c6e4449317eedf38643472793f8c828bec16012e73ca376073cc9"
     },
     {
       "path": "deploy_helper_registry.sh",
-      "size": 29175,
-      "sha256": "1aaa8f0c4161ea0a146b37830766b165f7acea863d0006e78f083d3a01ebfef7"
+      "size": 33353,
+      "sha256": "03d717cfbbec8e643ddafcdff10f7de2af9bd1f73c052c71ecd13d16ce0f46d0"
     },
     {
       "path": "helper_certbot_requirements.txt",
@@ -23,8 +23,8 @@
     },
     {
       "path": "helper_enrollment.py",
-      "size": 7659,
-      "sha256": "ad6b53ff0a9ee73ebface3232ea5a0854a78ec354394cdc40f39cc11c1c470d0"
+      "size": 8511,
+      "sha256": "8dc6c6a12591b90f59c2eeff2b1c973c03691e62b20b8ff9e4ce2b9be43c8989"
     },
     {
       "path": "helper_pairing.py",
@@ -43,8 +43,8 @@
     },
     {
       "path": "helper_registry_renew.sh",
-      "size": 1251,
-      "sha256": "1b059b503d1800322ba21f0ba5bb2937dc210bc68ee99d5c550a187cfbd29a6c"
+      "size": 3289,
+      "sha256": "99c47dbbd881cfd0b6e14d668a550829ec393fab20d0179fe79bab9c745e5a64"
     },
     {
       "path": "helper_registry_requirements.txt",
@@ -58,13 +58,13 @@
     },
     {
       "path": "helper_server.py",
-      "size": 27139,
-      "sha256": "ce96a8cb96626e425fed99934ef049d870f2aad715222ab9d3d184f3b12829f1"
+      "size": 30036,
+      "sha256": "a14299e96f98ffd3a4a54ff25a54df98e3ed3460f946219a33e2d8b8294365f1"
     },
     {
       "path": "proxy/__init__.py",
       "size": 275,
-      "sha256": "8589b6b9c08b454b9fe0b37ebe2a34b85a975d5e53898d39a2ebdd68d33a0a6f"
+      "sha256": "98481a7a84b514d0520e187430e61a64694d1b5cd9bbe00a885b2da2d626131f"
     },
     {
       "path": "proxy/balancer.py",
@@ -108,8 +108,8 @@
     },
     {
       "path": "tg-helper-certbot-renew.service",
-      "size": 439,
-      "sha256": "56c166534710706229718f7d57f327a5df378ccb4c8ca35d9c469c2ebf8915c8"
+      "size": 308,
+      "sha256": "4ea39ace649e280d3ed9ed7da80fa8a8ec8f77ab0737e4a1298366322f969cc7"
     },
     {
       "path": "tg-helper-certbot-renew.timer",
@@ -118,13 +118,13 @@
     },
     {
       "path": "tg-helper-enroll.service",
-      "size": 849,
-      "sha256": "69a2c15bf8c9fecdf062c1f2ae4e161ca54a5da5fa344e58377c071ee930ed09"
+      "size": 916,
+      "sha256": "e9df50f197d053199e83ed664fcf5f57db0f87c5482a35babac35ca7ae79b579"
     },
     {
       "path": "tg-helper-registry-agent.service",
-      "size": 777,
-      "sha256": "5e642e6d0e5914c064f69be58233706e322d7147a0bc15d59f6e522be30e2752"
+      "size": 844,
+      "sha256": "985d00ea7c709676843120fe26642667dee9f07cadf72f613cb2540fb7ef9805"
     },
     {
       "path": "tg-helper-registry-agent.timer",

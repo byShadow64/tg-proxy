@@ -108,7 +108,6 @@ preflight_host() {
         [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] \
             || { die "A helper credential has an unsafe type"; return 1; }
     done
-    registry_preflight
 }
 
 preflight_sources() {
@@ -126,7 +125,7 @@ acquire_install_lock() {
         [[ "$(stat -c %u "$LOCK_DIR")" == 0 && "$(stat -c %a "$LOCK_DIR")" == 700 ]] \
             || { die "The helper installer lock directory is not private and root-owned"; return 1; }
     else
-        install -d -o root -g root -m 0700 "$LOCK_DIR"
+        install -d -o root -g root -m 0700 "$LOCK_DIR" || return 1
     fi
     [[ ! -L "$lock_file" && ( ! -e "$lock_file" || -f "$lock_file" ) ]] \
         || { die "The helper installer lock file has an unsafe type"; return 1; }
@@ -134,9 +133,14 @@ acquire_install_lock() {
         [[ "$(stat -c %u "$lock_file")" == 0 && "$(stat -c %a "$lock_file")" == 600 ]] \
             || { die "The helper installer lock file is not private and root-owned"; return 1; }
     fi
-    (umask 077; : >> "$lock_file")
-    exec {LOCK_FD}>> "$lock_file"
-    flock -n "$LOCK_FD" || { die "Another helper installation is already running"; return 1; }
+    (umask 077; : >> "$lock_file") || return 1
+    exec {LOCK_FD}>> "$lock_file" || return 1
+    local status=0
+    flock -n -E 75 "$LOCK_FD" || status=$?
+    if [[ "$status" == 75 ]]; then
+        echo "Another Helper installation or certificate renewal is already running" >&2
+    fi
+    return "$status"
 }
 
 prepare_candidate() {
@@ -150,7 +154,7 @@ prepare_candidate() {
         install -m 0644 "$SOURCE_DIR/$relative" "$WORK_DIR/candidate/$relative"
     done
     chmod 0755 "$WORK_DIR/candidate/deploy_helper.sh"
-    # Certbot executes its deploy hook directly after a successful renewal.
+    # The systemd renewal job invokes this executable directly.
     chmod 0750 "$WORK_DIR/candidate/helper_registry_renew.sh"
     python3 -m venv "$WORK_DIR/candidate/venv"
     "$WORK_DIR/candidate/venv/bin/python" -m pip install --disable-pip-version-check \
@@ -224,7 +228,7 @@ backup_current() {
 
 restore_service() {
     local restored=true mode uid gid
-    registry_before_restore
+    registry_before_restore || restored=false
     data_restore_firewall || restored=false
     if [[ "$HELPER_SERVICE_TOUCHED" == true || "$CANDIDATE_MOVED" == true || "$PREVIOUS_MOVED" == true ]]; then
         timeout 20s systemctl stop "$SERVICE" >/dev/null 2>&1 || true
@@ -283,7 +287,7 @@ finish_install() {
             return "$status"
         fi
     fi
-    registry_stop_setup
+    registry_stop_setup || true
     if [[ -n "$WORK_DIR" && "$WORK_DIR" == "$WORK_PARENT"/.tg-helper-setup.* && ! -L "$WORK_DIR" ]]; then
         rm -rf -- "$WORK_DIR"
     fi
@@ -416,6 +420,7 @@ main() {
     preflight_sources
     umask 077
     acquire_install_lock
+    registry_preflight
     WORK_DIR="$(mktemp -d "$WORK_PARENT/.tg-helper-setup.XXXXXXXX")"
     trap 'finish_install "$?"' EXIT
     trap 'exit 143' TERM

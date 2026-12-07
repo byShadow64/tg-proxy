@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import ipaddress
+import socket
 import ssl
 import tempfile
 import time
@@ -10,6 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import websockets
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -18,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from helper_server import (
     MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP, MAX_FRAME_SIZE, MAX_TOKEN_SIZE,
     MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer, RelayMemory,
-    create_listener_servers, read_frame, route_catalog,
+    _enable_upstream_tcp_keepalive, create_listener_servers, read_frame, route_catalog,
 )
 from proxy.helper_conn import HelperConnection
 
@@ -68,6 +71,7 @@ class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
         helper = HelperServer("a" * 64, registry_authorizer=AsyncMock())
         upstream = AsyncMock()
         upstream.subprotocol = "binary"
+        upstream.transport = Mock(get_extra_info=Mock(return_value=None))
 
         async def receive(*, decode=True):
             return "text" if decode else b"text"
@@ -82,6 +86,34 @@ class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
                     "kws2.web.telegram.org", registry_device="synthetic-device"), 1)
         writer.write.assert_not_called()
         self.assertEqual(helper._relay_memory.used, 0)
+
+    async def test_abnormal_websocket_close_records_direction_and_codes_without_peer_text(self):
+        remote_close = Close(1008, "synthetic remote detail")
+        cases = (
+            (ConnectionClosedError(remote_close, remote_close, True),
+             "initiator=upstream local_close=1008 remote_close=1008 category=abnormal_close"),
+            (ConnectionClosedError(None, Close(1009, "synthetic local detail")),
+             "initiator=helper local_close=1009 remote_close=None category=abnormal_close"),
+            (ConnectionClosedError(None, None),
+             "initiator=unknown local_close=None remote_close=None category=no_close_frame"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                upstream = AsyncMock()
+                upstream.subprotocol = "binary"
+                upstream.transport = Mock(get_extra_info=Mock(return_value=None))
+                upstream.recv.side_effect = error
+                context = AsyncMock()
+                context.__aenter__.return_value = upstream
+                helper = HelperServer("a" * 64, registry_authorizer=AsyncMock())
+                with patch("helper_server._telegram_connect", return_value=context), \
+                        self.assertLogs("tg-helper", level="WARNING") as logged:
+                    await asyncio.wait_for(helper._relay(asyncio.StreamReader(), Mock(),
+                        "kws2.web.telegram.org", registry_device="synthetic-device"), 1)
+                self.assertEqual(logged.output, [
+                    "WARNING:tg-helper:Relay failed (ConnectionClosedError) "
+                    f"direction=upstream_to_client {expected}",
+                ])
 
 
 def _make_certificate(directory: Path, common_name="helper-test"):
@@ -168,16 +200,22 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
         trust.check_hostname = False
 
         def local_upstream(uri, **kwargs):
+            self.assertIsNone(kwargs["ping_interval"])
             kwargs["ssl"] = trust
             return real_connect(f"wss://127.0.0.1:{port}/apiws", **kwargs)
 
         connection = None
         try:
-            with patch("helper_server.websockets.connect", side_effect=local_upstream):
+            with patch("helper_server.websockets.connect", side_effect=local_upstream), \
+                    patch("helper_server._enable_upstream_tcp_keepalive",
+                          wraps=_enable_upstream_tcp_keepalive) as configure_keepalive:
                 connection = await HelperConnection.connect_v2(
                     "127.0.0.1", self.port, self.fingerprint, "a" * 64,
                     "kws2.web.telegram.org",
                 )
+                configure_keepalive.assert_called_once()
+                upstream_socket = configure_keepalive.call_args.args[0].get_extra_info("socket")
+                self.assertEqual(upstream_socket.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
                 frames = [b"first-frame", bytes(range(256)) * 128, b""]
                 for frame in frames:
                     await connection.send(frame)

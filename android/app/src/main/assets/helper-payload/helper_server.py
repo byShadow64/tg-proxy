@@ -14,13 +14,15 @@ import inspect
 import ipaddress
 import logging
 import signal
+import socket
+import sqlite3
 import ssl
 import struct
 import time
 from pathlib import Path
 
 import websockets
-from websockets.exceptions import ConnectionClosedOK
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from proxy.utils import WS_PATH, ws_domains
 
 LOG = logging.getLogger("tg-helper")
@@ -32,6 +34,7 @@ STREAM_BUFFER_LIMIT = 64 * 1024
 HANDSHAKE_TIMEOUT = 15.0
 FRAME_TIMEOUT = 120.0
 CLOSE_TIMEOUT = 5.0
+SHUTDOWN_ABORT_TIMEOUT = 1.0
 MAX_CONNECTIONS = 256
 MAX_CONNECTIONS_PER_IP = 32
 DEFAULT_RELAY_MEMORY_MIB = 512
@@ -71,6 +74,41 @@ def _telegram_connect(uri: str, **kwargs):
     else:
         raise RuntimeError("Unsupported WebSocket redirect policy API")
     return connection
+
+
+def _enable_upstream_tcp_keepalive(transport: asyncio.Transport) -> None:
+    upstream_socket = transport.get_extra_info("socket")
+    if upstream_socket is None:
+        return
+    try:
+        upstream_socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        LOG.debug("Telegram upstream TCP keepalive unavailable")
+        return
+    keep_idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
+    for option, value in ((keep_idle, 60), (getattr(socket, "TCP_KEEPINTVL", None), 10),
+                          (getattr(socket, "TCP_KEEPCNT", None), 3)):
+        if option is not None:
+            try:
+                upstream_socket.setsockopt(socket.IPPROTO_TCP, option, value)
+            except OSError:
+                LOG.debug("Telegram upstream TCP keepalive timing option unavailable")
+
+
+def _log_websocket_close(exc: ConnectionClosedError, direction: str) -> None:
+    local_code = int(exc.sent.code) if exc.sent is not None else None
+    remote_code = int(exc.rcvd.code) if exc.rcvd is not None else None
+    if exc.rcvd is not None and exc.rcvd_then_sent is not False:
+        initiator = "upstream"
+    elif exc.sent is not None:
+        initiator = "helper"
+    else:
+        initiator = "unknown"
+
+    category = "no_close_frame" if initiator == "unknown" else "abnormal_close"
+    LOG.warning("Relay failed (ConnectionClosedError) direction=%s initiator=%s "
+                "local_close=%s remote_close=%s category=%s",
+                direction, initiator, local_code, remote_code, category)
 
 
 def route_catalog() -> frozenset[str]:
@@ -169,6 +207,7 @@ class HelperServer:
         self._per_ip: dict[str, int] = {}
         self._writers: set[asyncio.StreamWriter] = set()
         self._tasks: set[asyncio.Task] = set()
+        self._closing = False
         self._pairing_store = pairing_store
         self._certificate_digest = certificate_digest
         self._registry_authorizer = registry_authorizer
@@ -209,11 +248,13 @@ class HelperServer:
                     self._token.decode("utf-8"), int(endpoint[1])), 2)
             except (ValueError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
                 pass
+            except sqlite3.Error:
+                LOG.warning("Pairing storage unavailable")
         await write_frame(writer, response, 5)
 
     def _admit(self, ip: str) -> bool:
         current = self._per_ip.get(ip, 0)
-        if self._active >= MAX_CONNECTIONS or current >= MAX_CONNECTIONS_PER_IP:
+        if self._closing or self._active >= MAX_CONNECTIONS or current >= MAX_CONNECTIONS_PER_IP:
             return False
         self._active += 1
         self._per_ip[ip] = current + 1
@@ -293,6 +334,8 @@ class HelperServer:
             LOG.debug("Connection closed (%s)", reason)
         except asyncio.CancelledError:
             raise
+        except ConnectionClosedError as exc:
+            _log_websocket_close(exc, "upstream_connection")
         except Exception as exc:
             # Exception strings can contain request data, so only log the type.
             LOG.warning("Relay failed (%s)", type(exc).__name__)
@@ -324,12 +367,14 @@ class HelperServer:
     async def _relay_bounded(self, reader, writer, domain, secure, registry_device, limit):
         async with _telegram_connect(
             f"wss://{domain}{WS_PATH}", open_timeout=HANDSHAKE_TIMEOUT,
-            close_timeout=5, ping_interval=20, ping_timeout=20,
+            # Telegram's API WebSocket can drop a connection upon receiving a Ping.
+            close_timeout=CLOSE_TIMEOUT, ping_interval=None,
             max_size=limit, max_queue=1, write_limit=STREAM_BUFFER_LIMIT,
             **_UPSTREAM_OPTIONS,
         ) as upstream:
             if upstream.subprotocol != "binary":
                 raise ConnectionError("Telegram did not negotiate the binary subprotocol")
+            _enable_upstream_tcp_keepalive(upstream.transport)
             if secure:
                 await write_frame(writer, b"OK", HANDSHAKE_TIMEOUT)
             LOG.info("Telegram WebSocket ready: %s (%s)", domain,
@@ -377,16 +422,20 @@ class HelperServer:
                             await self._registry_authorizer.throttle(registry_device, len(part))
                             await write_frame(writer, part)
 
-            tasks = [asyncio.create_task(client_to_upstream()),
-                     asyncio.create_task(upstream_to_client())]
+            tasks = {
+                asyncio.create_task(client_to_upstream()): "client_to_upstream",
+                asyncio.create_task(upstream_to_client()): "upstream_to_client",
+            }
             try:
                 completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                # Surface a completed pump's exception to the safe type-only
-                # connection handler; gather(return_exceptions=True) below is
-                # solely cleanup, and must not hide an upstream protocol error.
+                # Prefer the download result when both pumps stop together.
+                # The gather below handles cleanup only.
                 for task in reversed(tasks):
                     if task in completed and not task.cancelled():
                         error = task.exception()
+                        if isinstance(error, ConnectionClosedError):
+                            _log_websocket_close(error, tasks[task])
+                            return
                         if error is not None:
                             raise error
             finally:
@@ -395,14 +444,35 @@ class HelperServer:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close_clients(self) -> None:
+        self._closing = True
         for writer in tuple(self._writers):
             writer.close()
         tasks = [task for task in self._tasks if task is not asyncio.current_task()]
-        if tasks:
-            await asyncio.wait_for(asyncio.gather(
-                *(asyncio.wait_for(task, 5) for task in tasks),
-                return_exceptions=True,
-            ), timeout=6)
+        if not tasks:
+            return
+        clients = asyncio.gather(*tasks, return_exceptions=True)
+        _, pending = await asyncio.wait([clients], timeout=CLOSE_TIMEOUT)
+        if pending:
+            for writer in tuple(self._writers):
+                if writer.transport is not None:
+                    writer.transport.abort()
+            for task in tasks:
+                task.cancel()
+            _, pending = await asyncio.wait([clients], timeout=SHUTDOWN_ABORT_TIMEOUT)
+            if pending:
+                LOG.warning("Helper client shutdown deadline exceeded")
+
+
+async def close_listener_servers(helper: HelperServer, servers) -> None:
+    for server in servers:
+        server.close()
+    # asyncio 3.12.1+ only signals wait_closed after clients disconnect.
+    await helper.close_clients()
+    try:
+        await asyncio.wait_for(asyncio.gather(*(server.wait_closed() for server in servers)),
+                               timeout=SHUTDOWN_ABORT_TIMEOUT)
+    except asyncio.TimeoutError:
+        LOG.warning("Helper listener shutdown deadline exceeded")
 
 
 def _read_token(path: Path) -> str:
@@ -469,10 +539,7 @@ async def run(args: argparse.Namespace) -> None:
     try:
         await stopping.wait()
     finally:
-        for server in servers:
-            server.close()
-        await asyncio.gather(*(server.wait_closed() for server in servers))
-        await helper.close_clients()
+        await close_listener_servers(helper, servers)
 
 
 async def create_listener_servers(helper: HelperServer, args: argparse.Namespace,
@@ -558,9 +625,7 @@ async def create_listener_servers(helper: HelperServer, args: argparse.Namespace
     except BaseException:
         # Startup is transactional: a failed/cancelled second bind must not
         # leave a TLS listener accepting clients after startup was reported failed.
-        for server in servers:
-            server.close()
-        await asyncio.gather(*(server.wait_closed() for server in servers))
+        await close_listener_servers(helper, servers)
         raise
     return servers
 

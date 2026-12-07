@@ -405,6 +405,22 @@ class PairingTLSTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PairingError):
             await self.pair(self.store.issue())
 
+    async def test_pairing_storage_failure_returns_uniform_denial(self):
+        trust = ssl.create_default_context(cafile=str(self.cert))
+        reader, writer = await asyncio.open_connection(
+            "127.0.0.1", self.port, ssl=trust, server_hostname="helper-test")
+        failure = sqlite3.OperationalError("synthetic internal details")
+        try:
+            with patch.object(self.store, "redeem", side_effect=failure), \
+                    self.assertLogs("tg-helper", level="WARNING") as logged:
+                await write_frame(writer, MAGIC, 1)
+                await write_frame(writer, request(self.store.issue(), bytes.fromhex(self.fingerprint)), 1)
+                self.assertEqual(await read_frame(reader, 1), DENIED)
+            self.assertEqual(logged.output, ["WARNING:tg-helper:Pairing storage unavailable"])
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
     async def test_server_pairing_rate_limits_are_bounded_per_ip_and_globally(self):
         helper = HelperServer(TOKEN)
         self.assertTrue(all(helper._admit_pairing("one") for _ in range(10)))

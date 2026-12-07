@@ -6,8 +6,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/tg-helper/registry-agent.env
-ExecStart=/opt/tg-helper/venv/bin/certbot renew --cert-name ${REGISTRY_CERT_NAME} --deploy-hook /opt/tg-helper/helper_registry_renew.sh --non-interactive --no-random-sleep-on-renew
-TimeoutStartSec=180
+ExecStart=/opt/tg-helper/helper_registry_renew.sh
+TimeoutStartSec=240
 PrivateTmp=true
 ProtectHome=true
 UMask=0077
