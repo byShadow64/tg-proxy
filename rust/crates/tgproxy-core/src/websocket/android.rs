@@ -33,6 +33,10 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         }
     }
 
+    pub(super) fn message_received(&self) -> usize {
+        self.message_bytes - self.remaining as usize
+    }
+
     /// Only the first byte of a new frame can wait indefinitely. While a frame
     /// is incomplete, each bounded read must make progress before its deadline.
     pub(super) async fn next(&mut self, data: &mut [u8]) -> io::Result<Frame> {

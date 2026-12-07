@@ -58,7 +58,8 @@ const COOLDOWN: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ROUTE_ATTEMPTS: usize = 4;
 const MAX_DNS_ADDRESSES: usize = 8;
-const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(20);
+const INITIAL_RESPONSE_BUDGET: Duration = Duration::from_secs(20);
+const QUICK_ACK_BYTES: usize = 4;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,6 +121,7 @@ pub(crate) struct OpenWebSocket {
     socket: Socket,
     destination: Destination,
     generation: u64,
+    setup_elapsed: Duration,
     pub(crate) kind: WebSocketKind,
     pub(crate) buffered: Vec<Vec<u8>>,
 }
@@ -202,7 +204,8 @@ impl WebSocketRoute {
         destinations: &[Destination],
         relay_init: &[u8; INIT_LEN],
     ) -> io::Result<Option<OpenWebSocket>> {
-        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let started_at = Instant::now();
+        let deadline = started_at + SETUP_TIMEOUT;
         let generation = self.generation();
         let Some((target, mut socket)) = self.race(key, destinations, deadline, generation).await
         else {
@@ -227,6 +230,7 @@ impl WebSocketRoute {
             socket,
             destination: target.clone(),
             generation,
+            setup_elapsed: started_at.elapsed(),
             kind: target.kind,
             buffered: Vec::new(),
         }))
@@ -296,6 +300,7 @@ impl WebSocketRoute {
             socket,
             destination,
             generation,
+            setup_elapsed,
             buffered,
             ..
         } = opened;
@@ -304,6 +309,7 @@ impl WebSocketRoute {
             key,
             destination: &destination,
             generation,
+            first_reply_window: INITIAL_RESPONSE_BUDGET.saturating_sub(setup_elapsed),
         });
         transfer(socket, client, ciphers, packets, stats, feedback, buffered).await
     }
@@ -575,6 +581,7 @@ struct RouteFeedback<'a> {
     key: DataCenter,
     destination: &'a Destination,
     generation: u64,
+    first_reply_window: Duration,
 }
 
 impl RouteFeedback<'_> {
@@ -693,7 +700,7 @@ enum UpstreamReader<'a> {
 }
 
 enum Receive<'a> {
-    Streamed(&'a mut [u8]),
+    Streamed(&'a mut [u8], usize),
     Buffered(Message),
     Ping(Vec<u8>),
     Pong,
@@ -711,7 +718,9 @@ impl UpstreamReader<'_> {
                 })
             }
             Self::Android(socket) => Ok(match socket.next(buffer).await? {
-                android::Frame::Data(count) => Receive::Streamed(&mut buffer[..count]),
+                android::Frame::Data(count) => {
+                    Receive::Streamed(&mut buffer[..count], socket.message_received())
+                }
                 android::Frame::Ping(payload) => Receive::Ping(payload),
                 android::Frame::Pong => Receive::Pong,
                 android::Frame::Close(payload) => Receive::Close(payload),
@@ -741,6 +750,9 @@ async fn transfer(
 ) -> io::Result<()> {
     let (mut client_source, mut client_destination) = tokio::io::split(client);
     let android = feedback.is_some();
+    let first_reply_window = feedback
+        .as_ref()
+        .map_or(INITIAL_RESPONSE_BUDGET, |route| route.first_reply_window);
     let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
     let (inbound, received) = watch::channel(Instant::now());
     let mut socket = Some(socket);
@@ -796,12 +808,11 @@ async fn transfer(
                 client_read.apply_keystream(payload);
                 for mut packet in packets.push(payload) {
                     relay_write.apply_keystream(&mut packet);
-                    write_binary(packet).await?;
-                    if android && packets.completed_packet() {
+                    if android && packets.started_forwarding() {
                         reply.send_if_modified(|phase| {
                             if *phase == FirstReply::WaitingForRequest {
                                 *phase = FirstReply::WaitingForReply(
-                                    Instant::now() + FIRST_REPLY_TIMEOUT,
+                                    Instant::now() + first_reply_window,
                                 );
                                 true
                             } else {
@@ -809,6 +820,7 @@ async fn transfer(
                             }
                         });
                     }
+                    write_binary(packet).await?;
                 }
             }
         };
@@ -829,18 +841,24 @@ async fn transfer(
                 }
                 let mut owned;
                 let shared;
-                let mut data = match message {
-                    Receive::Streamed(data) => DownlinkData::Writable(data),
-                    Receive::Buffered(Message::Binary(data)) => match data.try_into_mut() {
-                        Ok(data) => {
-                            owned = data;
-                            DownlinkData::Writable(&mut owned)
-                        }
-                        Err(data) => {
-                            shared = data;
-                            DownlinkData::Shared(&shared)
-                        }
-                    },
+                let (mut data, substantive_reply) = match message {
+                    Receive::Streamed(data, message_received) => (
+                        DownlinkData::Writable(data),
+                        message_received > QUICK_ACK_BYTES,
+                    ),
+                    Receive::Buffered(Message::Binary(data)) => (
+                        match data.try_into_mut() {
+                            Ok(data) => {
+                                owned = data;
+                                DownlinkData::Writable(&mut owned)
+                            }
+                            Err(data) => {
+                                shared = data;
+                                DownlinkData::Shared(&shared)
+                            }
+                        },
+                        false,
+                    ),
                     Receive::Ping(data) => {
                         write_boundary(true, async {
                             to_relay.lock().await.control(10, data).await
@@ -876,6 +894,7 @@ async fn transfer(
                 }
                 if let Some(feedback) = &feedback
                     && size != 0
+                    && substantive_reply
                     && reply.send_if_modified(|phase| {
                         if *phase == FirstReply::Confirmed {
                             false
@@ -891,19 +910,19 @@ async fn transfer(
                     if media_feedback.is_some()
                         && let FirstReply::WaitingForReply(deadline) = first_reply
                     {
-                        first_media_request = Some(deadline - FIRST_REPLY_TIMEOUT);
+                        first_media_request = Some(deadline - first_reply_window);
                     }
                 }
-                // Short reads may contain only an MTProto transport acknowledgement.
-                // Preserve the request time for the next chunk if it is still fresh.
-                let mut first_response = if size > 4 {
+                // A short binary message may only acknowledge MTProto transport.
+                // Count progress across fragments of one message while forwarding all bytes.
+                let mut first_response = if size != 0 && substantive_reply {
                     first_media_request
                         .take()
                         .zip(received_at)
                         .and_then(|(sent_at, received_at)| {
                             received_at.checked_duration_since(sent_at)
                         })
-                        .filter(|elapsed| *elapsed < FIRST_REPLY_TIMEOUT)
+                        .filter(|elapsed| *elapsed < first_reply_window)
                 } else {
                     None
                 };

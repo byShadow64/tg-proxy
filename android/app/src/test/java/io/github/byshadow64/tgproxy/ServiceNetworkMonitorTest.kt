@@ -101,7 +101,7 @@ class ServiceNetworkMonitorTest {
         assertEquals(1, changes)
     }
 
-    @Test fun sameWifiPathChangesRefreshRoutesButOnlyInterfaceChangeReconnects() {
+    @Test fun sameWifiAddressAdditionsAndDnsChangesRefreshRoutesWithoutReconnecting() {
         val source = Source()
         val network = source.network!!
         val changes = mutableListOf<NetworkChange>()
@@ -127,6 +127,44 @@ class ServiceNetworkMonitorTest {
         callback.onPathChanged(network, updated.copy(interfaceName = "tun0"))
         assertEquals(NetworkChange.RECONNECT_SESSIONS, changes.last())
         assertEquals(3, changes.size)
+    }
+
+    @Test fun changingTheSourceAddressOnTheSameWifiReconnectsOnce() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
+        val ipv4 = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1))
+        val nextIpv4 = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 2))
+        val linkLocal = InetAddress.getByAddress(ByteArray(16).apply { this[0] = 0xfe.toByte(); this[1] = 0x80.toByte(); this[15] = 1 })
+        val path = DefaultNetworkPath("wlan0", setOf(ipv4 to 24, linkLocal to 64), emptyList(), false, null, emptySet())
+        source.callback.onPathChanged(network, path)
+        val prefixOnly = path.copy(addresses = setOf(ipv4 to 25))
+        source.callback.onPathChanged(network, prefixOnly)
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
+
+        val newAddress = path.copy(addresses = setOf(nextIpv4 to 24))
+        source.callback.onPathChanged(network, newAddress)
+        source.callback.onPathChanged(network, newAddress)
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
+    }
+
+    @Test fun anExpiringPrivacyAddressAloneKeepsHealthySessionsButLossOfIpv6Reconnects() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
+        val ipv4 = InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1))
+        val stable = InetAddress.getByName("2001:db8::1")
+        val privacy = InetAddress.getByName("2001:db8::2")
+        val path = DefaultNetworkPath("wlan0", setOf(ipv4 to 24, stable to 64, privacy to 64), emptyList(),
+            false, null, emptySet(), temporaryIpv6 = setOf(privacy))
+        source.callback.onPathChanged(network, path)
+        source.callback.onPathChanged(network, path.copy(addresses = setOf(ipv4 to 24, stable to 64), temporaryIpv6 = emptySet()))
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
+
+        source.callback.onPathChanged(network, path.copy(addresses = setOf(ipv4 to 24), temporaryIpv6 = emptySet()))
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
     }
 
     @Test fun wifiBecomingValidatedOnTheSameHandleRetriesRoutesOnce() {

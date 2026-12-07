@@ -165,6 +165,61 @@ class ProxyLifecycleTest(unittest.TestCase):
         self.assertTrue(tray_common.stop_proxy())
         self.assertFalse(tray_common.proxy_running())
 
+    def test_cancelled_update_restarts_only_after_the_original_worker_has_exited(self):
+        release = threading.Event()
+        self.gates.append(release)
+        workers = []
+
+        async def run(stop_event):
+            workers.append(threading.current_thread())
+            await stop_event.wait()
+            while len(workers) == 1 and not release.is_set():
+                await asyncio.sleep(0.002)
+
+        started = self.install_run(run)
+        self.assertTrue(tray_common.start_proxy(self.config, self.error))
+        self.assertTrue(started.wait(1))
+        stopped, pending = tray_common.stop_proxy_for_update()
+        self.assertFalse(stopped)
+        self.assertIsNotNone(pending)
+        self.assertEqual(len(self.workers), 1)
+        self.assertTrue(self.workers[0].is_alive())
+
+        release.set()
+        self.assertTrue(tray_common.recover_proxy_after_update_stop(
+            pending, self.config, self.error, lambda: False))
+        self.assertFalse(self.workers[0].is_alive())
+        self.assertEqual(len(self.workers), 2)
+        self.assertFalse(tray_common.recover_proxy_after_update_stop(
+            pending, self.config, self.error, lambda: False))
+        self.assertTrue(tray_common.stop_proxy())
+
+    def test_explicit_stop_supersedes_recovery_after_a_cancelled_update(self):
+        release = threading.Event()
+        self.gates.append(release)
+
+        async def delayed_stop(stop_event):
+            await stop_event.wait()
+            while not release.is_set():
+                await asyncio.sleep(0.002)
+
+        started = self.install_run(delayed_stop)
+        self.assertTrue(tray_common.start_proxy(self.config, self.error))
+        self.assertTrue(started.wait(1))
+        stopped, pending = tray_common.stop_proxy_for_update()
+        self.assertFalse(stopped)
+        self.assertIsNotNone(pending)
+        self.assertFalse(tray_common.stop_proxy())
+        # A retry cannot steal a shutdown the user already requested.
+        self.assertEqual(tray_common.stop_proxy_for_update(), (False, None))
+        release.set()
+        self.workers[0].join(timeout=1)
+        self.assertFalse(self.workers[0].is_alive())
+        self.assertFalse(tray_common.recover_proxy_after_update_stop(
+            pending, self.config, self.error, lambda: False))
+        self.assertEqual(len(self.workers), 1)
+        self.assertTrue(tray_common.stop_proxy())
+
     def test_concurrent_start_only_creates_one_worker(self):
         started = self.install_run()
         original_apply = tray_common.apply_proxy_config

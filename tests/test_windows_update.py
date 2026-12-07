@@ -392,14 +392,15 @@ class UpdateFlowTest(unittest.TestCase):
 
         with ExitStack() as stack:
             mocks = {name: stack.enter_context(mock.patch.object(app, name)) for name in (
-                'apply_update', 'stop_proxy', 'release_lock', '_release_win_mutex',
+                'apply_update', 'stop_proxy_for_update', 'release_lock', '_release_win_mutex',
                 '_acquire_win_mutex', 'acquire_lock', 'start_proxy', '_show_error',
             )}
             exit_process = stack.enter_context(mock.patch.object(app.os, '_exit'))
             mocks['apply_update'].side_effect = fail
+            mocks['stop_proxy_for_update'].return_value = (True, None)
             mocks['_acquire_win_mutex'].return_value = None
             app._perform_update({'url': 'asset', 'digest': 'digest'})
-        mocks['stop_proxy'].assert_called_once_with()
+        mocks['stop_proxy_for_update'].assert_called_once_with()
         mocks['release_lock'].assert_called_once_with()
         mocks['_release_win_mutex'].assert_called_once_with()
         mocks['acquire_lock'].assert_called_once_with()
@@ -410,7 +411,7 @@ class UpdateFlowTest(unittest.TestCase):
     def test_download_failure_leaves_proxy_and_locks_running(self):
         app = self.windows
         with mock.patch.object(app, 'apply_update', side_effect=OSError('checksum mismatch')), \
-                mock.patch.object(app, 'stop_proxy') as stop, \
+                mock.patch.object(app, 'stop_proxy_for_update') as stop, \
                 mock.patch.object(app, 'release_lock') as unlock, \
                 mock.patch.object(app, '_show_error'), \
                 mock.patch.object(app.os, '_exit') as exit_process:
@@ -426,7 +427,7 @@ class UpdateFlowTest(unittest.TestCase):
             stop_for_update()
 
         with mock.patch.object(app, 'apply_update', side_effect=prepare), \
-                mock.patch.object(app, 'stop_proxy', return_value=False), \
+                mock.patch.object(app, 'stop_proxy_for_update', return_value=(False, None)), \
                 mock.patch.object(app, 'release_lock') as unlock, \
                 mock.patch.object(app, '_release_win_mutex') as mutex, \
                 mock.patch.object(app, '_show_error') as report, \
@@ -436,6 +437,45 @@ class UpdateFlowTest(unittest.TestCase):
         mutex.assert_not_called()
         exit_process.assert_not_called()
         report.assert_called_once()
+
+    def test_shutdown_timeout_schedules_recovery_and_blocks_another_install(self):
+        app = self.windows
+        pending = (mock.Mock(), 1)
+        install_lock = threading.Lock()
+        started, release = threading.Event(), threading.Event()
+
+        def prepare(asset, stop_for_update):
+            stop_for_update()
+
+        def recover(*args):
+            started.set()
+            release.wait(3)
+
+        with mock.patch.object(app, '_exiting', False), \
+                mock.patch.object(app, '_config', {}), \
+                mock.patch.object(app, '_update_install_lock', install_lock), \
+                mock.patch.object(app, 'apply_update', side_effect=prepare) as install, \
+                mock.patch.object(app, 'stop_proxy_for_update', return_value=(False, pending)), \
+                mock.patch.object(app, 'recover_proxy_after_update_stop', side_effect=recover) as restore, \
+                mock.patch.object(app, 'release_lock') as unlock, \
+                mock.patch.object(app, '_release_win_mutex') as mutex, \
+                mock.patch.object(app, '_show_error') as report, \
+                mock.patch.object(app.os, '_exit') as exit_process, \
+                self.assertLogs(app.log, level='ERROR'):
+            try:
+                app._perform_update({}, automatic=True)
+                self.assertTrue(started.wait(1))
+                app._perform_update({}, automatic=True)
+                install.assert_called_once()
+                restore.assert_called_once_with(pending, {}, report, mock.ANY)
+                unlock.assert_not_called()
+                mutex.assert_not_called()
+                exit_process.assert_not_called()
+                report.assert_not_called()
+            finally:
+                release.set()
+                self.assertTrue(install_lock.acquire(timeout=3))
+                install_lock.release()
 
     def test_automatic_flow_installs_verified_asset_without_prompt_or_browser(self):
         app = self.windows
@@ -499,7 +539,7 @@ class UpdateFlowTest(unittest.TestCase):
     def test_unattended_installation_failure_leaves_the_proxy_running_without_a_dialog(self):
         app = self.windows
         with mock.patch.object(app, 'apply_update', side_effect=OSError('synthetic')), \
-                mock.patch.object(app, 'stop_proxy') as stop, \
+                mock.patch.object(app, 'stop_proxy_for_update') as stop, \
                 mock.patch.object(app, '_show_error') as report, \
                 mock.patch.object(app.os, '_exit') as exit_process, \
                 self.assertLogs(app.log, level='ERROR'):
@@ -518,7 +558,7 @@ class UpdateFlowTest(unittest.TestCase):
         with mock.patch.object(app, '_config', {}), \
                 mock.patch.object(app, '_exiting', False), \
                 mock.patch.object(app, 'apply_update', side_effect=prepare), \
-                mock.patch.object(app, 'stop_proxy') as stop, \
+                mock.patch.object(app, 'stop_proxy_for_update') as stop, \
                 mock.patch.object(app, 'release_lock') as unlock, \
                 mock.patch.object(app, '_show_error') as report, \
                 mock.patch.object(app.os, '_exit') as exit_process, \

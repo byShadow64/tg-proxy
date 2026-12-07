@@ -141,7 +141,22 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             let request = encrypted_packet();
             client.write_all(&request).await.unwrap();
             assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
-            // Advertise a longer binary message, then supply just one byte.
+            // A standalone transport acknowledgement is forwarded without
+            // establishing the route as a working path for payloads.
+            upstream
+                .send(Message::Binary(vec![9; 4].into()))
+                .await
+                .unwrap();
+            let mut ack = [0; 4];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack, [9; 4]);
+            assert_eq!(
+                route.candidates(Some(KEY), &routes),
+                vec![&routes[0], &routes[1]]
+            );
+
+            // Forward a real reply incrementally, qualifying it only once
+            // more than an acknowledgement's worth of data has arrived.
             upstream
                 .get_mut()
                 .write_all(&[0x82, 126, 0, 126, 42])
@@ -151,20 +166,24 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             assert_eq!(client.read_u8().await.unwrap(), 42);
             assert_eq!(
                 route.candidates(Some(KEY), &routes),
-                vec![&routes[1], &routes[0]]
+                vec![&routes[0], &routes[1]]
             );
             upstream.get_mut().write_all(&[43; 125]).await.unwrap();
             upstream.get_mut().flush().await.unwrap();
             let mut remainder = [0; 125];
             client.read_exact(&mut remainder).await.unwrap();
             assert_eq!(remainder, [43; 125]);
+            assert_eq!(
+                route.candidates(Some(KEY), &routes),
+                vec![&routes[1], &routes[0]]
+            );
             upstream.close(None).await.unwrap();
             assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
         };
         let (result, ()) = tokio::join!(transfer, peer);
         result.unwrap();
         assert_eq!(stats.snapshot().bytes_up, 8);
-        assert_eq!(stats.snapshot().bytes_down, 126);
+        assert_eq!(stats.snapshot().bytes_down, 130);
         assert_eq!(stats.snapshot().upstream_failures, 0);
     })
     .await
@@ -241,6 +260,7 @@ async fn media_route_learns_from_a_forwarded_response_after_its_first_request() 
             key,
             destination: &routes[0],
             generation: route.generation(),
+            first_reply_window: INITIAL_RESPONSE_BUDGET,
         }
         .observe_media(
             media::Observation::FirstResponse(Duration::from_secs(2)),
@@ -331,11 +351,10 @@ async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
     assert!(wait.as_mut().poll(&mut context).is_pending());
     advance(Duration::from_secs(120)).await;
     assert!(wait.as_mut().poll(&mut context).is_pending());
-    reply.send_replace(FirstReply::WaitingForReply(
-        Instant::now() + FIRST_REPLY_TIMEOUT,
-    ));
+    let remaining = INITIAL_RESPONSE_BUDGET - SETUP_TIMEOUT;
+    reply.send_replace(FirstReply::WaitingForReply(Instant::now() + remaining));
     assert!(wait.as_mut().poll(&mut context).is_pending());
-    advance(FIRST_REPLY_TIMEOUT - Duration::from_secs(1)).await;
+    advance(remaining - Duration::from_secs(1)).await;
     assert!(wait.as_mut().poll(&mut context).is_pending());
     reply.send_replace(FirstReply::Confirmed);
     assert!(wait.as_mut().poll(&mut context).is_pending());
@@ -346,10 +365,10 @@ async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
     let wait = first_reply_deadline(true, replies);
     tokio::pin!(wait);
     reply.send_replace(FirstReply::WaitingForReply(
-        Instant::now() + FIRST_REPLY_TIMEOUT,
+        Instant::now() + INITIAL_RESPONSE_BUDGET,
     ));
     assert!(wait.as_mut().poll(&mut context).is_pending());
-    advance(FIRST_REPLY_TIMEOUT).await;
+    advance(INITIAL_RESPONSE_BUDGET).await;
     assert_eq!(wait.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 
@@ -460,6 +479,7 @@ async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
         key,
         destination: &routes[1],
         generation: route.generation(),
+        first_reply_window: INITIAL_RESPONSE_BUDGET,
     };
     let measure = || {
         feedback.observe_media(

@@ -96,8 +96,8 @@ impl Packets {
     }
 
     #[cfg(feature = "websocket")]
-    pub(crate) fn completed_packet(&self) -> bool {
-        self.completed
+    pub(crate) fn started_forwarding(&self) -> bool {
+        self.completed || self.stream
     }
 
     pub(crate) fn take(&mut self) -> Vec<u8> {

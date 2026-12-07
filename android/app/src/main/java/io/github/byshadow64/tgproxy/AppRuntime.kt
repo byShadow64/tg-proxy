@@ -177,6 +177,8 @@ object AppRuntime {
         }
     }
 
+    internal fun helperNetworkChanged() { registry?.networkChanged() }
+
     private fun registryMessage(code: RegistryFailureCode) = text(when (code) {
         RegistryFailureCode.INVALID_ADDRESS -> R.string.service_registry_address
         RegistryFailureCode.UNKNOWN_HELPER -> R.string.service_registry_unknown

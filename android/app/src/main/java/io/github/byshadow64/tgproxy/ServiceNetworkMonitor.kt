@@ -3,6 +3,8 @@ package io.github.byshadow64.tgproxy
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import java.net.Inet6Address
+import java.net.InetAddress
 
 internal enum class NetworkChange { REFRESH_ROUTES, RECONNECT_SESSIONS }
 
@@ -59,9 +61,18 @@ internal class ServiceNetworkMonitor(
                 val previous = this@ServiceNetworkMonitor.path
                 this@ServiceNetworkMonitor.path = path
                 if (previous != null && previous != path) {
-                    // Router advertisements and DNS updates can arrive while a socket is healthy.
-                    // Only a move to a different interface makes those sockets obsolete here.
-                    changed(if (previous.interfaceName != path.interfaceName) NetworkChange.RECONNECT_SESSIONS
+                    // A socket cannot keep using an address removed from the same interface.
+                    // Additions, prefix changes and DNS changes alone leave its source intact.
+                    val addresses = path.addresses.mapTo(mutableSetOf()) { it.first }
+                    val retainedIpv6 = previous.addresses.any { (address, _) ->
+                        address is Inet6Address && address.isUsableSource() && address in addresses
+                    }
+                    val sourceRemoved = previous.addresses.any { (address, _) ->
+                        address.isUsableSource() && address !in addresses &&
+                            // Aging temporary addresses must not reset other healthy connections.
+                            (address !in previous.temporaryIpv6 || !retainedIpv6)
+                    }
+                    changed(if (previous.interfaceName != path.interfaceName || sourceRemoved) NetworkChange.RECONNECT_SESSIONS
                         else NetworkChange.REFRESH_ROUTES)
                 }
             }
@@ -118,3 +129,6 @@ internal class ServiceNetworkMonitor(
         blocked = null
     }
 }
+
+private fun InetAddress.isUsableSource(): Boolean =
+    !isAnyLocalAddress && !isLoopbackAddress && !isLinkLocalAddress && !isMulticastAddress
