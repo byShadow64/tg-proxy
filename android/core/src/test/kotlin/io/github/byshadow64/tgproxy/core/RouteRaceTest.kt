@@ -8,6 +8,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class RouteRaceTest {
     private val handshake = ClientHandshake(2, true, TransportProtocol.PADDED_INTERMEDIATE, ByteArray(48))
@@ -65,6 +66,37 @@ class RouteRaceTest {
                 }
                 assertEquals(WssRelayCatalog.domains.map { "kws$dc.$it" }.toSet(), visited)
             }
+        }
+    }
+
+    @Test fun relayRateLimitAppliesToChatAndMediaUntilExpiryOrNetworkChange() {
+        val limited = AtomicReference<DirectRoute?>()
+        var now = 0L
+        DirectRoutePlanner({ route, _ ->
+            if (route.strategy == DirectStrategy.RELAY_WSS && limited.compareAndSet(null, route)) {
+                throw WebSocketRateLimited()
+            }
+            throw java.net.ConnectException()
+        }, now = { now }, hedgeMillis = 0).use { planner ->
+            val chat = handshake.copy(media = false)
+            SessionIo().use { io ->
+                assertThrows(java.io.IOException::class.java) { planner.connect(chat, io) }
+            }
+            val relay = checkNotNull(limited.get())
+            fun mediaHosts(): Set<String> = buildSet {
+                repeat(WssRelayCatalog.domains.size) {
+                    addAll(planner.plan(handshake).filter { it.strategy == DirectStrategy.RELAY_WSS }.map { it.host })
+                }
+            }
+            assertTrue(relay.host !in mediaHosts())
+            assertTrue(mediaHosts().isNotEmpty())
+            planner.confirm(relay.copy(media = true))
+            assertTrue(relay.host !in mediaHosts())
+            now += TimeUnit.SECONDS.toNanos(30)
+            assertTrue(relay.host in mediaHosts())
+            planner.fail(relay, rateLimited = true)
+            planner.networkChanged()
+            assertTrue(relay.host in mediaHosts())
         }
     }
 

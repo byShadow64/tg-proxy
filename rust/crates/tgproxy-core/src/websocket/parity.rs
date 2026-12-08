@@ -434,7 +434,7 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
         );
     }
 
-    planner.cool_down(Some(KEY), &routes[1], generation);
+    planner.cool_down(Some(KEY), &routes[1], generation, false);
     assert_eq!(planner.candidates(Some(KEY), &routes), vec![&routes[0]]);
     advance(COOLDOWN).await;
     assert_eq!(
@@ -442,13 +442,60 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
         vec![&routes[0], &routes[1]]
     );
     planner.confirm(KEY, &routes[1], generation);
-    planner.cool_down(Some(KEY), &routes[0], generation);
+    planner.cool_down(Some(KEY), &routes[0], generation, false);
     planner.reset();
     // Both earlier dials and sessions lose authority to update route health.
-    planner.cool_down(Some(KEY), &routes[0], generation);
+    planner.cool_down(Some(KEY), &routes[0], generation, false);
     planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
         planner.candidates(Some(KEY), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_rate_limit_is_shared_by_hostname_and_expires() {
+    let relay = Destination::dns(
+        "kws2.example.org".into(),
+        "/apiws".into(),
+        WebSocketKind::Relay,
+    );
+    let other = Destination::dns(
+        "kws3.example.org".into(),
+        "/apiws".into(),
+        WebSocketKind::Relay,
+    );
+    let planner = WebSocketRoute::telegram();
+    let generation = planner.generation();
+    let media = DataCenter { media: true, ..KEY };
+    let routes = [relay, other];
+
+    let response = tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .body(None)
+        .unwrap();
+    let error = handshake_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+        response,
+    )));
+    let limited = error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<RateLimitedHandshake>());
+    assert!(limited);
+    planner.cool_down(Some(KEY), &routes[0], generation, limited);
+    // An older successful session must not clear the host's HTTP limit.
+    planner.confirm(media, &routes[0], generation);
+    assert_eq!(planner.candidates(Some(media), &routes), vec![&routes[1]]);
+    advance(COOLDOWN).await;
+    assert_eq!(
+        planner.candidates(Some(media), &routes),
+        vec![&routes[0], &routes[1]]
+    );
+
+    planner.cool_down(Some(KEY), &routes[0], generation, true);
+    planner.network_changed();
+    planner.cool_down(Some(KEY), &routes[0], generation, true);
+    assert_eq!(
+        planner.candidates(Some(media), &routes),
         vec![&routes[0], &routes[1]]
     );
 }
@@ -505,7 +552,7 @@ async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
     }
     assert_eq!(route.candidates(Some(key), &worker), vec![&worker[0]]);
 
-    route.cool_down(Some(key), &routes[1], feedback.generation);
+    route.cool_down(Some(key), &routes[1], feedback.generation, false);
     assert_eq!(route.candidates(Some(key), &routes), vec![&routes[0]]);
     advance(COOLDOWN).await;
     assert_eq!(

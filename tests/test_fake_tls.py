@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import os
@@ -10,6 +11,7 @@ from proxy.fake_tls import (
     CLIENT_RANDOM_OFFSET,
     SESSION_ID_LEN,
     SESSION_ID_OFFSET,
+    FakeTlsStream,
     TLS_APPDATA_MAX,
     TLS_RECORD_HANDSHAKE,
     build_server_hello,
@@ -127,6 +129,50 @@ class WrapTlsRecordTest(unittest.TestCase):
 
     def test_empty_payload_produces_no_records(self):
         self.assertEqual(wrap_tls_record(b''), b'')
+
+
+class FakeTlsStreamTest(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_record_followed_by_eof_is_clean(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(wrap_tls_record(b'hello'))
+        reader.feed_eof()
+        stream = FakeTlsStream(reader, None)
+
+        self.assertEqual(await stream.read(5), b'hello')
+        self.assertEqual(await stream.read(5), b'')
+
+    async def test_exact_read_at_eof_keeps_partial_plaintext(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(wrap_tls_record(b'hello'))
+        reader.feed_eof()
+        stream = FakeTlsStream(reader, None)
+
+        with self.assertRaises(asyncio.IncompleteReadError) as error:
+            await stream.readexactly(8)
+        self.assertEqual(error.exception.partial, b'hello')
+        self.assertEqual(error.exception.expected, 8)
+
+    async def test_truncated_record_header_and_empty_body_raise(self):
+        for data in (b'\x17\x03', b'\x17\x03\x03\x00\x05'):
+            with self.subTest(data=data):
+                reader = asyncio.StreamReader()
+                reader.feed_data(data)
+                reader.feed_eof()
+                stream = FakeTlsStream(reader, None)
+
+                with self.assertRaises(asyncio.IncompleteReadError):
+                    await stream.read(5)
+
+    async def test_truncated_record_body_raises_after_streaming_available_bytes(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(wrap_tls_record(b'hello')[:-2])
+        reader.feed_eof()
+        stream = FakeTlsStream(reader, None)
+
+        self.assertEqual(await stream.read(5), b'hel')
+        with self.assertRaises(asyncio.IncompleteReadError) as error:
+            await stream.read(5)
+        self.assertEqual(error.exception.expected, 2)
 
 
 if __name__ == '__main__':

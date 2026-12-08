@@ -4,6 +4,7 @@ import random
 import time
 
 from collections import deque
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 from typing import Dict, List, Optional, Tuple
 
@@ -14,6 +15,56 @@ from .route_policy import require_direct_route, require_telegram_ip
 from .utils import ws_domains, DC_DEFAULT_IPS, DC_TEST_IPS, WS_PATH, WS_PATH_TEST
 
 log = logging.getLogger('tg-mtproto-proxy')
+
+
+class CfWebSocketBackoff:
+    MAX_RATE_LIMIT_PAUSE = 300.0
+
+    def __init__(self, failure_pause: float):
+        self._failure_pause = failure_pause
+        self._retry_after: Dict[tuple, float] = {}
+
+    def ready(self, key: tuple) -> bool:
+        if self._retry_after.get(key, 0) > time.monotonic():
+            return False
+        self._retry_after.pop(key, None)
+        return True
+
+    def failure(self, key: tuple, error: Exception) -> None:
+        if isinstance(error, WsHandshakeError):
+            if error.status_code == 429:
+                delay = self._rate_limit_pause(error.headers.get('retry-after'))
+            elif error.status_code == 408 or 500 <= error.status_code <= 599:
+                delay = self._failure_pause
+            else:
+                return
+        elif isinstance(error, OSError):
+            delay = self._failure_pause
+        else:
+            return
+
+        now = time.monotonic()
+        self._retry_after = {route: until for route, until in self._retry_after.items()
+                             if until > now}
+        self._retry_after[key] = max(now + delay, self._retry_after.get(key, 0))
+
+    def _rate_limit_pause(self, value: Optional[str]) -> float:
+        if value and len(value) <= 64:
+            if value.isascii() and value.isdecimal():
+                delay = int(value)
+            else:
+                try:
+                    date = parsedate_to_datetime(value)
+                    if date.utcoffset() is None:
+                        return self.MAX_RATE_LIMIT_PAUSE
+                    delay = date.timestamp() - time.time()
+                except (ValueError, OverflowError, OSError):
+                    return self.MAX_RATE_LIMIT_PAUSE
+            return max(self._failure_pause, min(delay, self.MAX_RATE_LIMIT_PAUSE))
+        return self.MAX_RATE_LIMIT_PAUSE
+
+    def reset(self) -> None:
+        self._retry_after.clear()
 
 
 class _WsPool:
@@ -256,7 +307,7 @@ class _CfWorkerPool:
     def __init__(self):
         self._idle: Dict[int, deque] = {}
         self._refilling: Dict[int, asyncio.Task] = {}
-        self._exhausted_until: Dict[str, float] = {}
+        self._backoff = CfWebSocketBackoff(60.0)
 
     async def get(self, dc: int, fallback_dst: str,
                   worker_domains: List[str]
@@ -320,43 +371,42 @@ class _CfWorkerPool:
             'dc': str(dc),
         })
         path = f'/apiws?{query}'
-        for worker_domain in self.available_domains(worker_domains):
+        secure = not proxy_config.disable_secure
+        for worker_domain in self.available_domains(worker_domains, secure=secure):
             try:
-                ws = await RawWebSocket.connect(
-                    worker_domain, worker_domain, timeout=8, path=path,
-                    secure=not proxy_config.disable_secure)
+                ws = await self.connect_domain(worker_domain, path, timeout=8, secure=secure)
+            except Exception:
+                continue
+            if ws is not None:
                 return ws, worker_domain
-            except Exception as exc:
-                self.report_failure(worker_domain, exc)
         return None
 
-    def available_domains(self, worker_domains: List[str]) -> List[str]:
-        now = time.time()
+    def available_domains(self, worker_domains: List[str], *, secure: bool) -> List[str]:
         domains = []
+        seen = set()
         for domain in worker_domains:
-            if domain in domains:
+            key = (domain.lower(), secure)
+            if key in seen:
                 continue
-            exhausted_until = self._exhausted_until.get(domain, 0)
-            if exhausted_until > now:
-                continue
-            if exhausted_until:
-                self._exhausted_until.pop(domain, None)
-            domains.append(domain)
+            seen.add(key)
+            if self._backoff.ready(key):
+                domains.append(domain)
         random.shuffle(domains)
         return domains
 
-    def report_failure(self, worker_domain: str, exc: Exception) -> None:
-        return  # TODO: check status code after daily limit reached
-        if not isinstance(exc, WsHandshakeError) or exc.status_code != 429:
-            return
-
-        now = time.time()
-        if self._exhausted_until.get(worker_domain, 0) > now:
-            return
-        exhausted_until = now + (86400 - (now % 86400))
-        self._exhausted_until[worker_domain] = exhausted_until
-        log.warning(
-            "CF worker %s reached its request limit, disabled for %d seconds", worker_domain, int(exhausted_until - now))
+    async def connect_domain(self, domain: str, path: str, *, timeout: float,
+                             secure: bool) -> Optional[RawWebSocket]:
+        # A Worker serves multiple DCs. Warmup and on-demand connections share
+        # its pause, and recheck it if another dial has already failed.
+        key = (domain.lower(), secure)
+        if not self._backoff.ready(key):
+            return None
+        try:
+            return await RawWebSocket.connect(domain, domain, timeout=timeout,
+                                              path=path, secure=secure)
+        except Exception as error:
+            self._backoff.failure(key, error)
+            raise
 
     async def _quiet_close(self, ws):
         try:
@@ -392,7 +442,7 @@ class _CfWorkerPool:
                     log.debug("CF worker pool close failed: %r", exc)
         self._idle.clear()
         self._refilling.clear()
-        self._exhausted_until.clear()
+        self._backoff.reset()
 
     async def close(self):
         tasks = list(self._refilling.values())

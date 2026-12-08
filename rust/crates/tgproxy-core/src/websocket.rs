@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
     http::{
-        HeaderValue,
+        HeaderValue, StatusCode,
         header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL},
     },
     protocol::WebSocketConfig,
@@ -137,6 +137,7 @@ struct RouteHealth {
 struct RouteState {
     generation: u64,
     health: HashMap<Option<DataCenter>, RouteHealth>,
+    rate_limited_hosts: HashMap<String, Instant>,
 }
 
 pub(crate) struct WebSocketRoute {
@@ -153,6 +154,7 @@ impl WebSocketRoute {
         let mut state = self.state.lock().expect("WebSocket route state");
         state.generation = state.generation.wrapping_add(1);
         state.health.clear();
+        state.rate_limited_hosts.clear();
     }
 
     pub(crate) fn network_changed(&self) {
@@ -212,7 +214,7 @@ impl WebSocketRoute {
             return Ok(None);
         };
         if Instant::now() >= deadline {
-            self.cool_down(key, target, generation);
+            self.cool_down(key, target, generation, false);
             return Ok(None);
         }
         let sent = timeout_at(
@@ -223,7 +225,7 @@ impl WebSocketRoute {
         .map_err(timed_out)
         .and_then(|result| result.map_err(ws_error));
         if sent.is_err() || Instant::now() >= deadline {
-            self.cool_down(key, target, generation);
+            self.cool_down(key, target, generation, false);
             return Err(sent.err().unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
         Ok(Some(OpenWebSocket {
@@ -242,12 +244,22 @@ impl WebSocketRoute {
         destinations: &'a [Destination],
     ) -> Vec<&'a Destination> {
         let mut state = self.state.lock().expect("WebSocket route state");
-        let health = state.health.entry(key).or_default();
+        let RouteState {
+            health,
+            rate_limited_hosts,
+            ..
+        } = &mut *state;
+        let health = health.entry(key).or_default();
         let now = Instant::now();
         health.cooldowns.retain(|_, cooldown| now < *cooldown);
+        rate_limited_hosts.retain(|_, cooldown| now < *cooldown);
         let mut healthy: Vec<_> = destinations
             .iter()
-            .filter(|target| !health.cooldowns.contains_key(*target))
+            .filter(|target| {
+                !health.cooldowns.contains_key(*target)
+                    && (target.kind == WebSocketKind::Direct
+                        || !rate_limited_hosts.contains_key(&target.domain))
+            })
             .collect();
         if key.is_some_and(|dc| dc.media) {
             health.media.order(&mut healthy, now);
@@ -260,15 +272,27 @@ impl WebSocketRoute {
         healthy
     }
 
-    fn cool_down(&self, key: Option<DataCenter>, destination: &Destination, generation: u64) {
+    fn cool_down(
+        &self,
+        key: Option<DataCenter>,
+        destination: &Destination,
+        generation: u64,
+        rate_limited: bool,
+    ) {
         let mut state = self.state.lock().expect("WebSocket route state");
         if state.generation != generation {
             return;
         }
+        let retry_at = Instant::now() + COOLDOWN;
+        // A service-side rate limit applies to the relay hostname, including
+        // other traffic groups using it. Other failures remain route-specific.
+        if rate_limited && destination.kind != WebSocketKind::Direct {
+            state
+                .rate_limited_hosts
+                .insert(destination.domain.clone(), retry_at);
+        }
         let health = state.health.entry(key).or_default();
-        health
-            .cooldowns
-            .insert(destination.clone(), Instant::now() + COOLDOWN);
+        health.cooldowns.insert(destination.clone(), retry_at);
         health.media.forget(destination);
         if health.preferred.as_ref() == Some(destination) {
             health.preferred = None;
@@ -343,7 +367,7 @@ impl WebSocketRoute {
                 _ = sleep_until(deadline) => {
                     for (target, connecting) in &attempts {
                         if connecting.load(Ordering::Relaxed) {
-                            self.cool_down(key, target, generation);
+                            self.cool_down(key, target, generation, false);
                         }
                     }
                     return None;
@@ -351,7 +375,10 @@ impl WebSocketRoute {
                 Some((target, result)) = active.next() => {
                     match result {
                         Ok(socket) => return Some((target, socket)),
-                        Err(_) => self.cool_down(key, target, generation),
+                        Err(error) => self.cool_down(
+                            key, target, generation,
+                            error.get_ref().is_some_and(|cause| cause.is::<RateLimitedHandshake>()),
+                        ),
                     }
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
@@ -417,7 +444,7 @@ impl WebSocketRoute {
         let (socket, response) =
             client_async_with_config(request, HeaderBound::new(secured, streaming), Some(limits))
                 .await
-                .map_err(ws_error)?;
+                .map_err(handshake_error)?;
         let mut protocols = response.headers().get_all(SEC_WEBSOCKET_PROTOCOL).iter();
         if protocols.next().map(|value| value.as_bytes()) != Some(b"binary")
             || protocols.next().is_some()
@@ -992,6 +1019,7 @@ async fn transfer(
             Some(feedback.key),
             feedback.destination,
             feedback.generation,
+            false,
         );
         stats.record_upstream_failure();
     }
@@ -1006,6 +1034,26 @@ fn ws_error(_: tokio_tungstenite::tungstenite::Error) -> io::Error {
         io::ErrorKind::ConnectionAborted,
         "upstream WebSocket failed",
     )
+}
+
+#[derive(Debug)]
+struct RateLimitedHandshake;
+
+impl std::fmt::Display for RateLimitedHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upstream WebSocket rate limited")
+    }
+}
+
+impl std::error::Error for RateLimitedHandshake {}
+
+fn handshake_error(error: tokio_tungstenite::tungstenite::Error) -> io::Error {
+    if matches!(&error, tokio_tungstenite::tungstenite::Error::Http(response)
+        if response.status() == StatusCode::TOO_MANY_REQUESTS)
+    {
+        return io::Error::other(RateLimitedHandshake);
+    }
+    ws_error(error)
 }
 
 /// Retains the existing HTTP upgrade header limit while streaming arbitrary
