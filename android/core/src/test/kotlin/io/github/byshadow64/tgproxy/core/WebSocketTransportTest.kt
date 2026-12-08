@@ -23,6 +23,15 @@ class WebSocketTransportTest {
         }
     }
 
+    @Test fun identifiesAnHttp429WithoutTreatingItAsAnUpgrade() {
+        assertThrows(WebSocketRateLimited::class.java) {
+            WebSocketTransport.validateUpgrade("HTTP/1.1 429 Too Many Requests\r\n\r\n", "fixture-key")
+        }
+        assertThrows(ProtocolException::class.java) {
+            WebSocketTransport.validateUpgrade("HTTP/1.1 4290 Invalid\r\n\r\n", "fixture-key")
+        }
+    }
+
     @Test fun verifiesDirectTlsHostnameBeforeSendingUpgrade() {
         TlsFixture.server { socket ->
             try { socket.getInputStream().read() } catch (_: Exception) {}

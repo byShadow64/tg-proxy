@@ -1229,6 +1229,87 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         await next_task
         self.assertEqual(len(self.connections), 2)
 
+    async def queue_post_before_stream(self, body, **kwargs):
+        queued = asyncio.Event()
+
+        async def trace(event, _):
+            if event == 'http2.wait_for_stream.started':
+                queued.set()
+
+        task = asyncio.create_task(self.lane.client.post(
+            'https://' + self.lane.host + '/api', content=body,
+            extensions={'trace': trace}, **kwargs))
+        self.tasks.append(task)
+        await asyncio.wait_for(queued.wait(), 1)
+        self.assertTrue(self.requests.empty())
+        return task
+
+    async def test_graceful_goaway_moves_only_unsent_request_to_new_connection(self):
+        self.server_max_streams = 1
+        sent, request = await self.post()
+        old_connection, stream_id, _ = request
+        unsent_body = b'waiting for its first stream'
+        waiter = await self.queue_post_before_stream(unsent_body)
+        old_connection.h2.close_connection(error_code=0, last_stream_id=stream_id)
+        self.flush(old_connection)
+
+        with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
+            await asyncio.wait_for(sent, 1)
+        next_request = await asyncio.wait_for(self.requests.get(), 1)
+        self.assertIsNot(next_request[0], old_connection)
+        self.assertEqual(next_request[2], unsent_body)
+        self.respond(next_request)
+        self.assertEqual((await asyncio.wait_for(waiter, 1)).content, b'r' * 40)
+        self.assertTrue(self.requests.empty())
+
+    async def test_cancel_during_goaway_reconnect_sends_no_request_and_releases_lock(self):
+        self.server_max_streams = 1
+        sent, request = await self.post()
+        old_connection, sid, _ = request
+        waiter = await self.queue_post_before_stream(b'canceled while reconnecting')
+        reconnecting = asyncio.Event()
+
+        async def block_reconnect(*args, **kwargs):
+            reconnecting.set()
+            await asyncio.Future()
+
+        with patch('proxy.h2_transport.asyncio.open_connection', side_effect=block_reconnect):
+            old_connection.h2.close_connection(error_code=0, last_stream_id=sid)
+            self.flush(old_connection)
+            await asyncio.wait_for(reconnecting.wait(), 1)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(waiter, 1)
+        self.assertTrue(self.requests.empty())
+        with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
+            await asyncio.wait_for(sent, 1)
+        next_task, next_request = await self.post()
+        self.respond(next_request)
+        self.assertEqual(await asyncio.wait_for(next_task, 1), b'r' * 40)
+        self.assertEqual(len(self.connections), 2)
+
+    async def test_goaway_reconnect_is_bounded_by_pool_deadline(self):
+        self.server_max_streams = 1
+        sent, request = await self.post()
+        old_connection, sid, _ = request
+        waiter = await self.queue_post_before_stream(
+            b'waiting for its first stream', timeout=httpx.Timeout(2, pool=0.5))
+        reconnecting = asyncio.Event()
+
+        async def hold_reconnect(*args, **kwargs):
+            reconnecting.set()
+            await asyncio.Future()
+
+        with patch('proxy.h2_transport.asyncio.open_connection', side_effect=hold_reconnect):
+            old_connection.h2.close_connection(error_code=0, last_stream_id=sid)
+            self.flush(old_connection)
+            with self.assertRaises(httpx.PoolTimeout):
+                await asyncio.wait_for(waiter, 1.5)
+        self.assertTrue(reconnecting.is_set())
+        self.assertTrue(self.requests.empty())
+        with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
+            await asyncio.wait_for(sent, 1)
+
     async def test_close_stops_reader_and_wakes_pending_requests(self):
         task, _ = await self.post()
         connection = self.transport.connection

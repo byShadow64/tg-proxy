@@ -23,7 +23,8 @@ from .utils import *
 from .stats import stats
 from .config import (proxy_config, parse_dc_ip_list, start_cfproxy_domain_refresh,
                      stop_cfproxy_domain_refresh, coerce_domain_list, resource_value)
-from .bridge import MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt, reset_tcp_backoff
+from .bridge import (MsgSplitter, CryptoCtx, do_fallback, bridge_ws_reencrypt,
+                     reset_cf_backoff, reset_tcp_backoff, send_relay_init)
 from .raw_websocket import set_sock_opts
 from .fake_tls import verify_client_hello, build_server_hello, FakeTlsStream, TLS_RECORD_HANDSHAKE
 from .balancer import balancer
@@ -39,6 +40,7 @@ log = logging.getLogger('tg-mtproto-proxy')
 
 LISTENER_CHECK_INTERVAL = 5.0
 LISTENER_RESTART_DELAY = 1.0
+RELAY_INIT_TIMEOUT = 10.0
 MAX_CLIENT_CONNECTIONS = 256
 MAX_CLIENT_CONNECTIONS_PER_IP = 64
 cf_h2_pool: Optional[CfH2Pool] = None
@@ -379,7 +381,7 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
         except Exception:
             pass
 
-        await ws.send(relay_init)
+        await send_relay_init(ws, relay_init, RELAY_INIT_TIMEOUT)
 
         await bridge_ws_reencrypt(clt_reader, clt_writer, ws, label, ctx,
                                    dc=dc, is_media=is_media,
@@ -420,6 +422,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
     _server_stop_event = stop_event
 
     reset_tcp_backoff()
+    reset_cf_backoff()
     ws_pool.reset()
     cf_worker_pool.reset()
     _client_tasks.clear()

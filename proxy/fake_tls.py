@@ -155,15 +155,13 @@ class FakeTlsStream:
         return payload
 
     async def _read_tls_payload(self) -> bytes:
-        if self._read_left > 0:
-            data = await self._reader.read(self._read_left)
-            if not data:
+        while self._read_left == 0:
+            try:
+                hdr = await self._reader.readexactly(5)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    raise
                 return b''
-            self._read_left -= len(data)
-            return data
-
-        while True:
-            hdr = await self._reader.readexactly(5)
             rtype = hdr[0]
             rec_len = struct.unpack('>H', hdr[3:5])[0]
 
@@ -172,16 +170,15 @@ class FakeTlsStream:
                     await self._reader.readexactly(rec_len)
                 continue
 
-            if rtype != TLS_RECORD_APPDATA:
+            if rtype != TLS_RECORD_APPDATA or rec_len == 0:
                 return b''
+            self._read_left = rec_len
 
-            data = await self._reader.read(min(rec_len, 65536))
-            if not data:
-                return b''
-            remaining = rec_len - len(data)
-            if remaining > 0:
-                self._read_left = remaining
-            return data
+        data = await self._reader.read(self._read_left)
+        if not data:
+            raise asyncio.IncompleteReadError(b'', self._read_left)
+        self._read_left -= len(data)
+        return data
 
     def write(self, data: bytes) -> None:
         self._writer.write(wrap_tls_record(data))

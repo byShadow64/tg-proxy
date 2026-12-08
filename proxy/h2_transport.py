@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from collections import deque
 from functools import lru_cache
 
@@ -21,6 +20,10 @@ from .utils import create_ssl_context
 STREAM_RECEIVE_WINDOW = 256 * 1024
 CONNECTION_RECEIVE_WINDOW = 4 * 1024 * 1024
 IO_BATCH_SIZE = 64 * 1024
+
+
+class _GracefulGoAway(httpx.RemoteProtocolError):
+    """The peer retired this HTTP/2 connection with NO_ERROR."""
 
 
 @lru_cache(maxsize=1)
@@ -157,7 +160,9 @@ class _Connection:
                     elif isinstance(event, WindowUpdated):
                         self.changed.set()
                     elif isinstance(event, ConnectionTerminated):
-                        raise httpx.RemoteProtocolError('H2 GOAWAY error=%s last_stream=%s' % (
+                        error_type = (_GracefulGoAway if event.error_code == ErrorCodes.NO_ERROR
+                                      else httpx.RemoteProtocolError)
+                        raise error_type('H2 GOAWAY error=%s last_stream=%s' % (
                             event.error_code, event.last_stream_id))
                     else:
                         stream = self.streams.get(getattr(event, 'stream_id', None))
@@ -197,9 +202,12 @@ class _Connection:
         if self.error is not None:
             raise self.error
 
-    async def reserve(self, timeouts):
-        timeout = timeouts.get('pool')
-        deadline = None if timeout is None else time.monotonic() + timeout
+    async def reserve(self, timeouts, *, deadline=None, trace=None):
+        if trace:
+            await trace('http2.wait_for_stream.started', {})
+        loop = asyncio.get_running_loop()
+        if deadline is None and (timeout := timeouts.get('pool')) is not None:
+            deadline = loop.time() + timeout
         while True:
             self.changed.clear()
             self.check_error()
@@ -209,7 +217,7 @@ class _Connection:
                 stream = _ResponseStream(self, stream_id, timeouts.get('read'))
                 self.streams[stream_id] = stream
                 return stream
-            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            remaining = None if deadline is None else deadline - loop.time()
             try:
                 if remaining is not None and remaining <= 0:
                     raise asyncio.TimeoutError
@@ -247,12 +255,8 @@ class _Connection:
         self.flush()
         await self.drain()
 
-    async def request(self, request):
-        timeouts = request.extensions.get('timeout', {})
+    async def request(self, request, stream):
         trace = request.extensions.get('trace')
-        if trace:
-            await trace('http2.wait_for_stream.started', {})
-        stream = await self.reserve(timeouts)
         stream.response_started = request.extensions.get('h2_response_started')
         stream_id = stream.stream_id
         try:
@@ -336,11 +340,36 @@ class H2Transport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request):
         origin = (request.url.host, request.url.port or 443)
-        if request.url.scheme != 'https' or self.origin not in (None, origin):
+        if request.url.scheme != 'https':
             raise httpx.UnsupportedProtocol('CF H2 transport requires a single HTTPS origin')
+        connection = await self._get_connection(origin, request)
+        timeouts = request.extensions.get('timeout', {})
+        trace = request.extensions.get('trace')
+        timeout = timeouts.get('pool')
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + timeout
+        try:
+            stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
+        except _GracefulGoAway:
+            # Only requests still waiting for a slot can move to a new
+            # connection. Hyper-h2 has closed the old connection, and a
+            # request whose headers were sent may have been processed.
+            if deadline is not None and deadline <= loop.time():
+                raise httpx.PoolTimeout('H2 stream capacity exhausted') from None
+            try:
+                async with asyncio.timeout_at(deadline):
+                    connection = await self._get_connection(origin, request)
+                    stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
+            except asyncio.TimeoutError as exc:
+                raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
+        return await connection.request(request, stream)
+
+    async def _get_connection(self, origin, request):
         async with self.connect_lock:
             if self.closed:
                 raise httpx.ConnectError('H2 transport closed')
+            if self.origin not in (None, origin):
+                raise httpx.UnsupportedProtocol('CF H2 transport requires a single HTTPS origin')
             self.origin = origin
             if self.connection is None or self.connection.error is not None:
                 if self.connection is not None:
@@ -372,8 +401,7 @@ class H2Transport(httpx.AsyncBaseTransport):
                     if isinstance(exc, OSError):
                         raise httpx.ConnectError(str(exc)) from exc
                     raise
-            connection = self.connection
-        return await connection.request(request)
+            return self.connection
 
     async def aclose(self):
         self.closed = True

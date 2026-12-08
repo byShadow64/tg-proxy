@@ -35,12 +35,14 @@ internal class DirectRoutePlanner(
     }
     private val preferred = mutableMapOf<Pair<Int, Boolean>, DirectRoute>()
     private val failedUntil = mutableMapOf<DirectRoute, Long>()
+    private val relayLimitedUntil = mutableMapOf<String, Long>()
     private var relayOffset = 0
     private var networkGeneration = 0L
     @Synchronized fun networkChanged() {
         networkGeneration++
         preferred.clear()
         failedUntil.clear()
+        relayLimitedUntil.clear()
     }
     private val executor by lazy {
         ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(256), { task ->
@@ -62,12 +64,12 @@ internal class DirectRoutePlanner(
         var next = 0; var running = 0; var nextLaunch = 0L
         var selected: Attempt? = null
         var setupTimedOut = false
-        fun reportFailure(attempt: Attempt) {
+        fun reportFailure(attempt: Attempt, rateLimited: Boolean = false) {
             if (attempt.failureReported) return
             attempt.failureReported = true
             synchronized(this) {
                 if (generation != networkGeneration) return
-                fail(attempt.route, generation)
+                fail(attempt.route, generation, rateLimited)
             }
             try { onAttemptFailure(attempt.route, attempt.io.failureStage) } catch (_: Exception) {}
         }
@@ -109,7 +111,7 @@ internal class DirectRoutePlanner(
                 } catch (failure: java.util.concurrent.ExecutionException) {
                     last = failure.cause as? Exception ?: java.io.IOException()
                     attempts.firstOrNull { it.task === task }?.let {
-                        if (!io.closed) reportFailure(it)
+                        if (!io.closed) reportFailure(it, last is WebSocketRateLimited)
                     }
                 }
             }
@@ -133,9 +135,13 @@ internal class DirectRoutePlanner(
         if (generation != networkGeneration) return
         preferred[route.dc to route.media] = route; failedUntil.remove(route)
     }
-    @Synchronized fun fail(route: DirectRoute, generation: Long = networkGeneration) {
+    @Synchronized fun fail(route: DirectRoute, generation: Long = networkGeneration, rateLimited: Boolean = false) {
         if (generation != networkGeneration) return
-        failedUntil[route] = now() + TimeUnit.SECONDS.toNanos(30)
+        val retryAt = now() + TimeUnit.SECONDS.toNanos(30)
+        failedUntil[route] = retryAt
+        // The same relay hostname serves chat and media. HTTP 429 applies to
+        // both, while ordinary failures can be specific to the route.
+        if (rateLimited && route.strategy == DirectStrategy.RELAY_WSS) relayLimitedUntil[route.host] = retryAt
         if (preferred[route.dc to route.media] == route) preferred.remove(route.dc to route.media)
     }
     @Synchronized fun plan(handshake: ClientHandshake): List<DirectRoute> {
@@ -161,8 +167,11 @@ internal class DirectRoutePlanner(
         if (cached != null) { candidates.remove(cached); candidates.add(0, cached) }
         val current = now()
         failedUntil.entries.removeIf { it.value <= current }
+        relayLimitedUntil.entries.removeIf { it.value <= current }
         // An empty healthy set is a failure, not permission to bypass every endpoint's cooldown.
-        return candidates.distinct().filter { it !in failedUntil }.take(4)
+        return candidates.distinct().filter {
+            it !in failedUntil && (it.strategy != DirectStrategy.RELAY_WSS || it.host !in relayLimitedUntil)
+        }.take(4)
     }
 
     override fun close() { executor.shutdownNow() }

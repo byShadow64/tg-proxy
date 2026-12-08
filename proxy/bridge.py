@@ -13,7 +13,7 @@ from .balancer import balancer
 from .config import proxy_config
 from .route_policy import require_telegram_ip
 from .raw_websocket import RawWebSocket
-from .pool import cf_worker_pool
+from .pool import CfWebSocketBackoff, cf_worker_pool
 from .network_debug import WsActivity
 from .cf_h2 import bridge_h2
 
@@ -30,6 +30,7 @@ TCP_CLOSE_TIMEOUT = 1.0
 _tcp_failures: Dict[Tuple[str, int], int] = {}
 _tcp_retry_after: Dict[Tuple[str, int], float] = {}
 _tcp_connecting: Set[Tuple[str, int]] = set()
+_cf_backoff = CfWebSocketBackoff(30.0)
 
 
 class _SplitterBufferBudget:
@@ -65,6 +66,10 @@ def reset_tcp_backoff() -> None:
     _tcp_failures.clear()
     _tcp_retry_after.clear()
     _tcp_connecting.clear()
+
+
+def reset_cf_backoff() -> None:
+    _cf_backoff.reset()
 
 
 class CryptoCtx:
@@ -324,7 +329,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
 
         ws = None
         loop = asyncio.get_running_loop()
-        for worker_domain in cf_worker_pool.available_domains(worker_domains):
+        secure = not proxy_config.disable_secure
+        for worker_domain in cf_worker_pool.available_domains(worker_domains, secure=secure):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
@@ -332,16 +338,15 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
                      label, dc, media_tag, worker_domain, fallback_dst)
 
             try:
-                ws = await RawWebSocket.connect(worker_domain, worker_domain,
-                                                timeout=min(remaining, CF_WS_ATTEMPT_TIMEOUT),
-                                                path=path,
-                                                secure=not proxy_config.disable_secure)
-                break
+                ws = await cf_worker_pool.connect_domain(
+                    worker_domain, path, timeout=min(remaining, CF_WS_ATTEMPT_TIMEOUT),
+                    secure=secure)
             except Exception as exc:
-                cf_worker_pool.report_failure(worker_domain, exc)
                 log.warning("[%s] DC%d%s CF worker %s failed: %s",
                             label, dc, media_tag, worker_domain, repr(exc))
                 continue
+            if ws is not None:
+                break
 
         if ws is None:
             return False
@@ -362,21 +367,27 @@ async def _cfproxy_fallback(reader, writer, relay_init, label,
             label, dc, media_tag)
     loop = asyncio.get_running_loop()
     connect_started = loop.time()
+    secure = not proxy_config.disable_secure
 
     for base_domain in balancer.get_domains_for_dc(dc):
         remaining = deadline - loop.time()
         if remaining <= 0:
             break
         domain = f'kws{dc}.{base_domain}'
+        key = (dc, domain.lower(), secure)
+        if not _cf_backoff.ready(key):
+            continue
         try:
             ws = await RawWebSocket.connect(domain, domain,
                                             timeout=min(remaining, CF_WS_ATTEMPT_TIMEOUT),
-                                            secure=not proxy_config.disable_secure)
-            chosen_domain = base_domain
-            break
+                                            secure=secure)
         except Exception as exc:
+            _cf_backoff.failure(key, exc)
             log.warning("[%s] DC%d%s CF proxy failed: %s",
                         label, dc, media_tag, repr(exc))
+            continue
+        chosen_domain = base_domain
+        break
 
     if ws is None:
         return False
@@ -390,20 +401,27 @@ async def _cfproxy_fallback(reader, writer, relay_init, label,
                                dc, is_media, splitter, deadline=deadline)
 
 
+async def send_relay_init(ws, relay_init: bytes, timeout: float) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            await ws.send(relay_init)
+    except BaseException:
+        # The bridge takes ownership only after the first frame is sent.
+        # A partially sent init cannot be replayed on another route here.
+        try:
+            await ws.close()
+        except Exception as exc:
+            log.debug("Could not close the upstream after relay init: %s", type(exc).__name__)
+        raise
+
+
 async def _run_cf_relay(reader, writer, ws, relay_init, label, ctx,
                         dc, is_media, splitter=None, *, deadline):
     remaining = deadline - asyncio.get_running_loop().time()
     if remaining <= 0:
         await ws.close()
         return False
-    try:
-        await asyncio.wait_for(ws.send(relay_init), remaining)
-    except BaseException:
-        # A connected socket is already owned even if the relay handshake
-        # fails or the caller cancels before the bridge can close it. Do not
-        # replay the relay init on TCP after potentially sending it once.
-        await ws.close()
-        raise
+    await send_relay_init(ws, relay_init, remaining)
     stats.connections_cfproxy += 1
     await bridge_ws_reencrypt(reader, writer, ws, label, ctx,
                                dc=dc, is_media=is_media,

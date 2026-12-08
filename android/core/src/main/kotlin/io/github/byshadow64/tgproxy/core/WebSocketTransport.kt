@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy.core
 import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.InputStream
+import java.io.IOException
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -12,6 +13,8 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
+
+internal class WebSocketRateLimited : IOException()
 
 /** MTProto WSS is a byte stream across messages, so receive streams even a large frame in 64 KiB pieces. */
 internal class WebSocketTransport private constructor(
@@ -163,6 +166,7 @@ internal class WebSocketTransport private constructor(
         private val KEEP_ALIVE_INTERVAL = TimeUnit.SECONDS.toNanos(30)
         private val KEEP_ALIVE_REPLY_TIMEOUT = TimeUnit.SECONDS.toNanos(15)
         private const val GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private val upgradeStatus = Regex("HTTP/1\\.1 ([0-9]{3})(?: .*)?")
 
         fun connect(host: String, domain: String, io: SessionIo, port: Int = 443, factory: SSLSocketFactory = SSLContext.getDefault().socketFactory, sni: String? = null, timeoutMs: Int = 8_000): WebSocketTransport {
             val socket = tlsConnect(host, port, io, domain, factory, sni, timeoutMs)
@@ -201,7 +205,11 @@ internal class WebSocketTransport private constructor(
 
         internal fun validateUpgrade(response: String, key: String) {
             val lines = response.split("\r\n")
-            if (!lines.first().matches(Regex("HTTP/1\\.1 101(?: .*)?"))) throw ProtocolException()
+            when (upgradeStatus.matchEntire(lines.first())?.groupValues?.get(1)) {
+                "101" -> Unit
+                "429" -> throw WebSocketRateLimited()
+                else -> throw ProtocolException()
+            }
             val headers = mutableMapOf<String, String>()
             for (line in lines.drop(1)) {
                 if (line.isEmpty()) continue
