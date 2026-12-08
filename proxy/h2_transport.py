@@ -202,19 +202,19 @@ class _Connection:
         if self.error is not None:
             raise self.error
 
-    async def reserve(self, request, deadline):
-        trace = request.extensions.get('trace')
+    async def reserve(self, timeouts, *, deadline=None, trace=None):
         if trace:
             await trace('http2.wait_for_stream.started', {})
-        read_timeout = request.extensions.get('timeout', {}).get('read')
         loop = asyncio.get_running_loop()
+        if deadline is None and (timeout := timeouts.get('pool')) is not None:
+            deadline = loop.time() + timeout
         while True:
             self.changed.clear()
             self.check_error()
             if self.settings_received and len(self.streams) < min(
                     self.max_streams, self.h2.remote_settings.max_concurrent_streams):
                 stream_id = self.h2.get_next_available_stream_id()
-                stream = _ResponseStream(self, stream_id, read_timeout)
+                stream = _ResponseStream(self, stream_id, timeouts.get('read'))
                 self.streams[stream_id] = stream
                 return stream
             remaining = None if deadline is None else deadline - loop.time()
@@ -343,11 +343,13 @@ class H2Transport(httpx.AsyncBaseTransport):
         if request.url.scheme != 'https':
             raise httpx.UnsupportedProtocol('CF H2 transport requires a single HTTPS origin')
         connection = await self._get_connection(origin, request)
-        timeout = request.extensions.get('timeout', {}).get('pool')
+        timeouts = request.extensions.get('timeout', {})
+        trace = request.extensions.get('trace')
+        timeout = timeouts.get('pool')
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
         try:
-            stream = await connection.reserve(request, deadline)
+            stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
         except _GracefulGoAway:
             # Only requests still waiting for a slot can move to a new
             # connection. Hyper-h2 has closed the old connection, and a
@@ -357,7 +359,7 @@ class H2Transport(httpx.AsyncBaseTransport):
             try:
                 async with asyncio.timeout_at(deadline):
                     connection = await self._get_connection(origin, request)
-                    stream = await connection.reserve(request, deadline)
+                    stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
             except asyncio.TimeoutError as exc:
                 raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
         return await connection.request(request, stream)
