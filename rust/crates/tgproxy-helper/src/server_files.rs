@@ -80,12 +80,12 @@ impl TelegramUpstream {
         let socket = TcpStream::connect((route.domain(), 443)).await?;
         socket.set_nodelay(true)?;
         // Telegram can close API WebSocket connections after a client Ping.
-        enable_upstream_tcp_keepalive(&socket);
+        enable_tcp_keepalive(&socket);
         self.0.connect(name, socket).await
     }
 }
 
-fn enable_upstream_tcp_keepalive(socket: &TcpStream) {
+pub(crate) fn enable_tcp_keepalive(socket: &TcpStream) {
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let keepalive = keepalive
@@ -127,7 +127,7 @@ mod tests {
         );
         let client = client.unwrap();
         let _peer = peer.unwrap();
-        enable_upstream_tcp_keepalive(&client);
+        enable_tcp_keepalive(&client);
         let socket = SockRef::from(&client);
         assert!(socket.keepalive().unwrap());
         #[cfg(target_os = "linux")]

@@ -95,6 +95,8 @@ class RouteRaceTest {
             now += TimeUnit.SECONDS.toNanos(30)
             assertTrue(relay.host in mediaHosts())
             planner.fail(relay, rateLimited = true)
+            planner.networkChanged(replaced = false)
+            assertTrue(relay.host !in mediaHosts())
             planner.networkChanged()
             assertTrue(relay.host in mediaHosts())
         }

@@ -124,6 +124,7 @@ class CfWebSocketFallbackTests(unittest.IsolatedAsyncioTestCase):
         domain = 'worker.example'
         socket = Mock(_closed=False)
         socket.writer.transport.is_closing.return_value = False
+        socket.reader = asyncio.StreamReader()
         self.workers._idle[2] = deque([(socket, self.now, domain)])
         with patch.object(bridge.RawWebSocket, 'connect',
                           AsyncMock(side_effect=WsHandshakeError(429, ''))):

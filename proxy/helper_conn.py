@@ -9,6 +9,8 @@ import struct
 import time
 from typing import Optional
 
+from .raw_websocket import enable_tcp_keepalive
+
 MAX_FRAME_SIZE = 16 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 15.0
 FRAME_TIMEOUT = 120.0
@@ -37,6 +39,7 @@ class HelperConnection:
         self.port = port
         self._closed = False
         self.last_pong = time.monotonic()
+        enable_tcp_keepalive(writer)
 
     @classmethod
     async def connect_v2(cls, host: str, port: int, fingerprint: str,

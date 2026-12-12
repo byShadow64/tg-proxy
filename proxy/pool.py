@@ -71,7 +71,7 @@ class _WsPool:
     WS_POOL_MAX_AGE = 120.0
     WS_POOL_CHECK_INTERVAL = 5.0
     REFILL_BACKOFF_INITIAL = 1.0
-    REFILL_BACKOFF_MAX = 3600.0
+    REFILL_BACKOFF_MAX = 120.0
     
     def __init__(self):
         self._idle: Dict[Tuple[int, bool, bool], deque] = {}
@@ -321,8 +321,9 @@ class _CfWorkerPool:
         while bucket:
             ws, created, worker_domain = bucket.popleft()
             age = now - created
-            if (age > self.WS_POOL_MAX_AGE or ws._closed
-                    or ws.writer.transport.is_closing()):
+            if (age >= self.WS_POOL_MAX_AGE or ws._closed
+                    or ws.writer.transport.is_closing() or ws.reader.at_eof()
+                    or ws.reader.exception() is not None):
                 asyncio.create_task(self._quiet_close(ws))
                 continue
             stats.cf_pool_hits += 1
@@ -334,6 +335,12 @@ class _CfWorkerPool:
 
         stats.cf_pool_misses += 1
         return None
+
+    def refill_after_connect(self, dc, fallback_dst, worker_domains):
+        # A miss already has a foreground dial. Replenish only after it
+        # succeeds, so failures and rate limits never double the traffic.
+        if bounded_pool_size(proxy_config.pool_size) > 0 and not self._idle.get(dc):
+            self._schedule_refill(dc, fallback_dst, worker_domains)
 
     def _schedule_refill(self, dc, fallback_dst, worker_domains):
         if dc in self._refilling:

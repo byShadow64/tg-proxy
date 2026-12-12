@@ -12,6 +12,52 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class EngineLifecycleTest {
+    @Test fun transientAcceptFailureDoesNotStrandTheListener() {
+        val port = freePort()
+        val listener = object : ServerSocket() {
+            private var first = true
+            override fun accept(): Socket {
+                if (first) { first = false; throw java.net.SocketException("transient") }
+                return super.accept()
+            }
+        }
+        ProxyEngine(EngineConfig(port, "08".repeat(16)), listenerSocket = { listener }).use { engine ->
+            engine.start()
+            Socket("127.0.0.1", port).use {
+                // TCP can succeed against a dead acceptor's backlog.
+                await { engine.snapshot().activeConnections == 1 }
+                assertEquals(EngineState.RUNNING, engine.snapshot().state)
+            }
+        }
+    }
+
+    @Test fun persistentAcceptFailureRetiresTheRunAndReleasesItsPort() {
+        val port = freePort()
+        val config = EngineConfig(port, "08".repeat(16))
+        val events = CopyOnWriteArrayList<EngineEvent>()
+        val listener = object : ServerSocket() {
+            var calls = 0
+            override fun accept(): Socket {
+                if (++calls == 1) return super.accept()
+                throw java.net.SocketException("permanent")
+            }
+        }
+        ProxyEngine(config, listenerSocket = { listener }, listener = events::add).use { engine ->
+            engine.start()
+            Socket("127.0.0.1", port).use { client ->
+                client.soTimeout = 3_000
+                assertEquals(-1, client.getInputStream().read())
+                await { events.any { it.code == EventCode.STOPPED } }
+            }
+            assertEquals(EngineState.STOPPED, engine.snapshot().state)
+            assertEquals(0, engine.snapshot().activeConnections)
+            assertTrue(listener.isClosed)
+            assertTrue(listener.calls in 3..6)
+            ProxyEngine(config).use { replacement -> replacement.start() }
+        }
+        assertEquals(1, events.count { it.code == EventCode.STOPPED })
+    }
+
     @Test fun stoppedStateIsPublishedOnlyAfterTheListenerReleasesItsPort() {
         val port = freePort()
         val config = EngineConfig(port, "07".repeat(16))

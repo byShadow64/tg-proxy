@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from helper_server import (
     MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP, MAX_FRAME_SIZE, MAX_TOKEN_SIZE,
     MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer, RelayMemory,
-    _enable_upstream_tcp_keepalive, create_listener_servers, read_frame, route_catalog,
+    _enable_tcp_keepalive, create_listener_servers, read_frame, route_catalog,
 )
 from proxy.helper_conn import HelperConnection
 
@@ -207,15 +207,19 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
         connection = None
         try:
             with patch("helper_server.websockets.connect", side_effect=local_upstream), \
-                    patch("helper_server._enable_upstream_tcp_keepalive",
-                          wraps=_enable_upstream_tcp_keepalive) as configure_keepalive:
+                    patch("helper_server._enable_tcp_keepalive",
+                          wraps=_enable_tcp_keepalive) as configure_keepalive:
                 connection = await HelperConnection.connect_v2(
                     "127.0.0.1", self.port, self.fingerprint, "a" * 64,
                     "kws2.web.telegram.org",
                 )
-                configure_keepalive.assert_called_once()
-                upstream_socket = configure_keepalive.call_args.args[0].get_extra_info("socket")
-                self.assertEqual(upstream_socket.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
+                self.assertEqual(configure_keepalive.call_count, 2)
+                incoming, outgoing = (call.args[0] for call in configure_keepalive.call_args_list)
+                self.assertIs(incoming, next(iter(self.helper._writers)).transport)
+                self.assertIsNot(incoming, outgoing)
+                for transport in (incoming, outgoing):
+                    sock = transport.get_extra_info("socket")
+                    self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
                 frames = [b"first-frame", bytes(range(256)) * 128, b""]
                 for frame in frames:
                     await connection.send(frame)
@@ -492,12 +496,50 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(helper._writers)
         writer.transport.abort.assert_called_once()
 
+    async def test_registry_rejections_are_rate_limited_and_do_not_log_peer_data(self):
+        self.helper._registry_authorizer = Mock()
+        self.helper._registry_authorizer.acquire.side_effect = [
+            ValueError("quota"), ValueError("quota"), ValueError("expired"),
+            OSError("private details"), ValueError("quota"),
+        ]
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 5, 6, 8, 60]
+        with patch("helper_server.time", clock), self.assertLogs("tg-helper", level="WARNING") as logged:
+            for _ in range(5):
+                with self.assertRaises(PermissionError):
+                    await HelperConnection.connect_v2("127.0.0.1", self.port, self.fingerprint,
+                                                      "TGL1.synthetic", "kws2.web.telegram.org")
+        self.assertEqual([record.getMessage() for record in logged.records], [
+            "Helper rejected request category=registered_quota suppressed=0",
+            "Helper rejected request category=lease_or_config_expired suppressed=0",
+            "Helper rejected request category=registry_denied suppressed=0",
+            "Helper rejected request category=registered_quota suppressed=1",
+        ])
+        self.assertFalse(self.relay_domains)
+
+    async def test_memory_refusal_is_logged_without_opening_an_upstream(self):
+        self.helper._relay = HelperServer._relay.__get__(self.helper, HelperServer)
+        self.helper._relay_memory.limit = 0
+        with patch("helper_server._telegram_connect") as connect, self.assertLogs("tg-helper") as logged:
+            with self.assertRaises((asyncio.IncompleteReadError, ConnectionError)):
+                await HelperConnection.connect_v2("127.0.0.1", self.port, self.fingerprint,
+                                                  "a" * 64, "kws2.web.telegram.org")
+        connect.assert_not_called()
+        self.assertEqual([record.getMessage() for record in logged.records], [
+            "Helper rejected request category=relay_memory_limit suppressed=0",
+        ])
+        self.assertEqual(self.helper._relay_memory.used, 0)
+
     async def test_rejected_client_does_not_wait_for_tls_shutdown(self):
         helper = HelperServer('a' * 64)
         helper._active = MAX_CONNECTIONS
         writer = Mock(wait_closed=AsyncMock())
         writer.get_extra_info.return_value = ('192.0.2.1', 12345)
-        await helper.handle(asyncio.StreamReader(), writer, secure=True)
+        with self.assertLogs("tg-helper", level="WARNING") as logged:
+            await helper.handle(asyncio.StreamReader(), writer, secure=True)
+        self.assertEqual([record.getMessage() for record in logged.records], [
+            "Helper rejected request category=global_limit suppressed=0",
+        ])
         writer.wait_closed.assert_not_awaited()
         writer.transport.abort.assert_called_once()
 
@@ -567,6 +609,8 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
             "127.0.0.1", actual_legacy_port, "zws2-1.web.telegram.org")
         await asyncio.wait_for(self.relay_started.wait(), 1)
         self.assertEqual(self.relay_domains, ["zws2-1.web.telegram.org"])
+        sock = next(iter(self.helper._writers)).get_extra_info("socket")
+        self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
         await legacy.close()
         for server in servers:
             server.close()

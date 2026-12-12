@@ -14,6 +14,7 @@ export const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 export const MAX_PENDING_MESSAGES = 64;
 const TCP_CHUNK_BYTES = 64 * 1024;
 const CONNECT_TIMEOUT_MS = 10000;
+const WRITE_TIMEOUT_MS = 30000;
 
 function parseAddress(value) {
   if (typeof value !== "string" || value.length > 39) return null;
@@ -56,6 +57,7 @@ export function bridge(server, socket) {
   const writer = socket.writable.getWriter();
   let stopped = false;
   let writing = false;
+  let writeTimer;
   let pendingBytes = 0;
   let pendingMessages = 0;
   const queue = [];
@@ -63,6 +65,7 @@ export function bridge(server, socket) {
   function stop(code = 1000, reason = "") {
     if (stopped) return;
     stopped = true;
+    clearTimeout(writeTimer);
     queue.length = 0;
     pendingBytes = pendingMessages = 0;
     try { server.close(code, reason); } catch {}
@@ -76,8 +79,18 @@ export function bridge(server, socket) {
     try {
       while (!stopped && queue.length) {
         const data = queue.shift();
-        await writer.write(data);
+        // A single blocked write may never reach either queue limit. Arm the
+        // deadline only for an active write, leaving quiet connections alone.
+        const deadline = performance.now() + WRITE_TIMEOUT_MS;
+        writeTimer = setTimeout(() => stop(4002, "TCP write timeout"), WRITE_TIMEOUT_MS);
+        try {
+          await writer.write(data);
+        } finally {
+          clearTimeout(writeTimer);
+          writeTimer = undefined;
+        }
         if (stopped) return;
+        if (performance.now() >= deadline) return stop(4002, "TCP write timeout");
         pendingBytes -= data.byteLength;
         pendingMessages--;
       }

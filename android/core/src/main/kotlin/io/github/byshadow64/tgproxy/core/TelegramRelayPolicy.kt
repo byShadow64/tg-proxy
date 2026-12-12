@@ -8,6 +8,7 @@ internal object TelegramRelayPolicy {
     }.toSet()
 
     fun supportsDc(dc: Int): Boolean = dc in supportedDcs
+    fun isOfficialDomain(domain: String): Boolean = domain in helperDomains
 
     fun requireDc(dc: Int) {
         if (!supportsDc(dc)) throw ProtocolException()
@@ -21,6 +22,6 @@ internal object TelegramRelayPolicy {
 
     /** Exact catalog match, before TLS, credentials or any network side effect. */
     fun requireHelperDomain(domain: String) {
-        if (domain !in helperDomains) throw ProtocolException()
+        if (!isOfficialDomain(domain)) throw ProtocolException()
     }
 }

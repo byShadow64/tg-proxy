@@ -4,7 +4,7 @@ import struct
 import threading
 import time
 
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 from .utils import *
@@ -12,7 +12,7 @@ from .stats import stats
 from .balancer import balancer
 from .config import proxy_config
 from .route_policy import require_telegram_ip
-from .raw_websocket import RawWebSocket
+from .raw_websocket import RawWebSocket, enable_tcp_keepalive
 from .pool import CfWebSocketBackoff, cf_worker_pool
 from .network_debug import WsActivity
 from .cf_h2 import bridge_h2
@@ -22,14 +22,14 @@ log = logging.getLogger('tg-mtproto-proxy')
 _st_I_le = struct.Struct('<I')
 
 TCP_BACKOFF_INITIAL = 30.0
-TCP_BACKOFF_MAX = 3600.0
+TCP_BACKOFF_MAX = 120.0
 CF_FALLBACK_TIMEOUT = 12.0
 CF_WS_ATTEMPT_TIMEOUT = 3.0
 TCP_SETUP_TIMEOUT = 10.0
 TCP_CLOSE_TIMEOUT = 1.0
 _tcp_failures: Dict[Tuple[str, int], int] = {}
 _tcp_retry_after: Dict[Tuple[str, int], float] = {}
-_tcp_connecting: Set[Tuple[str, int]] = set()
+_tcp_connecting: Dict[Tuple[str, int], asyncio.Event] = {}
 _cf_backoff = CfWebSocketBackoff(30.0)
 
 
@@ -350,6 +350,8 @@ async def _cfproxy_worker_fallback(reader, writer, relay_init, label,
 
         if ws is None:
             return False
+        if not is_test_dc:
+            cf_worker_pool.refill_after_connect(dc, fallback_dst, worker_domains)
 
     return await _run_cf_relay(reader, writer, ws, relay_init, label, ctx,
                                dc, is_media, deadline=deadline)
@@ -451,20 +453,31 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
         log.warning("[%s] Rejected non-Telegram TCP fallback destination", label)
         return False
     key = (dst, port)
-    if key in _tcp_connecting or time.monotonic() < _tcp_retry_after.get(key, 0):
-        log.debug("[%s] TCP fallback to %s:%d skipped (backoff or connecting)",
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TCP_SETUP_TIMEOUT
+    # Keep one dial in flight per address. Concurrent media sessions need
+    # their own sockets if that dial succeeds, within the original budget.
+    while (pending := _tcp_connecting.get(key)) is not None:
+        try:
+            await asyncio.wait_for(pending.wait(), deadline - loop.time())
+        except asyncio.TimeoutError:
+            return False
+    if time.monotonic() < _tcp_retry_after.get(key, 0):
+        log.debug("[%s] TCP fallback to %s:%d skipped (backoff)",
                   label, dst, port)
         return False
 
-    _tcp_connecting.add(key)
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        return False
+    ready = _tcp_connecting[key] = asyncio.Event()
     rw = None
     try:
         try:
             log.info("[%s] TCP fallback to %s:%d", label, dst, port)
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + TCP_SETUP_TIMEOUT
             rr, rw = await asyncio.wait_for(asyncio.open_connection(dst, port),
-                                            TCP_SETUP_TIMEOUT)
+                                            remaining)
+            enable_tcp_keepalive(rw)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError()
@@ -480,7 +493,8 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
                         label, dst, port, exc, delay)
             return False
         finally:
-            _tcp_connecting.discard(key)
+            _tcp_connecting.pop(key, None)
+            ready.set()
 
         _tcp_failures.pop(key, None)
         _tcp_retry_after.pop(key, None)

@@ -62,12 +62,14 @@ class SettingsApplyRestartInstrumentedTest {
 
                 Socket(loopback, firstPort).use { pending ->
                     pending.soTimeout = 4_000
+                    val session = checkNotNull(AppRuntime.runningSession())
                     scenario.onActivity { activity ->
                         AppRuntime.save(ProxySettingsUi(localPort = secondPort.toString())) {
                             callbacks.incrementAndGet()
                             allowed.set(AppRuntime.canStart())
                             if (AppRuntime.canStart()) ContextCompat.startForegroundService(activity,
-                                Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RESTART))
+                                Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RESTART)
+                                    .putExtra(ProxyService.EXTRA_RESTART_SESSION, session))
                         }
                     }
                     waitUntil { callbacks.get() == 1 && AppRuntime.state.value.status == ProxyStatus.RUNNING && currentPort() == secondPort.toString() }

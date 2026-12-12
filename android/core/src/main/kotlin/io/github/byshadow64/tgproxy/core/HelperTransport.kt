@@ -11,6 +11,8 @@ internal class HelperTransport private constructor(private val socket: Socket, p
     private val output = socket.getOutputStream()
     private val sendLock = Any()
     private var remaining = 0
+    private var frameSize = 0
+    override fun substantiveReply(chunk: ByteArray) = frameSize - remaining > QUICK_ACK_BYTES
 
     override fun send(bytes: ByteArray) = synchronized(sendLock) {
         if (bytes.size > MAX_FRAME_BYTES) throw ProtocolException()
@@ -28,7 +30,7 @@ internal class HelperTransport private constructor(private val socket: Socket, p
                 val rest = input.exactly(3)
                 val length = (first.toLong() shl 24) or ((rest[0].toLong() and 255) shl 16) or ((rest[1].toLong() and 255) shl 8) or (rest[2].toLong() and 255)
                 if (length > MAX_FRAME_BYTES) throw ProtocolException()
-                length.toInt()
+                length.toInt().also { frameSize = it }
             }
         }
         io.operation("helper-frame", READ_TIMEOUT_MS) {
@@ -71,7 +73,12 @@ internal class HelperTransport private constructor(private val socket: Socket, p
                 }
                 if (!response.contentEquals(byteArrayOf(79, 75))) throw HelperRejectedException()
                 return transport
-            } catch (failure: Exception) { transport.close(); throw failure }
+            } catch (failure: Exception) {
+                // The engine reports authentication failures before retiring the
+                // client session. Closing the entire SessionIo here masks rejection.
+                io.abort(socket)
+                throw failure
+            }
         }
     }
 }

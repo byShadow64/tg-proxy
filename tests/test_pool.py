@@ -242,6 +242,35 @@ class WsPoolTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CfWorkerPoolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ignores_eof_and_failed_streams_before_the_first_send(self):
+        pool = _CfWorkerPool()
+        eof, failed, ready = _open_ws(), _open_ws(), _open_ws()
+        eof.reader.feed_eof()
+        failed.reader.set_exception(ConnectionResetError())
+        pool._idle[2] = deque((ws, time.monotonic(), 'a.example') for ws in (eof, failed, ready))
+        with mock.patch.object(pool, '_schedule_refill'):
+            selected = await pool.get(2, '149.154.167.51', ['a.example'])
+            self.assertEqual(selected, (ready, 'a.example'))
+        await ready.close()
+        await pool.close()
+
+    async def test_successful_cold_connect_restarts_worker_refill_once(self):
+        pool = _CfWorkerPool()
+        ready = _open_ws()
+        args = (2, '149.154.167.51', ['a.example'])
+        with mock.patch.object(proxy_config, 'pool_size', 1), \
+                mock.patch.object(pool, '_connect_one', return_value=(ready, 'a.example')) as connect:
+            self.assertIsNone(await pool.get(*args))
+            self.assertFalse(pool._refilling)
+            pool.refill_after_connect(*args)
+            pool.refill_after_connect(*args)
+            await pool._refilling[2]
+            pool.refill_after_connect(*args)
+            self.assertFalse(pool._refilling)
+            connect.assert_awaited_once()
+            self.assertEqual(pool._idle[2][0][0], ready)
+        await pool.close()
+
     async def test_close_cancels_refill_and_closes_unclaimed_connections(self):
         pool = _CfWorkerPool()
         ready = _open_ws()

@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ForegroundCommandTest {
+    @Test fun delayedApplyCannotRestartAfterStopEvenWhenTheSameProfileStartsAgain() {
+        val settings = AppSettings(secretHex = "12".repeat(16))
+        val pending = PendingForegroundCommand()
+        try {
+            AppRuntime.running(settings)
+            val requested = checkNotNull(AppRuntime.runningSession())
+            assertTrue(AppRuntime.canRestart(requested))
+            assertFalse(AppRuntime.canRestart(null))
+            assertTrue(pending.request(ForegroundCommand.Start(ProxyService.ACTION_RESTART, requested)))
+            AppRuntime.setStatus(io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPING)
+            assertFalse(AppRuntime.canRestart(requested))
+            AppRuntime.stopped()
+            assertFalse(AppRuntime.canRestart(requested))
+            AppRuntime.running(settings)
+            pending.permissionReturned()
+            val delayed = pending.take(started = true) as ForegroundCommand.Start
+            assertEquals(requested, delayed.restartSession)
+            assertFalse(AppRuntime.canRestart(delayed.restartSession))
+            assertTrue(AppRuntime.canRestart(AppRuntime.runningSession()))
+            assertSame(settings, AppRuntime.runningSettings())
+        } finally { AppRuntime.stopped() }
+    }
+
     @Test fun permissionResultWaitsForStartedActivityAndIsConsumedExactlyOnce() {
         val pending = PendingForegroundCommand()
         val command = ForegroundCommand.Start("start")

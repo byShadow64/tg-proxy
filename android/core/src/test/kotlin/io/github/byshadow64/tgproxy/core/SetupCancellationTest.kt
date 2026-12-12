@@ -90,6 +90,44 @@ class SetupCancellationTest {
         }
     }
 
+    @Test fun clientCancellingAfterUploadDoesNotPenalizeAnUnansweredRoute() {
+        val handshake = ClientHandshake(2, false, TransportProtocol.INTERMEDIATE, ByteArray(48))
+        val sent = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        DirectRoutePlanner({ _, child ->
+            object : BinaryTransport {
+                override fun send(bytes: ByteArray) { sent += bytes.size }
+                override fun receive(): ByteArray? {
+                    while (!child.closed) Thread.sleep(5)
+                    return null
+                }
+                override fun close() { child.close() }
+            }
+        }, useRelays = false).use { planner ->
+            val preferred = planner.plan(handshake).last()
+            planner.confirm(preferred)
+            val config = EngineConfig(freePort(), "27".repeat(16))
+            val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { h, io -> planner.connect(h, io) }
+            ProxyEngine(config, connector).use { engine ->
+                engine.start()
+                for (reset in listOf(false, true)) {
+                    val previousUpload = engine.snapshot().bytesUp
+                    Socket("127.0.0.1", config.port).use { client ->
+                        if (reset) client.setSoLinger(true, 0)
+                        val secret = hex(config.secretHex)
+                        val init = clientInit(secret, handshake.protocol, handshake.dc)
+                        val key = java.security.MessageDigest.getInstance("SHA-256").digest(init.copyOfRange(8, 40) + secret)
+                        val cipher = StreamCipher(key, init.copyOfRange(40, 56)).also { it.skipInit() }
+                        client.getOutputStream().write(init + cipher.update(byteArrayOf(4, 0, 0, 0, 1, 2, 3, 4)))
+                        await { engine.snapshot().bytesUp == previousUpload + 8L }
+                    }
+                    await { engine.snapshot().activeConnections == 0 }
+                    assertEquals(preferred, planner.plan(handshake).first())
+                }
+                assertEquals(listOf(64, 8, 64, 8), sent)
+            }
+        }
+    }
+
     @Test fun clientDisconnectDuringUpstreamSetupReleasesSlotAndPendingSocket() {
         val dialing = CountDownLatch(1)
         val peerClosed = CountDownLatch(1)

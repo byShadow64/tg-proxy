@@ -65,12 +65,12 @@ class ProxyService : Service() {
             for (signal in networkChanges) operations.withLock {
                 val (run, target, change) = pendingNetworkChange.getAndSet(null) ?: return@withLock
                 if (generation.get() != run || engine.get() !== target) return@withLock
+                // Validation can recover on the same default network. Retire only
+                // path-dependent registry failures, including on a soft refresh.
+                AppRuntime.helperNetworkChanged()
                 when (change) {
                     NetworkChange.REFRESH_ROUTES -> target.refreshRoutes()
-                    NetworkChange.RECONNECT_SESSIONS -> {
-                        AppRuntime.helperNetworkChanged()
-                        target.networkChanged()
-                    }
+                    NetworkChange.RECONNECT_SESSIONS -> target.networkChanged()
                 }
             }
         }
@@ -95,8 +95,13 @@ class ProxyService : Service() {
                 AppRuntime.failure(null); stopSelf(startId); return START_NOT_STICKY
             }
         }
+        // Stop may have been delivered after the UI queued Apply, even if a
+        // different listener with the same port and secret is already running.
+        val staleRestart = action == ACTION_RESTART &&
+            !AppRuntime.canRestart(intent.getStringExtra(EXTRA_RESTART_SESSION))
         if (!restoring && (action !in setOf(ACTION_START, ACTION_RESTART, ACTION_RECONNECT, ACTION_STOP) ||
-            (action != ACTION_STOP && !AppRuntime.canStart()) || (action == ACTION_RECONNECT && reconnectSettings == null))) {
+            (action != ACTION_STOP && !AppRuntime.canStart()) || staleRestart ||
+            (action == ACTION_RECONNECT && reconnectSettings == null))) {
             // Obsolete commands must not stop an earlier, still queued start.
             if (engine.get() == null && (generation.get() == 0 || AppRuntime.state.value.status !in setOf(ProxyStatus.STARTING, ProxyStatus.STOPPING))) {
                 stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(startId)
@@ -136,7 +141,10 @@ class ProxyService : Service() {
                 if (restoring) withContext(Dispatchers.Main.immediate) {
                     if (run == generation.get()) AppRuntime.setStatus(ProxyStatus.STARTING)
                 }
-                if (!restoring) resumeSettings.clear()
+                // Reconnect reuses the exact applied profile. Keep the existing
+                // recovery record throughout, including if this process is killed.
+                val replacingProfile = !restoring && reconnectSettings == null
+                if (replacingProfile) resumeSettings.clear()
                 val settings = when {
                     afterUpdate && !ProxyUpdateResume.consume(applicationContext) -> null
                     restoring -> resumeSettings.load()
@@ -160,6 +168,7 @@ class ProxyService : Service() {
                         }
                         EventCode.CONNECTION_CLOSED ->
                             updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
+                        EventCode.STOPPED -> sampleRequests.trySend(Unit)
                         else -> Unit
                     }
                     AppRuntime.event(event)
@@ -168,7 +177,7 @@ class ProxyService : Service() {
                 engine.set(next)
                 next.start()
                 // Keep the applied profile. Saving new settings without restart must not change this listener.
-                if (!restoring && run == generation.get()) runCatching { resumeSettings.save(settings) }
+                if (replacingProfile && run == generation.get()) runCatching { resumeSettings.save(settings) }
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
                         AppRuntime.running(settings)
@@ -183,8 +192,8 @@ class ProxyService : Service() {
                     // This snapshot covers earlier requests. New activity can still interrupt the idle wait.
                     sampleRequests.tryReceive()
                     val stats = next.snapshot()
-                    if (next is RustProxyEngine && stats.state == EngineState.STOPPED) {
-                        onRustEngineStopped(run, next)
+                    if (stats.state == EngineState.STOPPED) {
+                        onEngineStopped(run, next)
                         return@tick
                     }
                     updateWakeLock(stats, expectedRun = run)
@@ -193,7 +202,7 @@ class ProxyService : Service() {
                     }
                     if (stats.activeConnections == 0 && AppRuntime.visibleMainActivities.value == 0 &&
                         AppRuntime.state.value.metrics.trafficHistory.isEmpty()) {
-                        // Keep checking native listener health. Activity resumes live sampling immediately.
+                        // Keep checking listener health. Activity resumes live sampling immediately.
                         withTimeoutOrNull(IDLE_SAMPLE_MS) { sampleRequests.receive() }
                     } else delay(LIVE_SAMPLE_MS)
                 } }
@@ -210,7 +219,7 @@ class ProxyService : Service() {
         } }
         return START_STICKY
     }
-    private fun onRustEngineStopped(run: Int, stopped: ProxyEngineController) {
+    private fun onEngineStopped(run: Int, stopped: ProxyEngineController) {
         scope.launch { operations.withLock {
             if (generation.get() != run || engine.get() !== stopped) return@withLock
             stopEngine()
@@ -218,7 +227,7 @@ class ProxyService : Service() {
             runCatching { ProxyUpdateResume.cancel(applicationContext) }
             withContext(Dispatchers.Main.immediate) { if (generation.get() == run) {
                 restartRequested = false
-                AppRuntime.failure(EngineFailureCode.RUST_UNAVAILABLE)
+                AppRuntime.failure(if (stopped is RustProxyEngine) EngineFailureCode.RUST_UNAVAILABLE else null)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelfResult(latestStartId)
             } }
@@ -293,6 +302,7 @@ class ProxyService : Service() {
 
         const val ACTION_START = "io.github.byshadow64.tgproxy.START"
         const val ACTION_RESTART = "io.github.byshadow64.tgproxy.RESTART"
+        internal const val EXTRA_RESTART_SESSION = "io.github.byshadow64.tgproxy.RESTART_SESSION"
         const val ACTION_RECONNECT = "io.github.byshadow64.tgproxy.RECONNECT"
         const val ACTION_STOP = "io.github.byshadow64.tgproxy.STOP"
         internal const val ACTION_RESTORE_AFTER_UPDATE = "io.github.byshadow64.tgproxy.RESTORE_AFTER_UPDATE"

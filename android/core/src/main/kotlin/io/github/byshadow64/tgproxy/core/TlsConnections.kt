@@ -117,6 +117,9 @@ internal fun connectResolvedAddresses(
         val socket = io.track(socketFactory())
         try {
             socket.tcpNoDelay = true
+            // Detect abandoned Telegram and Helper connections without injecting
+            // application frames. Unsupported keepalive must not prevent a dial.
+            try { socket.keepAlive = true } catch (_: java.net.SocketException) {}
             socket.receiveBufferSize = STREAM_CHUNK_BYTES; socket.sendBufferSize = STREAM_CHUNK_BYTES
             io.operation("connect", timeout, socket) {
                 socket.connect(InetSocketAddress(address, port), timeout)

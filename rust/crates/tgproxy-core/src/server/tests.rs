@@ -4,6 +4,24 @@ use crate::obfuscated::fixtures::{client_init, relay_peer};
 const SECRET: [u8; 16] = [0x5a; 16];
 const TEST_LIMIT: Duration = Duration::from_secs(3);
 
+#[cfg(feature = "websocket")]
+#[test]
+fn failed_websocket_init_counts_once_and_cannot_fall_back() {
+    let stats = ProxyStats::default();
+    assert!(matches!(stats.record_websocket_setup(Ok(None)), Ok(None)));
+    assert_eq!(stats.snapshot().upstream_failures, 0);
+    for (index, kind) in [io::ErrorKind::BrokenPipe, io::ErrorKind::TimedOut]
+        .into_iter()
+        .enumerate()
+    {
+        let result = stats.record_websocket_setup(Err(kind.into()));
+        assert!(matches!(result, Err(error) if error.kind() == kind));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.upstream_failures, index as u64 + 1);
+        assert_eq!(snapshot.websocket_connections, 0);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn relay_write_releases_when_a_peer_stops_reading() {
     let (mut writer, _slow_peer) = tokio::io::duplex(1);

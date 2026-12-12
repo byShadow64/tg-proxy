@@ -76,23 +76,24 @@ def _telegram_connect(uri: str, **kwargs):
     return connection
 
 
-def _enable_upstream_tcp_keepalive(transport: asyncio.Transport) -> None:
-    upstream_socket = transport.get_extra_info("socket")
-    if upstream_socket is None:
+def _enable_tcp_keepalive(transport: asyncio.Transport) -> None:
+    """Detect a vanished TCP peer without imposing a traffic idle timeout."""
+    sock = transport.get_extra_info("socket")
+    if sock is None:
         return
     try:
-        upstream_socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
-        LOG.debug("Telegram upstream TCP keepalive unavailable")
+        LOG.debug("TCP keepalive unavailable")
         return
     keep_idle = getattr(socket, "TCP_KEEPIDLE", getattr(socket, "TCP_KEEPALIVE", None))
     for option, value in ((keep_idle, 60), (getattr(socket, "TCP_KEEPINTVL", None), 10),
                           (getattr(socket, "TCP_KEEPCNT", None), 3)):
         if option is not None:
             try:
-                upstream_socket.setsockopt(socket.IPPROTO_TCP, option, value)
+                sock.setsockopt(socket.IPPROTO_TCP, option, value)
             except OSError:
-                LOG.debug("Telegram upstream TCP keepalive timing option unavailable")
+                LOG.debug("TCP keepalive timing option unavailable")
 
 
 def _log_websocket_close(exc: ConnectionClosedError, direction: str) -> None:
@@ -165,6 +166,10 @@ async def write_frame(writer: asyncio.StreamWriter, data: bytes,
     await asyncio.wait_for(writer.drain(), timeout)
 
 
+class _RelayMemoryLimit(ValueError):
+    pass
+
+
 class RelayMemory:
     """Reserve shared frame memory without waiting or allocating it up front."""
 
@@ -186,7 +191,7 @@ class _MemoryReservation:
 
     def reserve(self, size):
         if self.budget.used + size > self.budget.limit:
-            raise ValueError("relay_memory_limit")
+            raise _RelayMemoryLimit("relay_memory_limit")
         self.budget.used += size
         self.size += size
 
@@ -218,6 +223,18 @@ class HelperServer:
             raise ValueError("Pairing requires the loaded TLS certificate digest")
         self._pairing_attempts = deque()
         self._pairing_per_ip = {}
+        self._rejection_warnings: dict[str, tuple[float, int]] = {}
+
+    def _warn_rejection(self, category: str) -> None:
+        # Only fixed categories from this module. Never retain identifiers,
+        # request data or exception strings in the counters or the journal.
+        now = time.monotonic()
+        until, skipped = self._rejection_warnings.get(category, (0.0, 0))
+        if now < until:
+            self._rejection_warnings[category] = (until, skipped + 1)
+            return
+        self._rejection_warnings[category] = (now + 60, 0)
+        LOG.warning("Helper rejected request category=%s suppressed=%d", category, skipped)
 
     def _admit_pairing(self, ip: str) -> bool:
         now = time.monotonic()
@@ -254,7 +271,10 @@ class HelperServer:
 
     def _admit(self, ip: str) -> bool:
         current = self._per_ip.get(ip, 0)
-        if self._closing or self._active >= MAX_CONNECTIONS or current >= MAX_CONNECTIONS_PER_IP:
+        if self._closing:
+            return False
+        if self._active >= MAX_CONNECTIONS or current >= MAX_CONNECTIONS_PER_IP:
+            self._warn_rejection("global_limit" if self._active >= MAX_CONNECTIONS else "per_ip_limit")
             return False
         self._active += 1
         self._per_ip[ip] = current + 1
@@ -282,7 +302,6 @@ class HelperServer:
         self._writers.add(writer)
         registry_device = None
         if not _pre_admitted and not self._admit(ip):
-            LOG.warning("Rejected connection: concurrency limit reached")
             self._writers.discard(writer)
             if task:
                 self._tasks.discard(task)
@@ -303,7 +322,13 @@ class HelperServer:
                     if self._registry_authorizer is not None and token.startswith(b"TGL1."):
                         try:
                             registry_device = self._registry_authorizer.acquire(token)
-                        except (ValueError, OSError):
+                        except (ValueError, OSError) as exc:
+                            if exc.args == ("quota",):
+                                self._warn_rejection("registered_quota")
+                            elif exc.args == ("expired",):
+                                self._warn_rejection("lease_or_config_expired")
+                            else:
+                                self._warn_rejection("registry_denied")
                             await write_frame(writer, b"NO", HANDSHAKE_TIMEOUT)
                             return
                     else:
@@ -324,10 +349,15 @@ class HelperServer:
                 if domain not in self._legacy_routes:
                     return
 
+            # The client's route can disappear during a network change while
+            # our separate upstream connection to Telegram remains healthy.
+            _enable_tcp_keepalive(writer.transport)
             if registry_device is None:
                 await self._relay(reader, writer, domain, secure=secure)
             else:
                 await self._relay(reader, writer, domain, secure=secure, registry_device=registry_device)
+        except _RelayMemoryLimit:
+            self._warn_rejection("relay_memory_limit")
         except (asyncio.TimeoutError, asyncio.IncompleteReadError,
                 ConnectionError, OSError, UnicodeError, ValueError, ConnectionClosedOK) as exc:
             reason = str(exc) if str(exc) == "frame_too_large" else type(exc).__name__
@@ -374,7 +404,7 @@ class HelperServer:
         ) as upstream:
             if upstream.subprotocol != "binary":
                 raise ConnectionError("Telegram did not negotiate the binary subprotocol")
-            _enable_upstream_tcp_keepalive(upstream.transport)
+            _enable_tcp_keepalive(upstream.transport)
             if secure:
                 await write_frame(writer, b"OK", HANDSHAKE_TIMEOUT)
             LOG.info("Telegram WebSocket ready: %s (%s)", domain,

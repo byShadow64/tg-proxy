@@ -16,6 +16,7 @@ internal class RoutedTransport(val delegate: BinaryTransport, val route: DirectR
     fun failedFirstReply() = planner.fail(route, networkGeneration)
     override fun send(bytes: ByteArray) = delegate.send(bytes)
     override fun receive() = delegate.receive()
+    override fun substantiveReply(chunk: ByteArray) = delegate.substantiveReply(chunk)
     override fun claimKeepAlive(nowNanos: Long) = delegate.claimKeepAlive(nowNanos)
     override fun keepAlive() = delegate.keepAlive()
     override fun close() = delegate.close()
@@ -38,11 +39,11 @@ internal class DirectRoutePlanner(
     private val relayLimitedUntil = mutableMapOf<String, Long>()
     private var relayOffset = 0
     private var networkGeneration = 0L
-    @Synchronized fun networkChanged() {
+    @Synchronized fun networkChanged(replaced: Boolean = true) {
         networkGeneration++
         preferred.clear()
         failedUntil.clear()
-        relayLimitedUntil.clear()
+        if (replaced) relayLimitedUntil.clear()
     }
     private val executor by lazy {
         ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS, ArrayBlockingQueue(256), { task ->
@@ -83,6 +84,11 @@ internal class DirectRoutePlanner(
                     val attempt = Attempt(routes[next++], io.child())
                     attempt.task = object : FutureTask<Attempt>(Callable {
                         try {
+                            // Another session may have received HTTP 429 while this
+                            // candidate was queued. Skips must not extend the pause.
+                            if (attempt.route.strategy == DirectStrategy.RELAY_WSS && synchronized(this@DirectRoutePlanner) {
+                                    (relayLimitedUntil[attempt.route.host] ?: Long.MIN_VALUE) > now()
+                                }) throw java.net.ConnectException()
                             attempt.started = true
                             val connected = connectRoute(attempt.route, attempt.io)
                             attempt.transport.set(connected)
@@ -111,7 +117,7 @@ internal class DirectRoutePlanner(
                 } catch (failure: java.util.concurrent.ExecutionException) {
                     last = failure.cause as? Exception ?: java.io.IOException()
                     attempts.firstOrNull { it.task === task }?.let {
-                        if (!io.closed) reportFailure(it, last is WebSocketRateLimited)
+                        if (!io.closed && it.started) reportFailure(it, last is WebSocketRateLimited)
                     }
                 }
             }

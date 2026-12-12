@@ -25,7 +25,7 @@ use crate::obfuscated::{self, Cipher, INIT_LEN};
 use crate::packets::{BufferBudget, Packets};
 use crate::routes::DirectRoutes;
 #[cfg(feature = "websocket")]
-use crate::websocket::{WebSocketKind, WebSocketRoute};
+use crate::websocket::{OpenWebSocket, WebSocketKind, WebSocketRoute};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -256,6 +256,29 @@ impl ProxyStats {
     #[cfg(feature = "websocket")]
     pub(crate) fn record_upstream_failure(&self) {
         self.upstream_failures.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(feature = "websocket")]
+    fn record_websocket_setup(
+        &self,
+        selected: io::Result<Option<OpenWebSocket>>,
+    ) -> io::Result<Option<OpenWebSocket>> {
+        // Only Ok(None) permits fallback. On Err, init may already be on the
+        // wire, so record the failure once and propagate it to end the session.
+        let opened = selected.inspect_err(|_| self.record_upstream_failure())?;
+        if let Some(socket) = &opened {
+            self.websocket_connections.fetch_add(1, Relaxed);
+            match socket.kind {
+                WebSocketKind::Direct => {}
+                WebSocketKind::Relay => {
+                    self.relay_connections.fetch_add(1, Relaxed);
+                }
+                WebSocketKind::Worker => {
+                    self.worker_connections.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        Ok(opened)
     }
 
     pub fn snapshot(&self) -> Statistics {
@@ -574,24 +597,14 @@ async fn relay_client(
                             }
                             buffered.push(scratch[..read].to_vec());
                         }
-                        selected = &mut opening => break selected?,
+                        selected = &mut opening => break selected,
                     }
                 }
             } else {
-                opening.await?
+                opening.await
             };
-            if let Some(mut opened) = selected {
+            if let Some(mut opened) = stats.record_websocket_setup(selected)? {
                 opened.buffered = buffered;
-                stats.websocket_connections.fetch_add(1, Relaxed);
-                match opened.kind {
-                    WebSocketKind::Direct => {}
-                    WebSocketKind::Relay => {
-                        stats.relay_connections.fetch_add(1, Relaxed);
-                    }
-                    WebSocketKind::Worker => {
-                        stats.worker_connections.fetch_add(1, Relaxed);
-                    }
-                }
                 let ciphers = handshake.ciphers(&config.secret, &relay);
                 let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
                 return websocket
@@ -605,11 +618,16 @@ async fn relay_client(
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let Some(attempt) = dialer.begin(address) else {
+    let deadline = Instant::now() + UPSTREAM_SETUP_TIMEOUT;
+    let Ok(Some(attempt)) = timeout_at(deadline, dialer.begin(address)).await else {
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     };
-    let upstream = timeout(UPSTREAM_SETUP_TIMEOUT, async {
+    if Instant::now() >= deadline {
+        stats.upstream_failures.fetch_add(1, Relaxed);
+        return Ok(());
+    }
+    let upstream = timeout_at(deadline, async {
         let mut upstream = TcpStream::connect(address).await?;
         upstream.write_all(&relay).await?;
         Ok::<_, io::Error>(upstream)

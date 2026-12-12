@@ -13,6 +13,7 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{FuturesUnordered, SplitSink, SplitStream},
 };
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
@@ -140,6 +141,22 @@ struct RouteState {
     rate_limited_hosts: HashMap<String, Instant>,
 }
 
+impl RouteState {
+    fn allows(&self, key: Option<DataCenter>, target: &Destination, now: Instant) -> bool {
+        let cooling = self
+            .health
+            .get(&key)
+            .and_then(|health| health.cooldowns.get(target))
+            .is_some_and(|until| now < *until);
+        let limited = target.kind != WebSocketKind::Direct
+            && self
+                .rate_limited_hosts
+                .get(&target.domain)
+                .is_some_and(|until| now < *until);
+        !cooling && !limited
+    }
+}
+
 pub(crate) struct WebSocketRoute {
     tls: Arc<ClientConfig>,
     verifier: Arc<WebPkiServerVerifier>,
@@ -151,15 +168,23 @@ pub(crate) struct WebSocketRoute {
 
 impl WebSocketRoute {
     pub(crate) fn reset(&self) {
-        let mut state = self.state.lock().expect("WebSocket route state");
-        state.generation = state.generation.wrapping_add(1);
-        state.health.clear();
-        state.rate_limited_hosts.clear();
+        self.reset_routes(false);
     }
 
     pub(crate) fn network_changed(&self) {
+        self.reset_routes(true);
+    }
+
+    fn reset_routes(&self, network_replaced: bool) {
+        // A DNS-only refresh also invalidates outstanding lookups. Keep the
+        // server's rate limit on this network until its original expiry.
         self.resolver.reset();
-        self.reset();
+        let mut state = self.state.lock().expect("WebSocket route state");
+        state.generation = state.generation.wrapping_add(1);
+        state.health.clear();
+        if network_replaced {
+            state.rate_limited_hosts.clear();
+        }
     }
 
     fn generation(&self) -> u64 {
@@ -244,23 +269,16 @@ impl WebSocketRoute {
         destinations: &'a [Destination],
     ) -> Vec<&'a Destination> {
         let mut state = self.state.lock().expect("WebSocket route state");
-        let RouteState {
-            health,
-            rate_limited_hosts,
-            ..
-        } = &mut *state;
-        let health = health.entry(key).or_default();
         let now = Instant::now();
-        health.cooldowns.retain(|_, cooldown| now < *cooldown);
-        rate_limited_hosts.retain(|_, cooldown| now < *cooldown);
+        state
+            .rate_limited_hosts
+            .retain(|_, cooldown| now < *cooldown);
         let mut healthy: Vec<_> = destinations
             .iter()
-            .filter(|target| {
-                !health.cooldowns.contains_key(*target)
-                    && (target.kind == WebSocketKind::Direct
-                        || !rate_limited_hosts.contains_key(&target.domain))
-            })
+            .filter(|target| state.allows(key, target, now))
             .collect();
+        let health = state.health.entry(key).or_default();
+        health.cooldowns.retain(|_, cooldown| now < *cooldown);
         if key.is_some_and(|dc| dc.media) {
             health.media.order(&mut healthy, now);
         } else if let Some(preferred) = &health.preferred
@@ -357,7 +375,7 @@ impl WebSocketRoute {
         loop {
             if active.is_empty() {
                 let (target, connecting) = attempts.get(next)?;
-                active.push(self.attempt(target, Arc::clone(connecting), key.is_some()));
+                active.push(self.attempt(target, Arc::clone(connecting), key));
                 next += 1;
                 hedge = Instant::now() + CONNECT_HEDGE;
             }
@@ -372,7 +390,8 @@ impl WebSocketRoute {
                     }
                     return None;
                 }
-                Some((target, result)) = active.next() => {
+                Some(attempt) = active.next() => {
+                    let Some((target, result)) = attempt else { continue };
                     match result {
                         Ok(socket) => return Some((target, socket)),
                         Err(error) => self.cool_down(
@@ -383,7 +402,7 @@ impl WebSocketRoute {
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
                     let (target, connecting) = &attempts[next];
-                    active.push(self.attempt(target, Arc::clone(connecting), key.is_some()));
+                    active.push(self.attempt(target, Arc::clone(connecting), key));
                     next += 1;
                     hedge = Instant::now() + CONNECT_HEDGE;
                 }
@@ -395,18 +414,42 @@ impl WebSocketRoute {
         &self,
         target: &'a Destination,
         connecting: Arc<AtomicBool>,
-        streaming: bool,
-    ) -> (&'a Destination, io::Result<Socket>) {
+        key: Option<DataCenter>,
+    ) -> Option<(&'a Destination, io::Result<Socket>)> {
         let _slot = self.dial_slots.acquire().await.expect("route setup pool");
+        // Another session may have received a 429 while this candidate was
+        // waiting for its hedge or its slot. A skipped dial adds no penalty.
+        if !self
+            .state
+            .lock()
+            .expect("WebSocket route state")
+            .allows(key, target, Instant::now())
+        {
+            return None;
+        }
         connecting.store(true, Ordering::Relaxed);
-        let result = self.connect(target, streaming).await;
+        let result = self.connect(target, key.is_some()).await;
         connecting.store(false, Ordering::Relaxed);
-        (target, result)
+        Some((target, result))
     }
 
     async fn connect(&self, destination: &Destination, streaming: bool) -> io::Result<Socket> {
         let peer = self.connect_address(destination).await?;
         peer.set_nodelay(true)?;
+        if destination.kind == WebSocketKind::Direct {
+            // Some Telegram API endpoints close the socket on a client Ping.
+            let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                windows
+            ))]
+            let keepalive = keepalive
+                .with_interval(Duration::from_secs(10))
+                .with_retries(3);
+            let _ = SockRef::from(&peer).set_tcp_keepalive(&keepalive);
+        }
         let origin = ServerName::try_from(destination.domain.clone()).map_err(invalid_name)?;
         let (tls, name) = match destination.alternate_sni {
             None => (Arc::clone(&self.tls), origin),
@@ -761,6 +804,11 @@ enum DownlinkData<'a> {
     Shared(&'a [u8]),
 }
 
+enum TransferError {
+    Client(io::Error),
+    Upstream(io::Error),
+}
+
 async fn transfer(
     socket: Socket,
     client: &mut (impl AsyncRead + AsyncWrite + Unpin),
@@ -777,6 +825,9 @@ async fn transfer(
 ) -> io::Result<()> {
     let (mut client_source, mut client_destination) = tokio::io::split(client);
     let android = feedback.is_some();
+    let probe_peer = feedback
+        .as_ref()
+        .is_some_and(|route| route.destination.kind != WebSocketKind::Direct);
     let first_reply_window = feedback
         .as_ref()
         .map_or(INITIAL_RESPONSE_BUDGET, |route| route.first_reply_window);
@@ -784,7 +835,7 @@ async fn transfer(
     let (inbound, received) = watch::channel(Instant::now());
     let mut socket = Some(socket);
     let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
-    let (result, upstream_ended) = {
+    let outcome = {
         let (to_relay, mut from_relay) = if let Some(wire) = &mut wire {
             let (read, write) = tokio::io::split(wire);
             let limit = feedback
@@ -821,13 +872,16 @@ async fn transfer(
                     buffer[..chunk.len()].copy_from_slice(&chunk);
                     chunk.len()
                 } else {
-                    client_source.read(&mut buffer).await?
+                    client_source
+                        .read(&mut buffer)
+                        .await
+                        .map_err(TransferError::Client)?
                 };
                 if bytes == 0 {
                     let mut tail = packets.take();
                     if !tail.is_empty() {
                         relay_write.apply_keystream(&mut tail);
-                        write_binary(tail).await?;
+                        write_binary(tail).await.map_err(TransferError::Upstream)?;
                     }
                     return Ok(());
                 }
@@ -847,7 +901,9 @@ async fn transfer(
                             }
                         });
                     }
-                    write_binary(packet).await?;
+                    write_binary(packet)
+                        .await
+                        .map_err(TransferError::Upstream)?;
                 }
             }
         };
@@ -861,9 +917,12 @@ async fn transfer(
                 Vec::new()
             };
             loop {
-                let message = from_relay.next(&mut input).await?;
+                let message = from_relay
+                    .next(&mut input)
+                    .await
+                    .map_err(TransferError::Upstream)?;
                 let received_at = android.then(Instant::now);
-                if let Some(received_at) = received_at {
+                if probe_peer && let Some(received_at) = received_at {
                     inbound.send_replace(received_at);
                 }
                 let mut owned;
@@ -890,7 +949,8 @@ async fn transfer(
                         write_boundary(true, async {
                             to_relay.lock().await.control(10, data).await
                         })
-                        .await?;
+                        .await
+                        .map_err(TransferError::Upstream)?;
                         continue;
                     }
                     Receive::Close(data) => {
@@ -902,10 +962,10 @@ async fn transfer(
                     }
                     Receive::Buffered(Message::Close(_)) | Receive::Eof => return Ok(()),
                     Receive::Buffered(Message::Text(_)) => {
-                        return Err(io::Error::new(
+                        return Err(TransferError::Upstream(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "unexpected WebSocket text",
-                        ));
+                        )));
                     }
                     _ => continue,
                 };
@@ -917,7 +977,7 @@ async fn transfer(
                 if size != 0
                     && matches!(first_reply, FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
                 {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    return Err(TransferError::Upstream(io::ErrorKind::TimedOut.into()));
                 }
                 if let Some(feedback) = &feedback
                     && size != 0
@@ -974,7 +1034,8 @@ async fn transfer(
                         client_destination.write_all(payload).await?;
                         client_destination.flush().await
                     })
-                    .await?;
+                    .await
+                    .map_err(TransferError::Client)?;
                     stats.add_download(payload.len());
                     if let Some(feedback) = media_feedback {
                         let delivered_at = Instant::now();
@@ -993,7 +1054,7 @@ async fn transfer(
             }
         };
         let keepalive = async {
-            if !android {
+            if !probe_peer {
                 return pending().await;
             }
             peer_liveness(received, || {
@@ -1004,16 +1065,22 @@ async fn transfer(
             .await
         };
         tokio::select! {
-            result = first_reply_deadline(android, replies) => (result, true),
-            result = downlink => (result, true),
-            result = uplink => (result, false),
-            result = keepalive => (result, true),
+            result = first_reply_deadline(android, replies) => result.map_err(TransferError::Upstream).map(|()| true),
+            result = downlink => result.map(|()| true),
+            result = uplink => result.map(|()| false),
+            result = keepalive => result.map_err(TransferError::Upstream).map(|()| true),
         }
     };
-    let phase = *reply.borrow();
+    // A client may abandon its request before the first reply. Only an
+    // upstream close, write/read failure or deadline penalizes the route.
+    let (result, upstream_ended) = match outcome {
+        Ok(upstream_eof) => (Ok(()), upstream_eof),
+        Err(TransferError::Client(error)) => (Err(error), false),
+        Err(TransferError::Upstream(error)) => (Err(error), true),
+    };
     if let Some(feedback) = feedback
-        && phase != FirstReply::Confirmed
-        && (upstream_ended || matches!(phase, FirstReply::WaitingForReply(_)))
+        && upstream_ended
+        && *reply.borrow() != FirstReply::Confirmed
     {
         feedback.route.cool_down(
             Some(feedback.key),

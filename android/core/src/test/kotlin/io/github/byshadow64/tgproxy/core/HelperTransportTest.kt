@@ -17,15 +17,16 @@ class HelperTransportTest {
             assertEquals(token, readHelper(socket).toString(Charsets.UTF_8))
             assertEquals("kws2.web.telegram.org", readHelper(socket).toString(Charsets.US_ASCII))
             writeHelper(socket, "OK".toByteArray())
-            repeat(2) { writeHelper(socket, readHelper(socket)) }
+            repeat(3) { writeHelper(socket, readHelper(socket)) }
         }.use { server ->
             SessionIo().use { io ->
                 HelperTransport.connect(settings(server.port), "kws2.web.telegram.org", io).use { transport ->
-                    for (payload in listOf(ByteArray(0), ByteArray(100_003) { it.toByte() })) {
+                    for (payload in listOf(ByteArray(0), ByteArray(4), ByteArray(100_003) { it.toByte() })) {
                         transport.send(payload)
                         val received = java.io.ByteArrayOutputStream()
                         do { val part = transport.receive()!!; assertTrue(part.size <= STREAM_CHUNK_BYTES); received.write(part) } while (received.size() < payload.size)
                         assertArrayEquals(payload, received.toByteArray())
+                        assertEquals(payload.size > 4, transport.substantiveReply(payload))
                     }
                 }
             }
@@ -68,6 +69,30 @@ class HelperTransportTest {
                 }
                 server.assertSuccess()
             }
+        }
+    }
+
+    @Test fun engineReportsExplicitHelperRejectionOnceWithoutFallback() {
+        TlsFixture.server { socket ->
+            readHelper(socket); readHelper(socket)
+            writeHelper(socket, "NO".toByteArray())
+        }.use { server ->
+            val port = freePort()
+            val events = CopyOnWriteArrayList<EngineEvent>()
+            val config = EngineConfig(port, "04".repeat(16), settings(server.port))
+            ProxyEngine(config, events::add).use { engine ->
+                engine.start()
+                Socket("127.0.0.1", port).use { client ->
+                    client.soTimeout = 3_000
+                    client.getOutputStream().write(clientInit(hex(config.secretHex), TransportProtocol.INTERMEDIATE, 2))
+                    assertEquals(-1, client.getInputStream().read())
+                }
+                await { events.any { it.code == EventCode.CONNECTION_CLOSED } }
+                assertEquals(1, events.count { it.code == EventCode.HELPER_REJECTED })
+                assertFalse(events.any { it.code == EventCode.ROUTE_CONNECTED || it.code == EventCode.UPSTREAM_UNAVAILABLE })
+                assertEquals(0, engine.snapshot().activeConnections)
+            }
+            server.assertSuccess()
         }
     }
 
