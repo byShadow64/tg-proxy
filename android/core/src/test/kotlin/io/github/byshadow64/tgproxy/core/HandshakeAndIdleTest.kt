@@ -79,6 +79,29 @@ class HandshakeAndIdleTest {
         }
     }
 
+    @Test fun officialTelegramSocketsOnlyAnswerIncomingPing() {
+        for (domain in listOf("kws2.web.telegram.org", "kws4-1.web.telegram.org")) {
+            LocalServer { peer ->
+                serveUpgrade(peer)
+                peer.getOutputStream().apply { write(wsFrame(9, byteArrayOf(7))); flush() }
+                val pong = readClientWs(peer)
+                assertEquals(10, pong.first)
+                assertArrayEquals(byteArrayOf(7), pong.second)
+                peer.getOutputStream().apply { write(wsFrame(2, byteArrayOf(42))); flush() }
+            }.use { server ->
+                SessionIo().use { io ->
+                    val socket = io.track(Socket("127.0.0.1", server.port)).apply { soTimeout = 3_000 }
+                    WebSocketTransport.upgrade(socket, domain, io, keepAliveClock = { 0L }).use { ws ->
+                        assertFalse(ws.claimKeepAlive(TimeUnit.MINUTES.toNanos(5)))
+                        ws.keepAlive()
+                        assertArrayEquals(byteArrayOf(42), ws.receive())
+                    }
+                }
+                server.assertSuccess()
+            }
+        }
+    }
+
     @Test fun websocketIdleKeepaliveHasSixByteWireBoundPerThirtySeconds() {
         val received = AtomicInteger()
         val clock = AtomicLong()

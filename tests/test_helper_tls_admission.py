@@ -1,6 +1,7 @@
 """Admission must include sockets which haven't sent a TLS ClientHello yet."""
 import asyncio
 from pathlib import Path
+import socket
 import ssl
 import tempfile
 from types import SimpleNamespace
@@ -43,9 +44,13 @@ class TLSAdmissionTest(unittest.IsolatedAsyncioTestCase):
                 _,writer=await asyncio.open_connection("127.0.0.1",self.port)
                 self.clients.append(writer)
             await self.wait_active(2)
-            reader,rejected=await asyncio.open_connection("127.0.0.1",self.port)
-            self.clients.append(rejected)
-            self.assertEqual(await asyncio.wait_for(reader.read(1),1),b"")
+            with self.assertLogs("tg-helper", level="WARNING") as logged:
+                reader,rejected=await asyncio.open_connection("127.0.0.1",self.port)
+                self.clients.append(rejected)
+                self.assertEqual(await asyncio.wait_for(reader.read(1),1),b"")
+            self.assertEqual([record.getMessage() for record in logged.records], [
+                "Helper rejected request category=per_ip_limit suppressed=0",
+            ])
             self.assertEqual(self.helper._active,2)
             await self.wait_active(0)
             self.assertFalse(self.helper._per_ip)
@@ -85,6 +90,8 @@ class TLSAdmissionTest(unittest.IsolatedAsyncioTestCase):
         connection=await HelperConnection.connect_v2("127.0.0.1",self.port,self.fingerprint,"a"*64,route)
         self.assertEqual(received,[(route,True)])
         self.assertEqual(self.helper._active,1)
+        sock = next(iter(self.helper._writers)).get_extra_info("socket")
+        self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
         await connection.close()
         await self.wait_active(0)
 

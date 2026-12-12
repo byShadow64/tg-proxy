@@ -260,6 +260,33 @@ class HelperRegistryClientTest {
         assertEquals(2, requests)
     }
 
+    @Test fun refusedLoopbackConnectionIsClassifiedAsAPathFailure() {
+        val transport = HttpsRegistryTransport("https://127.0.0.1:${freePort()}")
+        val failure = assertThrows(RegistryException::class.java) {
+            transport.post("/v1/challenge", "{}".toByteArray()) { false }
+        }
+        assertEquals(RegistryFailureCode.NETWORK_UNAVAILABLE, failure.code)
+    }
+
+    @Test fun pathChangeRetriesConnectionErrorsButNotValidationFailures() {
+        for (reason in listOf(RegistryFailureCode.NETWORK_UNAVAILABLE, RegistryFailureCode.UNVERIFIED_REGISTRY,
+                              RegistryFailureCode.DEVICE_DENIED, RegistryFailureCode.RATE_LIMITED)) {
+            var requests = 0
+            val client = HelperRegistryClient(RegistryTransport { _, _, _ ->
+                requests++
+                throw RegistryException(reason)
+            }, pair().public.encoded, Identity(), monotonicNanos = { 0L })
+            fun unavailable() {
+                assertEquals(reason, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+            }
+            unavailable(); unavailable()
+            assertEquals(1, requests)
+            client.networkChanged()
+            unavailable()
+            assertEquals(if (reason == RegistryFailureCode.NETWORK_UNAVAILABLE) 2 else 1, requests)
+        }
+    }
+
     @Test fun garbageCollectedRegistrationUsesSameKeyAndRetriesEnrollmentOnlyOnce() {
         val registry = Registry(); var missing = false; var alwaysMissing = false
         val transport = RegistryTransport { path, body, cancel ->

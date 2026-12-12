@@ -36,6 +36,8 @@ object AppRuntime {
     private lateinit var store: SecureSettingsStore
     @Volatile private var saved: AppSettings? = null
     @Volatile private var applied: AppSettings? = null
+    // A restart queued during save or a permission dialog belongs to this listener only.
+    private var appliedSession: String? = null
     private var initialized = false
     private val eventTimes = mutableMapOf<String, Long>()
     @Volatile private var enrollmentCancel: AtomicBoolean? = null
@@ -234,6 +236,7 @@ object AppRuntime {
     }
     fun running(settings: AppSettings) = synchronized(trafficSampler) {
         applied = settings
+        appliedSession = java.util.UUID.randomUUID().toString()
         trafficSampler.reset()
         mutable.update {
             it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics())
@@ -241,6 +244,7 @@ object AppRuntime {
     }
     fun stopped() = synchronized(trafficSampler) {
         applied = null
+        appliedSession = null
         trafficSampler.reset()
         mutable.update {
             it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null,
@@ -560,6 +564,10 @@ object AppRuntime {
         it.sshSetup.phase !in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING) }
     /** Reconnect the current listener without applying a different saved profile. */
     internal fun runningSettings(): AppSettings? = applied?.takeIf { mutable.value.status == ProxyStatus.RUNNING }
+    internal fun runningSession(): String? = synchronized(trafficSampler) {
+        if (runningSettings() != null) appliedSession else null
+    }
+    internal fun canRestart(session: String?): Boolean = session != null && session == runningSession()
     fun telegramUri(web: Boolean = false): Uri? {
         val s = applied ?: return null
         if (mutable.value.status != ProxyStatus.RUNNING) return null

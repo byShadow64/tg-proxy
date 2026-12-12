@@ -117,6 +117,51 @@ test("serial queue preserves ordinary 64KiB writes while TCP writer is pending",
   await tick();
 });
 
+test("one stalled TCP write below the queue limits closes both sides exactly once", async t => {
+  const fixture = socketFixture({ hold: true });
+  const server = new Endpoint();
+  const timers = new Map();
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    timers.set(callback, delay);
+    return callback;
+  });
+  t.mock.method(globalThis, "clearTimeout", timer => timers.delete(timer));
+  worker.bridge(server, fixture.socket);
+  assert.equal(timers.size, 0);
+  server.emit("message", binary(64));
+  await tick();
+  assert.equal(fixture.stats.activeWrites, 1);
+  assert.deepEqual([...timers.values()], [30000]);
+  const [expire] = timers.keys();
+  expire();
+  await tick();
+  server.emit("message", binary(1));
+  server.emit("close");
+  assert.deepEqual(server.closes, [{ code: 4002, reason: "TCP write timeout" }]);
+  assert.equal(fixture.stats.close, 1);
+  assert.equal(fixture.stats.writes.length, 1);
+  assert.equal(fixture.socket.readable.locked, false);
+  assert.equal(fixture.socket.writable.locked, false);
+  assert.equal(timers.size, 0);
+});
+
+test("late TCP write completion cannot start a second queued write", async t => {
+  const fixture = socketFixture({ hold: true });
+  const server = new Endpoint();
+  let clock = 5000;
+  t.mock.method(performance, "now", () => clock);
+  worker.bridge(server, fixture.socket);
+  server.emit("message", binary(64));
+  server.emit("message", binary(12));
+  await tick();
+  clock += 30000;
+  fixture.gate.resolve();
+  await tick();
+  assert.deepEqual(server.closes, [{ code: 4002, reason: "TCP write timeout" }]);
+  assert.equal(fixture.stats.writes.length, 1);
+  assert.equal(fixture.stats.close, 1);
+});
+
 test("queue counts in-flight bytes, closes on its byte bound and discards pending writes", async () => {
   const fixture = socketFixture({ hold: true });
   const server = new Endpoint();

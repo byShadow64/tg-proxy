@@ -105,6 +105,25 @@ def _xor_mask(data: bytes, mask: bytes) -> bytes:
             int.from_bytes(mask_rep, 'big')).to_bytes(n, 'big')
 
 
+def enable_tcp_keepalive(writer):
+    """Detect lost peers without sending application data on a quiet route."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+    except (AttributeError, OSError):
+        return
+    idle = getattr(_socket, "TCP_KEEPIDLE", getattr(_socket, "TCP_KEEPALIVE", None))
+    for option, value in ((idle, 60), (getattr(_socket, "TCP_KEEPINTVL", None), 10),
+                          (getattr(_socket, "TCP_KEEPCNT", None), 3)):
+        if option is not None:
+            try:
+                sock.setsockopt(_socket.IPPROTO_TCP, option, value)
+            except (AttributeError, OSError):
+                pass
+
+
 def set_sock_opts(transport, buffer_size):
     sock = transport.get_extra_info('socket')
     if sock is None:
@@ -189,6 +208,7 @@ class RawWebSocket:
             if secure and ssl_context is _ssl_ctx_fronting:
                 _verify_fronted_identity(writer, domain)
             set_sock_opts(writer.transport, proxy_config.buffer_size)
+            enable_tcp_keepalive(writer)
 
             ws_key = base64.b64encode(os.urandom(16)).decode()
 

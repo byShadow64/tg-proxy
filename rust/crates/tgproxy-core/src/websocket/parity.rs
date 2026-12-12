@@ -191,6 +191,47 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
 }
 
 #[tokio::test]
+async fn client_eof_after_request_preserves_route_and_failure_counter() {
+    timeout(Duration::from_secs(5), async {
+        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let route = WebSocketRoute::with_roots(roots);
+        let routes = [active];
+        let opened = route
+            .open(Some(KEY), &routes, &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(128);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            Some(KEY),
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        let peer = async {
+            let request = encrypted_packet();
+            client.write_all(&request).await.unwrap();
+            assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
+            client.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(transfer, peer);
+        result.unwrap();
+        assert_eq!(route.candidates(Some(KEY), &routes), vec![&routes[0]]);
+        assert_eq!(stats.snapshot().upstream_failures, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
     timeout(Duration::from_secs(5), async {
         let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
@@ -372,6 +413,64 @@ async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
     assert_eq!(wait.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
 
+#[tokio::test]
+async fn direct_uses_tcp_keepalive_and_only_relays_send_idle_pings() {
+    for kind in [WebSocketKind::Direct, WebSocketKind::Relay] {
+        let (mut destination, roots, accepted) =
+            serve_test_socket(false, "kws2.web.telegram.org").await;
+        destination.kind = kind;
+        let route = WebSocketRoute::with_roots(roots);
+        let opened = route
+            .open(Some(KEY), &[destination], &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        if kind == WebSocketKind::Direct {
+            let socket = SockRef::from(opened.socket.get_ref().stream.get_ref().0);
+            assert!(socket.keepalive().unwrap());
+        }
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(128);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            Some(KEY),
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        tokio::pin!(transfer);
+        tokio::time::pause();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        advance(KEEPALIVE_INTERVAL + Duration::from_secs(1)).await;
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        tokio::time::resume();
+        timeout(Duration::from_secs(5), async {
+            let peer = async {
+                if kind == WebSocketKind::Relay {
+                    assert!(matches!(upstream.next().await, Some(Ok(Message::Ping(_)))));
+                }
+                upstream.send(Message::Ping(vec![7].into())).await.unwrap();
+                assert_eq!(
+                    upstream.next().await.unwrap().unwrap(),
+                    Message::Pong(vec![7].into())
+                );
+                client.shutdown().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(transfer, peer);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_websocket_needs_peer_progress_after_each_probe() {
     use std::cell::Cell;
@@ -451,6 +550,65 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
         planner.candidates(Some(KEY), &routes),
         vec![&routes[0], &routes[1]]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_relay_rechecks_host_limit_without_extending_it() {
+    let route = WebSocketRoute::telegram();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relay = Destination::fixed(
+        "kws2.example.org",
+        "/apiws",
+        listener.local_addr().unwrap(),
+        None,
+    );
+    relay.kind = WebSocketKind::Relay;
+    let routes = [relay];
+    let media = Some(DataCenter { media: true, ..KEY });
+    let held = route.dial_slots.acquire_many(8).await.unwrap();
+    let race = route.race(
+        media,
+        &routes,
+        Instant::now() + SETUP_TIMEOUT,
+        route.generation(),
+    );
+    tokio::pin!(race);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(race.as_mut().poll(&mut cx).is_pending());
+    route.cool_down(Some(KEY), &routes[0], route.generation(), true);
+    advance(Duration::from_secs(1)).await;
+    drop(held);
+    assert!(race.await.is_none());
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    advance(COOLDOWN - Duration::from_secs(1)).await;
+    assert_eq!(route.candidates(media, &routes), vec![&routes[0]]);
+}
+
+#[tokio::test]
+async fn same_network_refresh_invalidates_dns_but_keeps_host_limit() {
+    let route = WebSocketRoute::telegram();
+    let host = "kws2.example.org";
+    let relay = Destination::dns(host.into(), "/apiws".into(), WebSocketKind::Relay);
+    let old = ([192, 0, 2, 1], 443).into();
+    let new = ([192, 0, 2, 2], 443).into();
+    route
+        .resolver
+        .resolve(host, move |_| Ok(vec![old]))
+        .await
+        .unwrap();
+    route.cool_down(Some(KEY), &relay, route.generation(), true);
+    route.reset();
+    assert!(route.candidates(Some(KEY), &[relay]).is_empty());
+    let current = route
+        .resolver
+        .resolve(host, move |_| Ok(vec![new]))
+        .await
+        .unwrap();
+    assert_eq!(current.as_ref(), [new]);
 }
 
 #[tokio::test(start_paused = true)]

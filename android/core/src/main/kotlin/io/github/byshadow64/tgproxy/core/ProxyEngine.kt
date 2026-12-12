@@ -79,9 +79,13 @@ class ProxyEngine internal constructor(
         emit(EventCode.STARTED)
     }
 
-    override fun stop() {
+    override fun stop() = stopRun(null)
+
+    private fun stopRun(expected: Run?) {
         val previous = synchronized(lock) {
             val running = run ?: return
+            // A late acceptor from a retired run must not tear down its replacement.
+            if (expected != null && running !== expected) return
             // A concurrent Stop or Start must see the listener retired before the run is cleared.
             running.closeListener()
             run = null
@@ -130,13 +134,15 @@ class ProxyEngine internal constructor(
         val watchdog = ScheduledThreadPoolExecutor(1, daemonFactory("deadline")).apply { removeOnCancelPolicy = true }
         private var watchdogTask: ScheduledFuture<*>? = null
         val keepAlives = java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64), daemonFactory("keepalive"), ThreadPoolExecutor.AbortPolicy()).apply { allowCoreThreadTimeOut(true) }
-        val acceptor = Thread({ accept() }, "tgproxy-listener").apply { isDaemon = true }
+        val acceptor = Thread({
+            try { accept() } finally { stopRun(this) }
+        }, "tgproxy-listener").apply { isDaemon = true }
         @Volatile var closing = false
 
         fun networkChanged() {
             val obsolete = synchronized(this) {
                 if (closing) return
-                refreshRoutes()
+                refreshRoutes(replaced = true)
                 sessions.toList()
             }
             // Sessions accepted after the snapshot use the new caches and stay alive.
@@ -144,10 +150,10 @@ class ProxyEngine internal constructor(
             obsolete.forEach(::finish)
         }
 
-        @Synchronized fun refreshRoutes() {
+        @Synchronized fun refreshRoutes(replaced: Boolean = false) {
             if (closing) return
             BoundedDns.networkChanged()
-            directRoutes.networkChanged()
+            directRoutes.networkChanged(replaced)
         }
 
         fun start() = acceptor.start()
@@ -168,8 +174,17 @@ class ProxyEngine internal constructor(
         }
 
         private fun accept() {
+            var failures = 0
             while (!closing) {
-                val client = try { server.accept() } catch (_: Exception) { break }
+                val client = try { server.accept() } catch (_: java.io.IOException) {
+                    // A client may disappear during accept. Back off on transient errors,
+                    // but retire a permanently broken listener instead of spinning.
+                    if (closing || server.isClosed || failures >= 3) break
+                    try { Thread.sleep(50L shl failures++) }
+                    catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+                    continue
+                } catch (_: Exception) { break }
+                failures = 0
                 total.incrementAndGet()
                 if (closing || !slots.tryAcquire()) {
                     try { client.close() } catch (_: Exception) {}
@@ -211,6 +226,7 @@ class ProxyEngine internal constructor(
             val replyGate = Any()
             var firstReplySeen = false
             var firstReplyArmed = false
+            var clientDisconnected = false
             var relayWritten = false
             var upstreamClosedBeforeReply = false
             fun sentClientPacket() = synchronized(replyGate) {
@@ -254,8 +270,17 @@ class ProxyEngine internal constructor(
                             }
                             val count = try { input.read(buffer) }
                             catch (_: SocketTimeoutException) { continue }
-                            catch (_: java.net.SocketException) { break }
-                            if (count < 0) { destination?.let { splitter.flush().forEach(it::send) }; break }
+                            catch (_: java.io.IOException) {
+                                synchronized(replyGate) { if (!io.closed) clientDisconnected = true }
+                                break
+                            }
+                            if (count < 0) {
+                                // The client may cancel its request while the server is still
+                                // preparing a perfectly valid reply. Don't penalize that route.
+                                synchronized(replyGate) { if (!io.closed) clientDisconnected = true }
+                                if (!io.closed) destination?.let { splitter.flush().forEach(it::send) }
+                                break
+                            }
                             if (count == 0) continue
                             val chunk = buffer.copyOf(count)
                             if (destination == null) pending.addLast(chunk) else forward(chunk, destination)
@@ -302,7 +327,7 @@ class ProxyEngine internal constructor(
                         }
                         break
                     }
-                    if (data.isNotEmpty()) synchronized(replyGate) {
+                    if (data.isNotEmpty() && connected.substantiveReply(data)) synchronized(replyGate) {
                         if (!firstReplySeen) {
                             firstReplySeen = true; io.receivedFirstReply()
                             (connected as? RoutedTransport)?.confirmedResponse()
@@ -315,7 +340,8 @@ class ProxyEngine internal constructor(
             } catch (failure: Exception) { reportFailure(failure, io) }
             finally {
                 synchronized(replyGate) {
-                    if (!firstReplySeen && (firstReplyArmed || upstreamClosedBeforeReply || (!relayWritten && !io.closed)))
+                    if (!firstReplySeen && !clientDisconnected &&
+                        (firstReplyArmed || upstreamClosedBeforeReply || (!relayWritten && !io.closed)))
                         (transport as? RoutedTransport)?.failedFirstReply()
                 }
                 try { transport?.close() } catch (_: Exception) {}; finish(io)
@@ -355,7 +381,7 @@ class ProxyEngine internal constructor(
             // discarded by the closed SessionIo, not reported as terminated threads here.
             try {
                 val remaining = joinDeadline - System.nanoTime()
-                if (remaining > 0) TimeUnit.NANOSECONDS.timedJoin(acceptor, remaining)
+                if (remaining > 0 && Thread.currentThread() !== acceptor) TimeUnit.NANOSECONDS.timedJoin(acceptor, remaining)
             } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
             for (executor in listOf(workers, uplinks, watchdog, keepAlives)) {
                 val remaining = joinDeadline - System.nanoTime()

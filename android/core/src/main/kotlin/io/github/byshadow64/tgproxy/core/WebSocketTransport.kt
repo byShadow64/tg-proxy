@@ -20,6 +20,7 @@ internal class WebSocketRateLimited : IOException()
 internal class WebSocketTransport private constructor(
     private val socket: Socket, private val input: InputStream, private val io: SessionIo,
     private val keepAliveClock: () -> Long,
+    private val proactivePing: Boolean,
 ) : BinaryTransport {
     private val output = socket.getOutputStream()
     private val sendLock = Any()
@@ -30,6 +31,7 @@ internal class WebSocketTransport private constructor(
     private var fragmented = false
     private var messageBytes = 0L
     private var remaining = 0
+    override fun substantiveReply(chunk: ByteArray) = messageBytes - remaining > QUICK_ACK_BYTES
     @Volatile private var closed = false
 
     override fun send(bytes: ByteArray) {
@@ -37,6 +39,7 @@ internal class WebSocketTransport private constructor(
         writeFrame(2, bytes)
     }
     override fun claimKeepAlive(nowNanos: Long): Boolean {
+        if (!proactivePing) return false
         synchronized(keepAliveLock) {
             if (closed) return false
             val sent = pingStarted
@@ -52,7 +55,7 @@ internal class WebSocketTransport private constructor(
         return false
     }
 
-    override fun keepAlive() { if (!closed) writeFrame(9, ByteArray(0)) }
+    override fun keepAlive() { if (proactivePing && !closed) writeFrame(9, ByteArray(0)) }
 
     private fun beginPing(): Boolean = synchronized(keepAliveLock) {
         // The worker may have waited in the queue or behind an ordinary write.
@@ -61,9 +64,12 @@ internal class WebSocketTransport private constructor(
         true
     }
 
-    private fun receivedProgress() = synchronized(keepAliveLock) {
-        lastInbound = keepAliveClock()
-        pingStarted = null
+    private fun receivedProgress() {
+        if (!proactivePing) return
+        synchronized(keepAliveLock) {
+            lastInbound = keepAliveClock()
+            pingStarted = null
+        }
     }
 
     private fun writeFrame(opcode: Int, bytes: ByteArray) = synchronized(sendLock) {
@@ -199,7 +205,10 @@ internal class WebSocketTransport private constructor(
                     validateUpgrade(response.toString("US-ASCII"), key)
                     socket.soTimeout = 0
                 }
-                return WebSocketTransport(socket, input, io, keepAliveClock)
+                // Telegram may close a direct connection on unsolicited Ping.
+                // Relays retain bounded probes and all peers still receive Pong.
+                return WebSocketTransport(socket, input, io, keepAliveClock,
+                    proactivePing = !TelegramRelayPolicy.isOfficialDomain(domain))
             } catch (failure: Exception) { io.abort(socket); throw failure }
         }
 

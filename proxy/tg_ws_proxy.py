@@ -562,13 +562,13 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
         except (asyncio.CancelledError, Exception):
             pass
 
-    serve_task = stop_task = watchdog_task = None
+    # start_server already accepts connections. Cancelling serve_forever()
+    # would wait for all old clients before we could bind the new listener.
+    stop_task = watchdog_task = None
     try:
+        if stop_event is not None:
+            stop_task = asyncio.create_task(stop_event.wait())
         while True:
-            serve_task = asyncio.create_task(server.serve_forever())
-            stop_task = (asyncio.create_task(stop_event.wait())
-                         if stop_event else None)
-
             async def _listener_watchdog():
                 while True:
                     await asyncio.sleep(LISTENER_CHECK_INTERVAL)
@@ -577,7 +577,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
                         return
 
             watchdog_task = asyncio.create_task(_listener_watchdog())
-            waiters = [serve_task, watchdog_task]
+            waiters = [watchdog_task]
             if stop_task is not None:
                 waiters.append(stop_task)
 
@@ -587,24 +587,26 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
             if stop_task is not None and stop_task in done:
                 break
 
-            await _quiet_cancel(watchdog_task)
-            await _quiet_cancel(serve_task)
-            if stop_task is not None:
-                await _quiet_cancel(stop_task)
+            watchdog_task.result()
             log.warning(
                 "Listening socket died, restarting server")
             server.close()
-            try:
-                await server.wait_closed()
-            except Exception:
-                pass
-            await asyncio.sleep(LISTENER_RESTART_DELAY)
-            try:
-                server = await asyncio.start_server(
-                    client_cb, proxy_config.host, proxy_config.port)
-            except OSError as exc:
-                log.error("Failed to restart server: %s", repr(exc))
-                break
+            for attempt in range(3):
+                delay = LISTENER_RESTART_DELAY * (2 ** attempt)
+                if stop_task is None:
+                    await asyncio.sleep(delay)
+                else:
+                    await asyncio.wait([stop_task], timeout=delay)
+                    if stop_event.is_set():
+                        return
+                try:
+                    server = await asyncio.start_server(
+                        client_cb, proxy_config.host, proxy_config.port)
+                    break
+                except OSError as exc:
+                    if attempt == 2:
+                        raise
+                    log.warning("Listener rebind failed, retrying: %r", exc)
             _server_instance = server
             for sock in server.sockets:
                 try:
@@ -622,7 +624,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
         for task in clients:
             task.cancel()
         await asyncio.gather(*clients, return_exceptions=True)
-        for task in (serve_task, watchdog_task, stop_task):
+        for task in (watchdog_task, stop_task):
             if task is not None:
                 await _quiet_cancel(task)
         await server.wait_closed()

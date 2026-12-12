@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
-enum class RegistryFailureCode { INVALID_ADDRESS, NOT_CONFIGURED, UNKNOWN_HELPER, DEVICE_NOT_REGISTERED, DEVICE_DENIED, RATE_LIMITED, UNVERIFIED_REGISTRY, REJECTED, TIMEOUT, CANCELLED }
+enum class RegistryFailureCode { INVALID_ADDRESS, NOT_CONFIGURED, UNKNOWN_HELPER, DEVICE_NOT_REGISTERED, DEVICE_DENIED, RATE_LIMITED, UNVERIFIED_REGISTRY, REJECTED, TIMEOUT, NETWORK_UNAVAILABLE, CANCELLED }
 class RegistryException(val code: RegistryFailureCode, internal val cooldownSeconds: Long? = null) : Exception(code.name)
 
 /** An installation key, not a hardware identifier or an attestation. Private key never leaves its provider. */
@@ -119,6 +119,7 @@ class HttpsRegistryTransport(
             throw RegistryException(when {
                 cancelled() || Thread.currentThread().isInterrupted -> RegistryFailureCode.CANCELLED
                 expired.get() || failure is java.net.SocketTimeoutException -> RegistryFailureCode.TIMEOUT
+                failure is java.net.SocketException || failure is java.net.UnknownHostException -> RegistryFailureCode.NETWORK_UNAVAILABLE
                 else -> RegistryFailureCode.UNVERIFIED_REGISTRY
             })
         } finally { io.close(); watcher.shutdownNow() }
@@ -153,15 +154,17 @@ class HelperRegistryClient(
     private var cached: RegisteredHelperLease? = null
     private val networkEpoch = AtomicLong()
     private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long) {
-        fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 &&
-            (code != RegistryFailureCode.TIMEOUT || epoch == currentEpoch)
+        fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 && when (code) {
+            RegistryFailureCode.TIMEOUT, RegistryFailureCode.NETWORK_UNAVAILABLE -> epoch == currentEpoch
+            else -> true
+        }
     }
     private val negatives = object : LinkedHashMap<String, Negative>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Negative>?) = size > 8
     }
     private var serviceNegative: Negative? = null
 
-    /** A timeout on the previous path must not hold back the new one. Do not wait for an in-flight request. */
+    /** A failed connection on the previous path must not hold back the new one. */
     fun networkChanged() { networkEpoch.incrementAndGet() }
 
     fun lease(input: String, forceRefresh: Boolean = false, cancelled: () -> Boolean = { false }): RegisteredHelperLease {

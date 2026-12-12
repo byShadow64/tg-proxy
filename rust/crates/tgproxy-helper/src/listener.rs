@@ -3,19 +3,21 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinSet,
+    time::sleep,
 };
 
 use crate::{
     Admission, HelperTlsAcceptor, PrivateToken, Route, serve_configured_tls,
-    session::serve_legacy_tcp,
+    server_files::enable_tcp_keepalive, session::serve_legacy_tcp,
 };
 
 const TCP_BACKLOG: i32 = 128;
@@ -127,8 +129,8 @@ where
             biased;
             _ = stop.changed() => break,
             _ = clients.join_next(), if !clients.is_empty() => {}
-            accepted = listener.accept() => {
-                let (socket, _) = accepted?;
+            accepted = accept_client(|| listener.accept()) => {
+                let socket = accepted?;
                 match kind {
                     ListenerKind::TlsV2 => {
                         if let Ok(task) = serve_configured_tls(
@@ -151,6 +153,33 @@ where
     Ok(())
 }
 
+// A rejected peer or temporary resource shortage must not tear down other
+// sessions. Keep retries inside the select branch so Stop cancels the sleep.
+async fn accept_client<F>(mut accept: impl FnMut() -> F) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<(TcpStream, SocketAddr)>>,
+{
+    let mut delay = Duration::from_millis(25);
+    loop {
+        match accept().await {
+            Ok((socket, _)) => {
+                // Detect a lost client path even when Telegram is still reachable.
+                enable_tcp_keepalive(&socket);
+                return Ok(socket);
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::InvalidInput
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::Unsupported => return Err(error),
+                _ => {
+                    sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            },
+        }
+    }
+}
+
 fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(
         Domain::for_address(address),
@@ -170,15 +199,14 @@ fn bind(address: SocketAddr) -> io::Result<TcpListener> {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::Ipv4Addr, time::Duration};
+    use std::net::Ipv4Addr;
 
     use futures_util::{SinkExt, StreamExt};
     use rcgen::generate_simple_self_signed;
     use tokio::{
         io::{AsyncReadExt, duplex},
-        net::TcpStream,
         sync::oneshot,
-        time::timeout,
+        time::{Instant, timeout},
     };
     use tokio_rustls::{
         TlsConnector,
@@ -216,6 +244,47 @@ mod tests {
         )
         .into();
         (acceptor, connector)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_errors_retry_and_the_next_client_has_tcp_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        let _client = client.unwrap();
+        let mut results = [
+            Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(io::ErrorKind::Interrupted.into()),
+            accepted,
+        ]
+        .into_iter();
+        let start = Instant::now();
+        let socket = accept_client(|| std::future::ready(results.next().unwrap()))
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(75));
+        assert!(socket2::SockRef::from(&socket).keepalive().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backoff_is_cancellable_and_invalid_listener_errors_propagate() {
+        let mut attempts = 0;
+        let result = timeout(
+            Duration::from_millis(100),
+            accept_client(|| {
+                attempts += 1;
+                std::future::ready(Err(io::ErrorKind::OutOfMemory.into()))
+            }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 3);
+        let error = accept_client(|| std::future::ready(Err(io::ErrorKind::InvalidInput.into())))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

@@ -19,6 +19,8 @@ class ProxyAdmissionTest(unittest.IsolatedAsyncioTestCase):
             self.stack.enter_context(patch.object(pool, 'warmup', AsyncMock()))
         self.stack.enter_context(patch.object(tg_ws_proxy, 'MAX_CLIENT_CONNECTIONS', 2))
         self.stack.enter_context(patch.object(tg_ws_proxy, 'MAX_CLIENT_CONNECTIONS_PER_IP', 1))
+        self.stack.enter_context(patch.object(tg_ws_proxy, 'LISTENER_CHECK_INTERVAL', .025))
+        self.stack.enter_context(patch.object(tg_ws_proxy, 'LISTENER_RESTART_DELAY', .025))
         self.stopping = asyncio.Event()
         self.running = asyncio.create_task(tg_ws_proxy._run(self.stopping))
         for _ in range(100):
@@ -44,6 +46,41 @@ class ProxyAdmissionTest(unittest.IsolatedAsyncioTestCase):
         reader, writer = await asyncio.open_connection('127.0.0.1', self.port)
         self.writers.append(writer)
         return reader, writer
+
+    async def test_listener_recovers_while_existing_client_stays_connected(self):
+        first, _ = await self.connect()
+        for _ in range(100):
+            if tg_ws_proxy._client_tasks:
+                break
+            await asyncio.sleep(.01)
+        self.assertEqual(len(tg_ws_proxy._client_tasks), 1)
+        previous = tg_ws_proxy._server_instance
+        tg_ws_proxy.proxy_config.port = self.port
+        rebound = asyncio.Event()
+        real_start = asyncio.start_server
+        attempts = 0
+
+        async def restart(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("transient bind error")
+            server = await real_start(*args)
+            rebound.set()
+            return server
+
+        with patch.object(asyncio, 'start_server', restart):
+            previous.close()
+            await asyncio.wait_for(rebound.wait(), 2)
+        self.assertEqual(attempts, 2)
+        self.assertFalse(first.at_eof())
+        self.assertEqual(len(tg_ws_proxy._client_tasks), 1)
+        # Admission remains shared across the old and new listener.
+        second, _ = await self.connect()
+        self.assertEqual(await asyncio.wait_for(second.read(1), 1), b'')
+        self.stopping.set()
+        await asyncio.wait_for(asyncio.shield(self.running), 2)
+        self.assertEqual(await asyncio.wait_for(first.read(1), 1), b'')
 
     async def test_invalid_secret_closes_without_waiting_for_eof(self):
         reader, writer = await self.connect()

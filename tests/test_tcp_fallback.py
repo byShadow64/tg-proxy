@@ -20,7 +20,7 @@ class TcpFallbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_failure_backoff_doubles_caps_and_skips_new_connections(self):
         with patch.object(bridge.asyncio, 'open_connection',
                           AsyncMock(side_effect=asyncio.TimeoutError())) as connect:
-            for delay in (30, 60, 120, 240, 480, 960, 1920, 3600, 3600):
+            for delay in (30, 60, 120, 120, 120):
                 bridge._tcp_retry_after[self.key] = 0
                 start = time.monotonic()
                 self.assertFalse(await self.fallback())
@@ -73,14 +73,38 @@ class TcpFallbackTest(unittest.IsolatedAsyncioTestCase):
             first = asyncio.create_task(self.fallback())
             try:
                 await asyncio.wait_for(started.wait(), 1)
-                results = await asyncio.gather(*(self.fallback() for _ in range(8)))
-                self.assertEqual(results, [False] * 8)
+                pending = asyncio.gather(*(self.fallback() for _ in range(8)))
+                await asyncio.sleep(0)
+                self.assertFalse(pending.done())
                 self.assertEqual(dial.await_count, 1)
                 release.set()
                 self.assertFalse(await first)
+                self.assertEqual(await asyncio.wait_for(pending, 1), [False] * 8)
+                self.assertEqual(dial.await_count, 1)
             finally:
                 first.cancel()
                 await asyncio.gather(first, return_exceptions=True)
+
+    async def test_parallel_clients_get_independent_sockets_after_success(self):
+        sockets = [Mock(drain=AsyncMock(), wait_closed=AsyncMock()) for _ in range(8)]
+        with patch.object(bridge.asyncio, 'open_connection',
+                          side_effect=[(Mock(), sock) for sock in sockets]), \
+                patch.object(bridge, '_bridge_tcp_reencrypt', AsyncMock()) as forward:
+            results = await asyncio.gather(*(self.fallback() for _ in sockets))
+        self.assertEqual(results, [True] * len(sockets))
+        self.assertEqual(forward.await_count, len(sockets))
+        for sock in sockets:
+            sock.write.assert_called_once_with(b'init')
+            sock.close.assert_called_once()
+
+    async def test_queue_timeout_neither_dials_nor_penalizes_a_busy_endpoint(self):
+        event = bridge._tcp_connecting[self.key] = asyncio.Event()
+        with patch.object(bridge, 'TCP_SETUP_TIMEOUT', .025), \
+                patch.object(bridge.asyncio, 'open_connection', AsyncMock()) as dial:
+            self.assertFalse(await asyncio.wait_for(self.fallback(), 1))
+            dial.assert_not_awaited()
+        self.assertFalse(bridge._tcp_failures)
+        self.assertIs(bridge._tcp_connecting[self.key], event)
 
     async def test_init_failure_closes_socket_and_enters_backoff(self):
         self.remote.drain.side_effect = ConnectionResetError()

@@ -87,8 +87,11 @@ class WebSocketTransportTest {
                 val socket = io.track(Socket("127.0.0.1", server.port))
                 WebSocketTransport.upgrade(socket, "localhost", io).use { transport ->
                     assertEquals("abc", transport.receive()!!.toString(Charsets.UTF_8))
+                    assertFalse(transport.substantiveReply("abc".toByteArray()))
                     assertEquals("def", transport.receive()!!.toString(Charsets.UTF_8))
+                    assertTrue(transport.substantiveReply("def".toByteArray()))
                     assertEquals("ghi", transport.receive()!!.toString(Charsets.UTF_8))
+                    assertFalse(transport.substantiveReply("ghi".toByteArray()))
                 }
             }
             server.assertSuccess()

@@ -14,6 +14,7 @@ internal const val CONNECT_TIMEOUT_MS = 10_000
 internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
+internal const val QUICK_ACK_BYTES = 4
 
 internal class ProtocolException : Exception()
 internal class PinMismatchException : Exception()
@@ -22,6 +23,8 @@ internal class HelperRejectedException : Exception()
 internal interface BinaryTransport : Closeable {
     fun send(bytes: ByteArray)
     fun receive(): ByteArray?
+    // Called on the receive thread immediately after a non-empty read.
+    fun substantiveReply(chunk: ByteArray): Boolean = chunk.size > QUICK_ACK_BYTES
     fun claimKeepAlive(nowNanos: Long): Boolean = false
     fun keepAlive() {}
 }

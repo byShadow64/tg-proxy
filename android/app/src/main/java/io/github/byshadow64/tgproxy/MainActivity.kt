@@ -93,10 +93,14 @@ class MainActivity : ComponentActivity() {
                 onDeployHelperSsh = { password, registered, upgrade -> AppRuntime.deployHelperSsh(password, registered, upgrade) },
                 onCancelHelperSsh = { AppRuntime.cancelHelperSsh() },
                 onResetHelperSsh = { AppRuntime.resetHelperSsh() },
-                onRestartWithSettings = { ui -> AppRuntime.save(ui) {
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) requestStart(ProxyService.ACTION_RESTART)
-                    else AppRuntime.showMessage(R.string.service_saved_restart)
-                } },
+                onRestartWithSettings = { ui ->
+                    val session = AppRuntime.runningSession()
+                    AppRuntime.save(ui) {
+                        if (AppRuntime.canRestart(session) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                            requestStart(ProxyService.ACTION_RESTART, session)
+                        else AppRuntime.showMessage(R.string.service_saved_restart)
+                    }
+                },
                 onClearJournal = { AppRuntime.clearJournal() },
                 onCopyJournal = {
                     val clipboard = getSystemService(ClipboardManager::class.java)
@@ -155,9 +159,9 @@ class MainActivity : ComponentActivity() {
         // preserves lifecycle observers across singleTop handoffs and prevents replay.
         setIntent(Intent(intent).setData(null))
     }
-    private fun requestStart(action: String) {
+    private fun requestStart(action: String, restartSession: String? = null) {
         if (!AppRuntime.canStart()) return
-        requestForegroundPermission(ForegroundCommand.Start(action))
+        requestForegroundPermission(ForegroundCommand.Start(action, restartSession))
     }
     private fun requestForegroundPermission(command: ForegroundCommand) {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -169,14 +173,18 @@ class MainActivity : ComponentActivity() {
     }
     private fun executeForegroundCommand(command: ForegroundCommand) {
         when (command) {
-            is ForegroundCommand.Start -> if (AppRuntime.canStart()) launchService(command.action)
+            is ForegroundCommand.Start -> if (AppRuntime.canStart() &&
+                (command.action != ProxyService.ACTION_RESTART || AppRuntime.canRestart(command.restartSession))) {
+                launchService(command.action, command.restartSession)
+            }
             is ForegroundCommand.ConnectHelper -> AppRuntime.connectHelperIp(command.host)
             is ForegroundCommand.ProbeSsh -> AppRuntime.probeHelperSsh(command.host, command.port, command.user)
         }
     }
-    private fun launchService(action: String) {
+    private fun launchService(action: String, restartSession: String? = null) {
         try {
             val intent = Intent(this, ProxyService::class.java).setAction(action)
+            if (restartSession != null) intent.putExtra(ProxyService.EXTRA_RESTART_SESSION, restartSession)
             if (action == ProxyService.ACTION_STOP) startService(intent) else ContextCompat.startForegroundService(this, intent)
         } catch (_: Exception) { AppRuntime.showMessage(R.string.service_start_error) }
     }

@@ -94,6 +94,7 @@ class TlsAddressFallbackTest {
             SessionIo().use { io ->
                 tlsConnect("synthetic.invalid", server.port, io, "localhost", TlsFixture.clientFactory,
                     resolve = { _, _, _ -> listOf(address(2), address(1)) }).use { socket ->
+                    assertTrue("The selected TCP socket keeps quiet sessions alive", socket.keepAlive)
                     socket.getOutputStream().apply { write(42); flush() }
                     assertEquals(43, socket.getInputStream().read())
                 }

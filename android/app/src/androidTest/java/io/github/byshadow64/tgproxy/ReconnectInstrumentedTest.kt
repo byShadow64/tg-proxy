@@ -75,6 +75,8 @@ class ReconnectInstrumentedTest {
                 }
                 waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING }
                 val appliedUri = AppRuntime.telegramUri()!!
+                val runningPrefs = context.getSharedPreferences("tgproxy.private.running", 0)
+                val recovery = checkNotNull(runningPrefs.getString("encrypted_v1", null))
                 assertEquals(firstPort, AppRuntime.state.value.runningPort)
 
                 // A saved next-launch profile must not be silently applied by Reconnect.
@@ -91,6 +93,8 @@ class ReconnectInstrumentedTest {
                 assertEquals(firstPort, AppRuntime.state.value.runningPort)
                 // Uri equality includes the secret; never print the Uri in an assertion or receipt.
                 assertTrue("Reconnect must preserve the exact applied connection link", appliedUri == AppRuntime.telegramUri())
+                assertTrue("Reconnect must preserve the encrypted recovery record",
+                    recovery == runningPrefs.getString("encrypted_v1", null))
                 assertEquals(secondPort, SecureSettingsStore(context).load()!!.port)
                 assertEquals(secondPort.toString(), AppRuntime.state.value.settings.localPort)
                 Socket(loopback, firstPort).use { pending ->
@@ -99,11 +103,15 @@ class ReconnectInstrumentedTest {
                     // Android receives these service commands in order. The final Stop must
                     // invalidate queued reconnect work; a following stale reconnect cannot undo it.
                     scenario.onActivity { activity ->
+                        val oldSession = checkNotNull(AppRuntime.runningSession())
                         repeat(2) {
                             ContextCompat.startForegroundService(activity,
                                 Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RECONNECT))
                         }
                         activity.startService(Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_STOP))
+                        ContextCompat.startForegroundService(activity,
+                            Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RESTART)
+                                .putExtra(ProxyService.EXTRA_RESTART_SESSION, oldSession))
                         ContextCompat.startForegroundService(activity,
                             Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RECONNECT))
                     }
@@ -112,6 +120,7 @@ class ReconnectInstrumentedTest {
                 }
                 assertNull(AppRuntime.telegramUri())
                 assertNull(AppRuntime.state.value.runningPort)
+                assertFalse(runningPrefs.contains("encrypted_v1"))
                 listenerReleased(firstPort)
                 listenerReleased(secondPort)
 

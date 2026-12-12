@@ -1065,6 +1065,7 @@ dependencies = [
  "rcgen",
  "ring",
  "sha2",
+ "socket2",
  "subtle",
  "tokio",
  "tokio-rustls",
