@@ -21,7 +21,7 @@
   <a href="#building">Building</a>
 </p>
 
-**TG Proxy** runs a local MTProto proxy for Telegram on your computer or phone. Start the app, open the link in Telegram and confirm the connection. You can get started without a server or typing in a key.
+**TG Proxy** is a local MTProto proxy for Telegram on Windows and Android. The app creates a connection link on your device. No separate server or manual key entry is required.
 
 TG Proxy selects a route to Telegram’s servers, including WebSocket routes. The dashboard shows transfer speeds and session totals. Other apps keep their network settings.
 
@@ -74,7 +74,7 @@ This address points to your own device. The connection link contains a secret ke
 <details>
 <summary><strong>What if Telegram stays on “Connecting…”?</strong></summary>
 
-Check that TG Proxy is running and open its link again. On Windows, run the connection check in the dashboard. On Android, open **Help**, especially if the connection drops when the screen locks. Disable the proxy in Telegram before quitting TG Proxy.
+Check that TG Proxy is running and open its current link. On Windows, run the connection check in the dashboard. On Android, tap **Reconnect** after switching networks. If the connection drops when the screen locks, open **Help → Running in the background**. Disable the proxy in Telegram before quitting TG Proxy.
 
 </details>
 

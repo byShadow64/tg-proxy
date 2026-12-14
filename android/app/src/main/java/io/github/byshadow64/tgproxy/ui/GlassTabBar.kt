@@ -234,8 +234,8 @@ internal fun GlassTabBar(
 
     val railTint = Brush.verticalGradient(
         listOf(
-            if (dark) Color(0xFF383D3A).copy(alpha = 0.64f) else Color(0xFFF8FAF8).copy(alpha = 0.72f),
-            if (dark) Color(0xFF272B28).copy(alpha = 0.70f) else Color(0xFFE3E8E4).copy(alpha = 0.70f),
+            if (dark) Color(0xFF23384E).copy(alpha = 0.64f) else Color(0xFFF6FBFF).copy(alpha = 0.72f),
+            if (dark) Color(0xFF0C1C30).copy(alpha = 0.70f) else Color(0xFFE1EDF5).copy(alpha = 0.70f),
         ),
     )
     val railEdge = Brush.verticalGradient(

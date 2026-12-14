@@ -72,9 +72,12 @@ class TrafficChart:
             draw = ImageDraw.Draw(image)
             left, right = 0, image.width - 1
             top, bottom = 3 * scale, (height - 4) * scale
-            for ratio in (0.5, 1):
-                y = top + (bottom - top) * ratio
-                draw.line((left, y, right, y), fill=color(self.theme.field_border), width=scale)
+            # Keep the measured trace prominent even at small window sizes.
+            guide = color(self.theme.glass_edge)
+            middle = (top + bottom) // 2
+            for x in range(left, right, 7 * scale):
+                draw.line((x, middle, x + 3 * scale, middle), fill=guide, width=scale)
+            draw.line((left, bottom, right, bottom), fill=guide, width=scale)
             if len(points) < 2 or not peak:
                 return image
             end = points[-1][0]

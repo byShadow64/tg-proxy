@@ -17,7 +17,7 @@
     <string name="help_subtitle">Quick start and common questions</string>
     <string name="help_start_title">Get connected</string>
     <string name="help_start_body">1. Tap Start proxy in Overview.\n2. Tap Open in Telegram and choose your app.\n3. Confirm the connection in Telegram.</string>
-    <string name="help_local_body">The link works only on this phone. Another phone needs its own copy of TG Proxy. You can use Copy link if that is more convenient.</string>
+    <string name="help_local_body">The link works only on this device and contains a secret key. Keep it private.</string>
     <string name="help_overview_button">Open overview</string>
     <string name="help_background_title">Running in the background</string>
     <string name="help_background_body">The proxy keeps running when you switch apps. Its notification shows the status and lets you stop the proxy.\n\nIf Android stops the app to free memory, the proxy resumes with the same settings when the system restarts the service. Deep sleep can temporarily limit network access. After a force stop or phone restart, start the proxy manually.</string>
@@ -27,11 +27,11 @@
     <string name="help_samsung_body">Samsung: if the proxy stops frequently, check whether TG Proxy is listed under Deep sleeping apps. This mode prevents background activity.</string>
     <string name="help_xiaomi_body">Xiaomi: if the connection drops when you lock the screen, check the battery and background data settings for TG Proxy.</string>
     <string name="help_menus_vary">Menu names vary by phone model and Android version.</string>
-    <string name="help_routes_title">Do I need Helper?</string>
-    <string name="help_routes_body">Helper is an additional server for reaching Telegram. If everything works, you do not need it. If you have a prepared Helper, open Routes, enter its IP, and tap Connect. The app retrieves the remaining settings.</string>
+    <string name="help_routes_title">When to use Helper</string>
+    <string name="help_routes_body">Helper adds a route through a separate server. To use an existing server, open Routes, enter its IP address and tap Connect by IP.</string>
     <string name="help_routes_button">Open routes</string>
-    <string name="help_logs_title">No connection or slow loading</string>
-    <string name="help_logs_body">First, check that TG Proxy is running. Tap Open in Telegram again to select the current connection. If it does not recover after a network change, tap Reconnect in Overview — the port and link stay the same. If that does not help, compare Wi-Fi and mobile data. If a VPN is active, try without it when possible.</string>
+    <string name="help_logs_title">Connection issues and slow downloads</string>
+    <string name="help_logs_body">Check that the proxy is running. Tap Open in Telegram and confirm the connection. If the connection dropped after switching networks, tap Reconnect in Overview. The port and link stay the same.</string>
     <string name="help_journal_button">Open journal</string>
     <string name="link_open">Connect by link</string>
     <string name="link_title">Connect by link</string>
@@ -47,7 +47,7 @@
     <string name="link_remote_title">External MTProxy</string>
     <string name="link_remote_body">Telegram will show settings for this external MTProxy. It will not become a Helper in TG Proxy. Local proxy settings and operation will stay as they are.</string>
     <string name="link_local_title">Link to this phone</string>
-    <string name="link_local_body">A local link may contain an old port or secret. Use the current settings of TG Proxy running on this phone. A link from another device is not suitable.</string>
+    <string name="link_local_body">The port or key in the link may be out of date. Use the current TG Proxy settings on this phone.</string>
     <string name="link_local_confirm">Connect current TG Proxy</string>
     <string name="link_local_stopped">Start TG Proxy in Overview first.</string>
     <string name="link_endpoint">Server: %1$s\nPort: %2$d</string>
@@ -55,12 +55,12 @@
     <string name="link_copy_helper">Copy Helper link</string>
     <string name="link_copied">Helper link copied — it contains only the IP</string>
     <string name="link_proxy_copied">Connection link copied</string>
-    <string name="help_intro_body">TG Proxy helps Telegram connect to the network. You do not need your own server to get started.</string>
+    <string name="help_intro_body">TG Proxy runs on this phone. No separate server is required.</string>
     <string name="help_stop_body">Keep TG Proxy running while Telegram uses this proxy. When finished, turn off the proxy in Telegram and stop TG Proxy.</string>
-    <string name="help_routes_owner_body">No server of your own? Skip this section. SSH setup is only for an owner who wants to prepare their server.</string>
-    <string name="help_media_body">Messages working while videos load slowly does not identify one specific cause. Try another video and another network. When asking for help, include the network, phone model, app version, and whether Helper is enabled.</string>
-    <string name="help_warnings_body">The app tries several routes to Telegram. One route failing does not mean the entire proxy has failed. Check whether messages send and files load; include the journal if problems keep occurring.</string>
-    <string name="help_report_body">Tap Copy in Journal and review the text before sharing. Do not add passwords, keys, or your connection link: it contains a secret.</string>
+    <string name="help_routes_owner_body">Only the server owner needs SSH access to set up Helper.</string>
+    <string name="help_media_body">Compare the same video on Wi-Fi and mobile data. When reporting a problem, include the network type, phone model, TG Proxy version and whether Helper is enabled.</string>
+    <string name="help_warnings_body">If a route fails, the proxy checks alternatives. If messages or file transfers fail, include the log in your report.</string>
+    <string name="help_report_body">Tap Copy in Journal. Remove passwords, keys and connection links before sending the log.</string>
     <string name="help_expanded">Expanded</string>
     <string name="help_collapsed">Collapsed</string>
 </resources>

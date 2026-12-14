@@ -29,18 +29,18 @@ internal fun Modifier.glassAtmosphere(): Modifier {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.42f
     val base = colors.background
-    val cool = if (dark) Color(0xFF2C5673) else Color(0xFF9AB9D2)
-    val accent = if (dark) Color(0xFF28685D) else Color(0xFF8ACDBE)
+    val cool = if (dark) Color(0xFF3659A5) else Color(0xFF93B8ED)
+    val accent = if (dark) Color(0xFF086967) else Color(0xFF8BDDD0)
     return drawWithCache {
         val span = maxOf(size.width, size.height, 1f)
         val top = Brush.radialGradient(
             listOf(accent.copy(alpha = if (dark) 0.40f else 0.47f), accent.copy(alpha = 0f)),
-            center = Offset(0.12f * size.width, 0.10f * size.height),
+            center = Offset(0.93f * size.width, 0.05f * size.height),
             radius = span * 0.72f,
         )
         val bottom = Brush.radialGradient(
             listOf(cool.copy(alpha = if (dark) 0.33f else 0.37f), cool.copy(alpha = 0f)),
-            center = Offset(0.91f * size.width, 0.91f * size.height),
+            center = Offset(0.02f * size.width, 0.83f * size.height),
             radius = span * 0.62f,
         )
         onDrawBehind {
@@ -69,26 +69,26 @@ internal fun Modifier.glassSurface(
         val opacity = when {
             modal -> 1f
             inset -> if (dark) 0.82f else 0.80f
-            else -> if (dark) 0.72f else 0.79f
+            else -> if (dark) 0.76f else 0.85f
         }
         val fill = Brush.verticalGradient(
             colors = listOf(
-                lerp(body, Color.White, if (dark) 0.055f else 0.30f).copy(alpha = opacity),
+                lerp(body, Color.White, if (dark) 0.025f else 0.30f).copy(alpha = opacity),
                 body.copy(alpha = opacity),
                 lerp(body, if (dark) Color.Black else colors.background, 0.12f).copy(alpha = opacity),
             ),
             endY = size.height,
         )
         val specular = Brush.radialGradient(
-            colors = listOf(Color.White.copy(alpha = if (dark) 0.08f else 0.51f), Color.White.copy(alpha = 0f)),
+            colors = listOf(Color.White.copy(alpha = if (dark) 0.04f else 0.51f), Color.White.copy(alpha = 0f)),
             center = Offset(size.width * 0.23f, 0f),
             radius = maxOf(size.width * 0.58f, 1f),
         )
         val rim = Brush.linearGradient(
-            0f to Color.White.copy(alpha = if (dark) 0.32f else 0.83f),
-            0.32f to Color.White.copy(alpha = if (dark) 0.16f else 0.66f),
-            0.68f to colors.outline.copy(alpha = if (dark) 0.24f else 0.21f),
-            1f to colors.outline.copy(alpha = if (dark) 0.36f else 0.29f),
+            0f to Color.White.copy(alpha = if (dark) 0.24f else 0.90f),
+            0.32f to Color.White.copy(alpha = if (dark) 0.10f else 0.66f),
+            0.68f to colors.outline.copy(alpha = if (dark) 0.13f else 0.16f),
+            1f to colors.outline.copy(alpha = 0.22f),
             start = Offset.Zero,
             end = Offset(size.width, size.height),
         )
@@ -142,7 +142,7 @@ internal fun GlassAlertDialog(
 @Composable
 internal fun glassFieldColors(): TextFieldColors {
     val colors = MaterialTheme.colorScheme
-    val fill = colors.surfaceContainerHigh.copy(alpha = 0.53f)
+    val fill = colors.surfaceContainerHigh.copy(alpha = 0.42f)
     return OutlinedTextFieldDefaults.colors(
         focusedContainerColor = fill,
         unfocusedContainerColor = fill,

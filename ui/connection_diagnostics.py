@@ -74,18 +74,19 @@ class ConnectionDiagnostics:
         self._appearance = ctk.get_appearance_mode().lower()
         self.frame = glass_panel(ctk, parent, theme, radius=20)
         self.frame.grid_columnconfigure(0, weight=1)
-        self.title = ctk.CTkLabel(self.frame, text="", width=1, anchor="w",
-                                font=(theme.ui_font_family, 13, "bold"))
-        self.title.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 0))
+        self.title = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", compound="left",
+                                  image=icon_image("shield", theme, 18, color="accent"),
+                                  font=(theme.ui_font_family, 16, "bold"))
+        self.title.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 0))
         self.hint = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                               font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
+                               font=(theme.ui_font_family, 12), text_color=theme.text_secondary)
         self.hint.grid(row=1, column=0, sticky="ew", padx=20, pady=(5, 12))
         controls = ctk.CTkFrame(self.frame, fg_color="transparent")
         controls.grid(row=2, column=0, sticky="w", padx=20)
         self.check_button = ctk.CTkButton(
             controls, text="", height=36, width=180, corner_radius=9,
-            font=(theme.ui_font_family, 11, "bold"), fg_color=theme.accent_soft,
-            hover_color=theme.field_border, text_color=theme.accent,
+            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_soft,
+            hover_color=theme.glass_glow, text_color=theme.accent,
             image=icon_image("connection", theme, 16, color="accent"), command=self.start,
         )
         self.check_button.grid(row=0, column=0, sticky="w")
@@ -96,8 +97,8 @@ class ConnectionDiagnostics:
         )
         self.cancel_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.summary = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                                  font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
-        self.summary.grid(row=3, column=0, sticky="ew", padx=20, pady=(10, 8))
+                                  font=(theme.ui_font_family, 12), text_color=theme.text_secondary)
+        self.summary.grid(row=3, column=0, sticky="ew", padx=20, pady=(8, 4))
         self.progress = ctk.CTkProgressBar(self.frame, height=4, corner_radius=2)
         self.progress.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 10))
         self.progress.set(0)
@@ -130,7 +131,7 @@ class ConnectionDiagnostics:
                                  font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
         self.advice.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 8))
         actions = ctk.CTkFrame(self.frame, fg_color="transparent")
-        actions.grid(row=8, column=0, sticky="w", padx=20, pady=(0, 16))
+        actions.grid(row=8, column=0, sticky="w", padx=20, pady=(0, 12))
         self.action_button = ctk.CTkButton(
             actions, text="", height=32, width=160, corner_radius=8,
             font=(theme.ui_font_family, 11), fg_color="transparent",
@@ -155,7 +156,7 @@ class ConnectionDiagnostics:
     def _fit(self, event):
         canvas = self.parent._parent_canvas
         available = min(event.width, canvas.winfo_width())
-        width = max(220, min(520, int(available / self.frame._get_widget_scaling()) - 40))
+        width = max(220, min(680, int(available / self.frame._get_widget_scaling()) - 40))
         for widget in (self.hint, self.summary, self.coverage, self.advice):
             widget.configure(wraplength=width)
 

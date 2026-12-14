@@ -42,6 +42,19 @@ async fn relay_write_follows_partial_progress_exactly_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn relay_zero_write_stops_after_the_delivered_prefix() {
+    let mut buffer = [0; 4];
+    let mut output = io::Cursor::new(buffer.as_mut_slice());
+    let started = tokio::time::Instant::now();
+    let error = write_relay_chunk(&mut output, b"sentpending")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(&buffer, b"sent");
+}
+
+#[tokio::test(start_paused = true)]
 async fn relay_write_times_out_from_last_partial_write() {
     let (mut writer, mut peer) = tokio::io::duplex(4);
     let started = tokio::time::Instant::now();
