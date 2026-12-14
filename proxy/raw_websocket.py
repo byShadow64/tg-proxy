@@ -17,6 +17,45 @@ from .utils import create_ssl_context, ws_domains
 from cryptography import x509
 
 log = logging.getLogger('tg-mtproto-proxy')
+RELAY_WRITE_TIMEOUT = 30.0
+
+
+def _pending_bytes(writer):
+    try:
+        size = writer.transport.get_write_buffer_size()
+    except Exception:
+        # Some stream adapters cannot report a queue size.
+        return None
+    return size if type(size) is int and size >= 0 else None
+
+
+async def drain_relay(writer):
+    """Keep a single drain pending while the transport's queue shrinks."""
+    pending = _pending_bytes(writer)
+    if not pending:
+        async with asyncio.timeout(RELAY_WRITE_TIMEOUT):
+            await writer.drain()
+        return
+
+    loop = asyncio.get_running_loop()
+    async with asyncio.timeout(None) as deadline:
+        def check_progress():
+            nonlocal pending, timer
+            current = _pending_bytes(writer)
+            if current is None or current >= pending:
+                deadline.reschedule(loop.time())
+                return
+            pending = current
+            timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+
+        # drain() can wait for the low watermark even during a healthy transfer.
+        # Sample only if the write is still blocked after a full timeout period.
+        timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+        try:
+            await writer.drain()
+        finally:
+            timer.cancel()
+            del check_progress  # Break the callback's self-reference and release the stream immediately.
 
 
 _st_BB = struct.Struct('>BB')
@@ -153,6 +192,7 @@ class RawWebSocket:
     MAX_MESSAGE_LEN = 16 * 1024 * 1024
     MAX_HANDSHAKE_HEADERS = 32 * 1024
     CLOSE_TIMEOUT = 1.0
+    FRAME_TIMEOUT = 120.0
 
     def __init__(self, reader: asyncio.StreamReader,
                  writer: asyncio.StreamWriter):
@@ -294,7 +334,7 @@ class RawWebSocket:
             raise ConnectionError("WebSocket closed")
         frame = self._build_frame(self.OP_BINARY, data, mask=True)
         self.writer.write(frame)
-        await self.writer.drain()
+        await drain_relay(self.writer)
 
     async def send_batch(self, parts: List[bytes]):
         if self._closed:
@@ -302,11 +342,12 @@ class RawWebSocket:
         for part in parts:
             self.writer.write(
                 self._build_frame(self.OP_BINARY, part, mask=True))
-        await self.writer.drain()
+        await drain_relay(self.writer)
 
     async def recv(self) -> Optional[bytes]:
+        continuation_due = None
         while not self._closed:
-            opcode, payload, fin = await self._read_frame()
+            opcode, payload, fin = await self._read_frame(continuation_due)
 
             if opcode == self.OP_CLOSE:
                 code, reason = self._parse_close(payload)
@@ -316,12 +357,9 @@ class RawWebSocket:
                 return None
 
             if opcode == self.OP_PING:
-                try:
-                    self.writer.write(
-                        self._build_frame(self.OP_PONG, payload, mask=True))
-                    await self.writer.drain()
-                except Exception:
-                    pass
+                self.writer.write(
+                    self._build_frame(self.OP_PONG, payload, mask=True))
+                await drain_relay(self.writer)
                 continue
 
             if opcode == self.OP_PONG:
@@ -341,6 +379,8 @@ class RawWebSocket:
                 self._frag.extend(payload)
                 self._fragmented = not fin
                 if not fin:
+                    if payload or continuation_due is None:
+                        continuation_due = asyncio.get_running_loop().time() + self.FRAME_TIMEOUT
                     continue
                 message = bytes(self._frag)
                 self._frag.clear()
@@ -426,8 +466,49 @@ class RawWebSocket:
             return _st_BBH4s.pack(fb, 0x80 | 126, length, mask_key) + masked
         return _st_BBQ4s.pack(fb, 0x80 | 127, length, mask_key) + masked
 
-    async def _read_frame(self) -> Tuple[int, bytes, bool]:
-        hdr = await self.reader.readexactly(2)
+    async def _read_frame(self, continuation_due=None) -> Tuple[int, bytes, bool]:
+        # Idle between complete messages is normal. Once a message starts,
+        # control frames alone cannot keep an unfinished fragment alive.
+        loop = asyncio.get_running_loop()
+        if continuation_due is None:
+            first = await self.reader.readexactly(1)
+            deadline = loop.time() + self.FRAME_TIMEOUT
+        else:
+            first = b''
+            deadline = continuation_due
+        async with asyncio.timeout_at(deadline):
+            hdr = first + await self.reader.readexactly(2 - len(first))
+            opcode, length, fin = await self._read_header(hdr)
+            if opcode >= 0x8:
+                payload = await self.reader.readexactly(length)
+                if opcode == self.OP_CLOSE:
+                    self._validate_close(payload)
+        if loop.time() >= deadline:
+            raise TimeoutError("WebSocket frame stalled")
+        if opcode < 0x8:
+            payload = await self._read_data(length, deadline)
+        return opcode, payload, fin
+
+    async def _read_data(self, length: int, deadline: float) -> bytes:
+        # A continuation header is not payload progress. Retain the deadline
+        # until bytes arrive, then renew it for each chunk of slow media.
+        loop = asyncio.get_running_loop()
+        partial = bytearray()
+        while len(partial) < length:
+            async with asyncio.timeout_at(deadline):
+                chunk = await self.reader.read(min(65536, length - len(partial)))
+            now = loop.time()
+            if now >= deadline:
+                raise TimeoutError("WebSocket frame stalled")
+            if not chunk:
+                raise asyncio.IncompleteReadError(bytes(partial), length)
+            if len(chunk) == length:
+                return chunk
+            partial.extend(chunk)
+            deadline = now + self.FRAME_TIMEOUT
+        return bytes(partial)
+
+    async def _read_header(self, hdr: bytes) -> Tuple[int, int, bool]:
         fin = bool(hdr[0] & 0x80)
         opcode = hdr[0] & 0x0F
         # No extensions were negotiated. Servers must send unmasked frames;
@@ -450,17 +531,18 @@ class RawWebSocket:
                 raise ConnectionError("Invalid WebSocket frame length")
         if length > self.MAX_MESSAGE_LEN:
             raise ConnectionError(f"WS frame too large: {length} bytes")
-        payload = await self.reader.readexactly(length)
-        if opcode == self.OP_CLOSE:
-            if len(payload) == 1:
-                raise ConnectionError("Invalid WebSocket close payload")
-            if payload:
-                code = _st_H.unpack(payload[:2])[0]
-                if not (1000 <= code <= 1014 and code not in (1004, 1005, 1006)
-                        or 3000 <= code <= 4999):
-                    raise ConnectionError("Invalid WebSocket close code")
-                try:
-                    payload[2:].decode('utf-8')
-                except UnicodeDecodeError:
-                    raise ConnectionError("Invalid WebSocket close reason") from None
-        return opcode, payload, fin
+        return opcode, length, fin
+
+    @staticmethod
+    def _validate_close(payload: bytes) -> None:
+        if len(payload) == 1:
+            raise ConnectionError("Invalid WebSocket close payload")
+        if payload:
+            code = _st_H.unpack(payload[:2])[0]
+            if not (1000 <= code <= 1014 and code not in (1004, 1005, 1006)
+                    or 3000 <= code <= 4999):
+                raise ConnectionError("Invalid WebSocket close code")
+            try:
+                payload[2:].decode('utf-8')
+            except UnicodeDecodeError:
+                raise ConnectionError("Invalid WebSocket close reason") from None

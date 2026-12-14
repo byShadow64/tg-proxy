@@ -174,16 +174,62 @@ class ServiceNetworkMonitorTest {
         val monitor = ServiceNetworkMonitor(source) { changes.add(it) }
         monitor.start()
         val callback = source.callback
-        callback.onValidationChanged(network, false)
-        callback.onValidationChanged(Any(), true)
+        val wifi = setOf(NetworkCapabilities.TRANSPORT_WIFI)
+        callback.onCapabilitiesChanged(network, wifi, validated = false, suspended = false)
+        callback.onCapabilitiesChanged(Any(), wifi, validated = true, suspended = false)
         assertTrue(changes.isEmpty())
-        repeat(5) { callback.onValidationChanged(network, true) }
+        repeat(5) { callback.onCapabilitiesChanged(network, wifi, validated = true, suspended = false) }
         assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
         callback.onLost(network)
-        callback.onValidationChanged(network, false)
-        callback.onValidationChanged(network, true)
+        callback.onCapabilitiesChanged(network, wifi, validated = false, suspended = false)
+        callback.onCapabilitiesChanged(network, wifi, validated = true, suspended = false)
         monitor.stop()
         assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
+    }
+
+    @Test fun signalRecoveryOnTheSameNetworkRefreshesRoutesOnceWithoutDroppingSockets() {
+        val cellular = setOf(NetworkCapabilities.TRANSPORT_CELLULAR)
+        for (validated in listOf(true, false)) {
+            val source = Source()
+            val network = source.network!!
+            val changes = mutableListOf<NetworkChange>()
+            ServiceNetworkMonitor(source) { changes.add(it) }.start()
+            val callback = source.callback
+            callback.onCapabilitiesChanged(network, cellular, validated, suspended = false)
+            repeat(3) { callback.onCapabilitiesChanged(network, cellular, validated, suspended = true) }
+            callback.onCapabilitiesChanged(Any(), cellular, validated, suspended = false)
+            assertTrue(changes.isEmpty())
+            repeat(3) { callback.onCapabilitiesChanged(network, cellular, validated, suspended = false) }
+            assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
+        }
+    }
+
+    @Test fun validationWhileSuspendedWaitsForSignalAndTransportChangeTakesPrecedence() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
+        val cellular = setOf(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val callback = source.callback
+        callback.onCapabilitiesChanged(network, cellular, validated = false, suspended = true)
+        callback.onCapabilitiesChanged(network, cellular, validated = true, suspended = true)
+        assertTrue(changes.isEmpty())
+        callback.onCapabilitiesChanged(network, cellular, validated = true, suspended = false)
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES), changes)
+        callback.onCapabilitiesChanged(network, cellular, validated = false, suspended = true)
+        callback.onCapabilitiesChanged(network, setOf(NetworkCapabilities.TRANSPORT_WIFI), validated = true, suspended = false)
+        assertEquals(listOf(NetworkChange.REFRESH_ROUTES, NetworkChange.RECONNECT_SESSIONS), changes)
+    }
+
+    @Test fun onePlatformCapabilitiesUpdateDoesNotAlsoRefreshAfterReconnecting() {
+        val source = Source()
+        val network = source.network!!
+        val changes = mutableListOf<NetworkChange>()
+        ServiceNetworkMonitor(source) { changes.add(it) }.start()
+        val callback = source.callback
+        callback.onCapabilitiesChanged(network, setOf(NetworkCapabilities.TRANSPORT_WIFI), validated = false, suspended = false)
+        callback.onCapabilitiesChanged(network, setOf(NetworkCapabilities.TRANSPORT_CELLULAR), validated = true, suspended = false)
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
     }
 
     @Test fun networkAccessRecoveryRetiresOldSessionsOnlyAfterAnObservedBlock() {
@@ -256,19 +302,20 @@ class ServiceNetworkMonitorTest {
         val callback = source.callback
         val vpnWifi = setOf(NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_WIFI)
         val vpnCell = setOf(NetworkCapabilities.TRANSPORT_VPN, NetworkCapabilities.TRANSPORT_CELLULAR)
-        callback.onTransportsChanged(old, vpnWifi)
-        callback.onTransportsChanged(Any(), vpnCell)
+        callback.onCapabilitiesChanged(old, vpnWifi, validated = true, suspended = false)
+        callback.onCapabilitiesChanged(Any(), vpnCell, validated = true, suspended = false)
         assertTrue(changes.isEmpty())
-        callback.onTransportsChanged(old, vpnCell)
-        callback.onTransportsChanged(old, vpnCell)
+        callback.onCapabilitiesChanged(old, vpnCell, validated = true, suspended = false)
+        callback.onCapabilitiesChanged(old, vpnCell, validated = true, suspended = false)
         assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
 
+        callback.onCapabilitiesChanged(old, vpnCell, validated = true, suspended = true)
         callback.onAvailable(current)
-        callback.onTransportsChanged(old, vpnWifi)
-        callback.onTransportsChanged(current, vpnWifi)
+        callback.onCapabilitiesChanged(old, vpnWifi, validated = true, suspended = false)
+        callback.onCapabilitiesChanged(current, vpnWifi, validated = true, suspended = false)
         assertEquals(2, changes.size)
         monitor.stop()
-        callback.onTransportsChanged(current, vpnCell)
+        callback.onCapabilitiesChanged(current, vpnCell, validated = true, suspended = false)
         assertEquals(2, changes.size)
     }
 }

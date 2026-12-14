@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from proxy._aes import Cipher, algorithms, modes
-from proxy.bridge import MsgSplitter, _SplitterBufferBudget, bridge_ws_reencrypt
+from proxy.bridge import MsgSplitter, _SplitterBufferBudget, _bridge_tcp_reencrypt, bridge_ws_reencrypt
 from proxy.network_debug import WsActivity, log_ws_flow
 from proxy.utils import (
     PROTO_ABRIDGED_INT,
@@ -237,6 +237,30 @@ class MsgSplitterTest(unittest.TestCase):
 
 
 class WsReencryptTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_tcp_write_releases_both_ends(self):
+        async def blocked():
+            await asyncio.Future()
+
+        cipher = SimpleNamespace(update=lambda data: data)
+        ctx = SimpleNamespace(clt_dec=cipher, clt_enc=cipher, tg_dec=cipher, tg_enc=cipher)
+        for mode in ('upload', 'download', 'ws_to_client'):
+            with self.subTest(mode=mode), patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .025, create=True):
+                local, remote = asyncio.StreamReader(), asyncio.StreamReader()
+                writer = Mock(wait_closed=AsyncMock(), drain=AsyncMock(side_effect=blocked))
+                upstream = Mock(wait_closed=AsyncMock(), drain=AsyncMock(side_effect=blocked))
+                if mode == 'ws_to_client':
+                    ws = SimpleNamespace(recv=AsyncMock(return_value=b'reply'), close=AsyncMock())
+                    await asyncio.wait_for(bridge_ws_reencrypt(local, writer, ws, 'test', ctx), 1)
+                    ws.close.assert_awaited_once()
+                    writer.drain.assert_awaited_once()
+                else:
+                    (local if mode == 'upload' else remote).feed_data(b'payload')
+                    await asyncio.wait_for(_bridge_tcp_reencrypt(
+                        local, writer, remote, upstream, 'test', ctx), 1)
+                    (upstream if mode == 'upload' else writer).drain.assert_awaited_once()
+                    upstream.close.assert_called_once()
+                writer.close.assert_called_once()
+
     async def test_cancelled_bridge_releases_its_partial_packet_budget(self):
         class Cipher:
             def update(self, data):

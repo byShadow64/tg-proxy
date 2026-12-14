@@ -985,6 +985,7 @@ _ctk_root: Any = None
 _ctk_root_ready = threading.Event()
 _ctk_root_lock = threading.Lock()
 _ctk_root_thread: Optional[threading.Thread] = None
+_ctk_dialog_waiters: set[threading.Event] = set()
 
 
 def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
@@ -1019,6 +1020,11 @@ def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
             with _ctk_root_lock:
                 _ctk_root = None
                 _ctk_root_thread = None
+                # Destroying Tk may discard queued callbacks and open dialogs
+                # without running their normal close handlers.
+                for done in _ctk_dialog_waiters:
+                    done.set()
+                _ctk_dialog_waiters.clear()
                 # Wake callers after a failed attempt as well. A non-None root
                 # distinguishes successful readiness from failed completion.
                 _ctk_root_ready.set()
@@ -1042,9 +1048,14 @@ def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
 
 
 def ctk_run_dialog(build_fn: Callable[[threading.Event], None]) -> None:
-    if _ctk_root is None:
-        return
+    from tkinter import TclError
+
     done = threading.Event()
+    with _ctk_root_lock:
+        root = _ctk_root
+        if root is None:
+            return
+        _ctk_dialog_waiters.add(done)
 
     def _invoke():
         try:
@@ -1053,8 +1064,18 @@ def ctk_run_dialog(build_fn: Callable[[threading.Event], None]) -> None:
             log.exception("CTk dialog failed")
             done.set()
 
-    _ctk_root.after(0, _invoke)
-    done.wait()
+    try:
+        # A cross-thread Tk call can wait for mainloop. Never hold the lock
+        # while dispatching, or shutdown cannot release the waiting callers.
+        root.after(0, _invoke)
+        del root
+        done.wait()
+    except (RuntimeError, TclError) as exc:
+        log.warning("CTk dialog scheduling failed (%s)", type(exc).__name__)
+        return
+    finally:
+        with _ctk_root_lock:
+            _ctk_dialog_waiters.discard(done)
     import gc
     gc.collect()
 

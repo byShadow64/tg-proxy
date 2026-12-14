@@ -2,6 +2,7 @@
 import threading
 import unittest
 from contextlib import ExitStack
+from tkinter import TclError
 from types import SimpleNamespace
 from unittest import mock
 
@@ -38,7 +39,8 @@ class CtkStartupTest(unittest.TestCase):
         self.entered = threading.Condition()
         self.stack = self.enterContext(ExitStack())
         for name, value in (("_ctk_root", None), ("_ctk_root_ready", threading.Event()),
-                            ("_ctk_root_lock", threading.Lock()), ("_ctk_root_thread", None)):
+                            ("_ctk_root_lock", threading.Lock()), ("_ctk_root_thread", None),
+                            ("_ctk_dialog_waiters", set())):
             self.stack.enter_context(mock.patch.object(tray, name, value, create=True))
         for name in ("install_tkinter_variable_del_guard", "apply_ctk_appearance", "install_window_icon"):
             self.stack.enter_context(mock.patch("ui.ctk_theme." + name))
@@ -239,6 +241,59 @@ class CtkStartupTest(unittest.TestCase):
         self.assertIsNone(tray._ctk_root)
         self.assertTrue(tray.ensure_ctk_thread(self.ctk))
         self.assertIsNot(tray._ctk_root, old)
+
+    def start_dialog_root(self):
+        self.release.set()
+        self.stack.enter_context(mock.patch.object(tray.threading, "Thread", side_effect=self.tracked_thread))
+        self.assertTrue(tray.ensure_ctk_thread(self.ctk))
+        return self.roots[0]
+
+    def test_mainloop_exit_releases_waiter_for_unclosed_dialog(self):
+        root = self.start_dialog_root()
+        root.after = lambda _delay, callback: callback()
+        opened, returned = threading.Event(), threading.Event()
+        dialogs = []
+
+        def build(done):
+            dialogs.append(done)
+            opened.set()
+
+        def caller():
+            tray.ctk_run_dialog(build)
+            returned.set()
+
+        waiter = _REAL_THREAD(target=caller, daemon=True)
+        self.threads.append(waiter)
+        waiter.start()
+        try:
+            self.assertTrue(opened.wait(1))
+            self.assertFalse(returned.is_set())
+            root.quit()  # No dialog close callback when the interpreter exits.
+            self.assertTrue(returned.wait(2))
+            self.assertTrue(root.destroyed.is_set())
+            self.assertFalse(tray._ctk_dialog_waiters)
+        finally:
+            for done in dialogs:
+                done.set()
+
+    def test_shutdown_between_ready_and_scheduling_does_not_abort_startup(self):
+        root = self.start_dialog_root()
+        build = mock.Mock()
+        for error in (RuntimeError("main thread is not in main loop"), TclError("application has been destroyed")):
+            with self.subTest(error=type(error).__name__):
+                root.after = mock.Mock(side_effect=error)
+                tray.ctk_run_dialog(build)
+                build.assert_not_called()
+                self.assertFalse(tray._ctk_dialog_waiters)
+
+    def test_closed_dialog_releases_waiter_while_root_stays_alive(self):
+        root = self.start_dialog_root()
+        root.after = lambda _delay, callback: callback()
+        build = mock.Mock(side_effect=lambda done: done.set())
+        tray.ctk_run_dialog(build)
+        build.assert_called_once()
+        self.assertFalse(root.destroyed.is_set())
+        self.assertFalse(tray._ctk_dialog_waiters)
 
 
 if __name__ == "__main__":

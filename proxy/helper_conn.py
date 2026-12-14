@@ -14,6 +14,7 @@ from .raw_websocket import enable_tcp_keepalive
 MAX_FRAME_SIZE = 16 * 1024 * 1024
 HANDSHAKE_TIMEOUT = 15.0
 FRAME_TIMEOUT = 120.0
+CLOSE_TIMEOUT = 5.0
 _HEADER = struct.Struct(">I")
 
 
@@ -141,8 +142,18 @@ class HelperConnection:
 
     async def close(self) -> None:
         self._closed = True
-        self.writer.close()
         try:
-            await asyncio.wait_for(self.writer.wait_closed(), timeout=5)
+            self.writer.close()
+            async with asyncio.timeout(CLOSE_TIMEOUT):
+                await self.writer.wait_closed()
+        except asyncio.CancelledError:
+            self._abort()
+            raise
+        except Exception:
+            self._abort()
+
+    def _abort(self) -> None:
+        try:
+            self.writer.transport.abort()
         except Exception:
             pass

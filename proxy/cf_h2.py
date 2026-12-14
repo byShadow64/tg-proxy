@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import httpx
 
 from .balancer import balancer
+from .raw_websocket import drain_relay
 from .route_policy import require_relay_hostname
 from .h2_transport import H2Transport
 from .stats import stats
@@ -947,7 +948,7 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
     async def write_native(data):
         try:
             writer.write(ctx.clt_enc.update(data))
-            await writer.drain()
+            await drain_relay(writer)
         except OSError as exc:
             raise _NativeDeliveryError(str(exc)) from exc
 

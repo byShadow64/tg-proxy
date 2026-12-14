@@ -230,6 +230,28 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
             upstream.close()
             await upstream.wait_closed()
 
+    async def test_helper_close_aborts_when_tls_shutdown_stalls_or_is_cancelled(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                started = asyncio.Event()
+
+                async def wait_closed():
+                    started.set()
+                    await asyncio.Future()
+
+                writer = Mock(wait_closed=wait_closed)
+                conn = HelperConnection(asyncio.StreamReader(), writer, 'route', 'localhost', 0)
+                with patch('proxy.helper_conn.CLOSE_TIMEOUT', .05, create=True):
+                    task = asyncio.create_task(conn.close())
+                    await asyncio.wait_for(started.wait(), 1)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        await asyncio.wait_for(task, 1)
+                writer.transport.abort.assert_called_once()
+
     async def test_transport_is_closed_even_after_recv_observes_eof(self):
         async def close_peer(reader, writer):
             writer.close()

@@ -204,17 +204,21 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.helper.close_clients()
         self.temp.cleanup()
 
+    async def _assert_clients_released(self):
+        # A client can receive the rejection before the server finishes TLS shutdown.
+        handlers = tuple(self.helper._tasks)
+        if handlers:
+            _, pending = await asyncio.wait(handlers, timeout=1)
+            self.assertFalse(pending, "Helper did not finish closing the client")
+        self.assertEqual({}, self.authorizer._counts)
+
     async def test_signed_lease_auth_uses_existing_v2_and_releases_on_close(self):
         did = p.device_id(self.device.public_key())
         token = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000)
         connection = await HelperConnection.connect_v2("127.0.0.1", self.port, self.pin, token, "kws2.web.telegram.org")
         self.assertEqual(1, self.authorizer._counts[did])
         await connection.close()
-        for _ in range(100):
-            if not self.authorizer._counts:
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual({}, self.authorizer._counts)
+        await self._assert_clients_released()
         self.assertEqual(1, self.relay_calls)
 
     async def test_expired_control_plane_rejects_lease_but_preserves_private_global_token(self):
@@ -234,8 +238,7 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         token = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000)
         with self.assertRaises(PermissionError):
             await HelperConnection.connect_v2("127.0.0.1", self.port, self.pin, token, "attacker.invalid")
-        await asyncio.sleep(0.01)
-        self.assertEqual({}, self.authorizer._counts)
+        await self._assert_clients_released()
         self.assertEqual(0, self.relay_calls)
 
     async def test_registered_large_frame_is_rejected_before_reading_body(self):
