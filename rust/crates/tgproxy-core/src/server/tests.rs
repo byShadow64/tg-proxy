@@ -42,6 +42,17 @@ async fn relay_write_follows_partial_progress_exactly_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn relay_timeout_covers_the_final_flush() {
+    let (writer, mut peer) = tokio::io::duplex(1);
+    let mut buffered = tokio::io::BufWriter::with_capacity(16, writer);
+    let started = tokio::time::Instant::now();
+    let error = write_relay_chunk(&mut buffered, b"data").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), RELAY_WRITE_TIMEOUT);
+    assert_eq!(peer.read_u8().await.unwrap(), b'd');
+}
+
+#[tokio::test(start_paused = true)]
 async fn relay_zero_write_stops_after_the_delivered_prefix() {
     let mut buffer = [0; 4];
     let mut output = io::Cursor::new(buffer.as_mut_slice());

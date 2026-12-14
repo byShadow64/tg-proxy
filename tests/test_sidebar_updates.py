@@ -305,7 +305,7 @@ if _NATIVE_MODE:
             with mock.patch.object(update_check, "fetch_latest_release", side_effect=URLError("offline")):
                 view.check()
                 self.until(lambda: not view.task.running)
-            self.assertEqual(view.status.cget("text"), "Could not reach GitHub. Please retry.")
+            self.assertEqual(view.status.cget("text"), "Could not check for updates.")
             self.assertFalse(view.action.winfo_ismapped())
             self.assertFalse(update_check.get_status()["has_update"])
             self.assertEqual(view.button.cget("state"), "normal")
@@ -321,7 +321,11 @@ if _NATIVE_MODE:
                 view.check()
                 self.until(lambda: not view.task.running)
             view.refresh()
-            self.assertEqual(view.status.cget("text"), "Could not reach GitHub. Please retry.")
+            self.assertEqual(view.status.cget("text"), "Could not check for updates.")
+            set_language("ru")
+            view.refresh()
+            self.assertEqual(view.status.cget("text"), "Не удалось проверить обновления.")
+            set_language("en")
             self.assertFalse(view.action.winfo_ismapped())
             self.assertEqual(view.button.cget("state"), "normal")
             self.check_release(view, __version__)
@@ -330,6 +334,7 @@ if _NATIVE_MODE:
         def test_missing_release_is_distinct_from_an_offline_github_check(self):
             _, view = self.sidebar()
             error = HTTPError(update_check.RELEASES_LATEST_API, 404, "Not Found", {}, None)
+            self.addCleanup(error.close)
             with mock.patch.object(update_check, "fetch_latest_release", side_effect=error):
                 view.check()
                 self.until(lambda: not view.task.running)
