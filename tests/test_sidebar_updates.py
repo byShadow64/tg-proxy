@@ -556,6 +556,27 @@ if _NATIVE_MODE:
             self.assertEqual(update_progress.get_progress()["phase"], "idle")
             self.assertEqual(view.status.cget("text"), t("dashboard.update_current"))
 
+        def test_progress_cleanup_is_idempotent_without_a_tk_event(self):
+            callbacks = []
+            bind = self.ctk.CTkProgressBar.bind
+
+            def capture(bar, sequence=None, command=None, add=True):
+                if sequence == "<Destroy>":
+                    callbacks.append(command)
+                return bind(bar, sequence, command, add)
+
+            self.begin_download(downloaded=2048)
+            with mock.patch.object(self.ctk.CTkProgressBar, "bind", capture):
+                window, view = self.sidebar()
+            self.assertTrue(view._animating)
+            self.assertEqual(len(callbacks), 1)
+            callbacks[0]()
+            self.assertFalse(view._animating)
+            window.destroy()
+            self.pump()
+            self.assertTrue(view.task.closed)
+            self.assertTrue(update_progress.get_progress()["active"])
+
         def test_close_stops_only_animation_and_reopen_reads_running_download(self):
             run = self.begin_download(downloaded=2048)
             window, view = self.sidebar()

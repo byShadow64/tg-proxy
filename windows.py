@@ -596,6 +596,11 @@ def _on_open_logs(icon=None, item=None) -> None:
     _on_show_dashboard(show_logs=True)
 
 
+def _release_tray_windows() -> None:
+    global _dashboard_view, _dashboard_window, _settings_window, _settings_widgets
+    _dashboard_view = _dashboard_window = _settings_window = _settings_widgets = None
+
+
 def _on_exit(icon=None, item=None) -> None:
     global _exiting
     if _exiting:
@@ -603,7 +608,7 @@ def _on_exit(icon=None, item=None) -> None:
         return
     _exiting = True
     log.info("User requested exit")
-    quit_ctk()
+    quit_ctk(_release_tray_windows)
     threading.Thread(target=lambda: (time.sleep(3), os._exit(0)), daemon=True, name="force-exit").start()
     if icon:
         icon.stop()

@@ -1,4 +1,6 @@
 """Cold-start races use real threads and a blocked synthetic CTk factory."""
+import subprocess
+import sys
 import threading
 import unittest
 from contextlib import ExitStack
@@ -9,6 +11,35 @@ from unittest import mock
 from utils import tray_common as tray
 
 _REAL_THREAD = threading.Thread
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows tray")
+class NativeTrayShutdownTest(unittest.TestCase):
+    def test_closed_windows_release_their_interpreter_on_the_ui_thread(self):
+        # A stale CTk registry entry crashes the interpreter *after* the
+        # normal shutdown path returns. Only a separate process catches it.
+        result = subprocess.run([sys.executable, "-B", "-c", """
+from utils import tray_common as tray
+import customtkinter as ctk
+
+for mode in ("light", "dark"):
+    assert tray.ensure_ctk_thread(ctk, mode)
+    thread = tray._ctk_root_thread
+    for _ in range(2):
+        def display(done):
+            window = ctk.CTkToplevel()
+            window.geometry("380x200+12000+12000")
+            ctk.CTkButton(window, text="OK").pack()
+            window.after(100, window.destroy)
+            window.bind("<Destroy>", lambda event: done.set() if event.widget is window else None, add="+")
+        tray.ctk_run_dialog(display)
+    tray.quit_ctk()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert not ctk.AppearanceModeTracker.app_list
+    assert not ctk.ScalingTracker.window_dpi_scaling_dict
+"""], capture_output=True, text=True, timeout=25)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class FakeRoot:
@@ -184,6 +215,41 @@ class CtkStartupTest(unittest.TestCase):
         with mock.patch.object(tray.threading, "Thread") as thread:
             self.assertFalse(tray.ensure_ctk_thread(None))
         thread.assert_not_called()
+
+    def test_partial_tracker_api_and_finalizers_cannot_block_shutdown(self):
+        self.ctk.AppearanceModeTracker = SimpleNamespace()
+        self.ctk.ScalingTracker = SimpleNamespace(window_widgets_dict={})
+        lock_was_free = []
+
+        def collect():
+            available = tray._ctk_root_lock.acquire(blocking=False)
+            lock_was_free.append(available)
+            if available:
+                tray._ctk_root_lock.release()
+
+        root = self.start_dialog_root()
+        with mock.patch("gc.collect", side_effect=collect):
+            root.quit()
+            self.threads[0].join(2)
+        self.assertFalse(self.threads[0].is_alive())
+        self.assertIsNone(tray._ctk_root)
+        self.assertEqual(lock_was_free, [True])
+
+    def test_cleanup_keeps_windows_of_other_interpreters(self):
+        current, other = FakeRoot(), FakeRoot()
+        current.tk, other.tk = object(), object()
+        self.ctk.AppearanceModeTracker = SimpleNamespace(app_list=[current, other], update_loop_running=True)
+        self.ctk.ScalingTracker = SimpleNamespace(
+            window_widgets_dict={current: [], other: []},
+            window_dpi_scaling_dict={current: 1.0, other: 1.25},
+            update_loop_running=True,
+        )
+        tray._forget_ctk_windows(self.ctk, current)
+        self.assertEqual(self.ctk.AppearanceModeTracker.app_list, [other])
+        self.assertTrue(self.ctk.AppearanceModeTracker.update_loop_running)
+        self.assertEqual(self.ctk.ScalingTracker.window_widgets_dict, {other: []})
+        self.assertEqual(self.ctk.ScalingTracker.window_dpi_scaling_dict, {other: 1.25})
+        self.assertTrue(self.ctk.ScalingTracker.update_loop_running)
 
     def test_thread_start_failure_allows_another_initialization_attempt(self):
         self.release.set()
