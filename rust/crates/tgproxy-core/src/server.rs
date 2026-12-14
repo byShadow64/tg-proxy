@@ -29,7 +29,7 @@ use crate::websocket::{OpenWebSocket, WebSocketKind, WebSocketRoute};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLIENTS: usize = 256;
 const MAX_CLIENTS_PER_ADDRESS: usize = 64;
 pub(crate) const COPY_BUFFER_SIZE: usize = 64 * 1024;
@@ -671,21 +671,33 @@ async fn forward(
     }
 }
 
-pub(crate) async fn write_relay_chunk(
-    destination: &mut (impl AsyncWrite + Unpin),
-    payload: &[u8],
-) -> io::Result<()> {
+async fn write_boundary<T>(
+    write: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
     let deadline = Instant::now() + RELAY_WRITE_TIMEOUT;
-    let result = timeout_at(deadline, async {
-        destination.write_all(payload).await?;
-        destination.flush().await
-    })
-    .await
-    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
+    let result = timeout_at(deadline, write)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?;
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
     result
+}
+
+/// A slow receiver can take longer than one timeout to consume a chunk.
+/// Only an actual write can start the next interval.
+pub(crate) async fn write_relay_chunk(
+    destination: &mut (impl AsyncWrite + Unpin),
+    mut payload: &[u8],
+) -> io::Result<()> {
+    while !payload.is_empty() {
+        let n = write_boundary(destination.write(payload)).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        payload = &payload[n..];
+    }
+    write_boundary(destination.flush()).await
 }
 
 #[cfg(test)]

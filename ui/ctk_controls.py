@@ -104,8 +104,8 @@ def create_config_section(
     card = glass_panel(ctk, parent, theme)
     card.pack(fill="x", pady=(0, bottom_spacer))
     inner = ctk.CTkFrame(card, fg_color="transparent")
-    inner.pack(fill="x", padx=16, pady=13)
-    create_label(ctk, inner, theme, title, size=14, secondary=False, bold=True).pack(
+    inner.pack(fill="x", padx=18, pady=14)
+    create_label(ctk, inner, theme, title, size=15, secondary=False, bold=True).pack(
         anchor="w", pady=(0, 10))
     return inner
 

@@ -74,10 +74,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -512,6 +514,7 @@ private fun HelpTopic(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppHeader() {
     val resources = LocalContext.current.resources
@@ -524,30 +527,33 @@ private fun AppHeader() {
     }
     Row(
         Modifier.fillMaxWidth().statusBarsPadding()
-            .padding(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 6.dp)
-            .glassSurface(radius = 22.dp, inset = true)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(start = 20.dp, top = 14.dp, end = 20.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Image(
             bitmap = brandLogo,
             contentDescription = null,
-            modifier = Modifier.size(40.dp).clip(CircleShape)
-                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.42f), CircleShape)
+            modifier = Modifier.size(44.dp).clip(CircleShape)
+                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.44f), CircleShape)
                 .testTag("header_brand_logo"),
         )
         Column(Modifier.weight(1f)) {
-            Text(
-                stringResource(R.string.ui_app_title),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                stringResource(R.string.ui_byline),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    stringResource(R.string.ui_app_title),
+                    modifier = Modifier.alignByBaseline(),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp,
+                )
+                Text(
+                    stringResource(R.string.ui_byline),
+                    modifier = Modifier.alignByBaseline(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             Text(
                 stringResource(R.string.ui_dev_disclaimer),
                 modifier = Modifier.testTag("dev_disclaimer"),
@@ -603,7 +609,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                 onClick = if (running) actions.onStop else actions.onStart,
                 enabled = !busy && !waitingForSsh,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("proxy_action"),
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(18.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
                 colors = if (running) ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -618,7 +624,8 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                 Spacer(Modifier.width(10.dp))
                 Text(
                     stringResource(if (busy) R.string.ui_please_wait else if (running) R.string.ui_stop else R.string.ui_start),
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
@@ -662,10 +669,16 @@ private fun TelegramConnectionCard(running: Boolean, canReconnect: Boolean, acti
             onClick = actions.onOpenTelegram,
             enabled = running,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_telegram"),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
+            ),
+            border = null,
             shape = RoundedCornerShape(14.dp),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) { Text(stringResource(R.string.ui_open_telegram)) }
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(10.dp))
         OutlinedButton(
             onClick = actions.onCopyTelegramLink,
             enabled = running,
@@ -695,6 +708,31 @@ private fun TelegramConnectionCard(running: Boolean, canReconnect: Boolean, acti
     }
 }
 
+private fun Modifier.routeArtwork(accent: Color): Modifier = drawWithCache {
+    val unit = minOf(size.width * 0.32f, size.height * 0.76f) / 210f
+    val x = size.width - 218f * unit
+    val y = size.height - 179f * unit
+    fun wing(ax: Float, ay: Float, bx: Float, by: Float) = Path().apply {
+        moveTo(x + ax * unit, y + ay * unit)
+        lineTo(x + 207 * unit, y + 8 * unit)
+        lineTo(x + bx * unit, y + by * unit)
+        close()
+    }
+    val top = wing(4f, 74f, 68f, 96f)
+    val fold = wing(68f, 96f, 75f, 158f)
+    val bottom = wing(86f, 110f, 160f, 159f)
+    val glow = Brush.radialGradient(
+        listOf(accent.copy(alpha = 0.17f), accent.copy(alpha = 0f)),
+        center = Offset(size.width, size.height), radius = size.width * 0.65f,
+    )
+    onDrawBehind {
+        drawRect(glow)
+        drawPath(top, accent, alpha = 0.20f)
+        drawPath(fold, accent, alpha = 0.07f)
+        drawPath(bottom, accent, alpha = 0.14f)
+    }
+}
+
 @Composable
 private fun StatusHero(state: TgProxyUiState) {
     val colors = MaterialTheme.colorScheme
@@ -720,18 +758,20 @@ private fun StatusHero(state: TgProxyUiState) {
                     else -> Color.Unspecified
                 },
             )
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .routeArtwork(if (state.status == ProxyStatus.ERROR) colors.error else colors.primary)
+            .padding(horizontal = 20.dp, vertical = 18.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-            Box(Modifier.size(34.dp).glassSurface(radius = 12.dp, tint = statusColor, inset = true), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
+            Box(Modifier.size(22.dp).background(statusColor.copy(alpha = 0.16f), CircleShape), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(10.dp).background(statusColor, CircleShape))
             }
             Text(
                 stringResource(titles.first),
                 style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.4).sp,
                 color = colors.onSurface,
                 modifier = Modifier.semantics { heading() },
             )
@@ -1080,7 +1120,7 @@ private fun AppCard(content: @Composable androidx.compose.foundation.layout.Colu
 private fun CardHeading(icon: AppIcon, title: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         val accent = MaterialTheme.colorScheme.primary
-        Box(Modifier.size(32.dp).glassSurface(radius = 11.dp, inset = true), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(32.dp).background(accent.copy(alpha = 0.11f), RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
             Glyph(icon, Modifier.size(18.dp), accent)
         }
         Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)

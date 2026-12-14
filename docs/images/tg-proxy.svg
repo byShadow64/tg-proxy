@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 232" width="1200" height="232" role="img" aria-labelledby="name">
+  <title id="name">TG Proxy</title>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".2">
+      <stop stop-color="#081d29"/>
+      <stop offset=".58" stop-color="#0a303b"/>
+      <stop offset="1" stop-color="#073e46"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#13b394" stop-opacity=".53"/>
+      <stop offset="1" stop-color="#038179" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile" x2=".8" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#cef9ee"/>
+    </linearGradient>
+    <linearGradient id="wing" x1=".2" y1="1" x2="1" y2="0">
+      <stop stop-color="#52e5c4"/>
+      <stop offset=".6" stop-color="#a8ffe5"/>
+      <stop offset="1" stop-color="#fcfffe"/>
+    </linearGradient>
+    <linearGradient id="fold" x1=".2" y1="1" x2=".7" y2="0">
+      <stop stop-color="#0b6980"/>
+      <stop offset=".6" stop-color="#19aeaa"/>
+      <stop offset="1" stop-color="#70eccc"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#44d5fc" stop-opacity="0"/>
+      <stop offset=".32" stop-color="#4ee5fb"/>
+      <stop offset=".82" stop-color="#51ffc7"/>
+      <stop offset="1" stop-color="#e0fff7"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="28" patternUnits="userSpaceOnUse">
+      <path d="M0 0L48 28M0 28L48 0" fill="none" stroke="#88fff0" stroke-opacity=".065"/>
+      <circle cx="24" cy="14" r="1.2" fill="#8afff4" opacity=".27"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset=".35"/>
+      <stop offset=".68" stop-color="#fff"/>
+    </linearGradient>
+    <mask id="east"><rect width="1200" height="232" fill="url(#fade)"/></mask>
+    <filter id="glow" x="-60%" y="-100%" width="220%" height="300%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <g id="node">
+      <path d="M-23 0L0 13 23 0V8L0 21 -23 8Z" fill="#0b4855" stroke="#42cabd"/>
+      <path d="M0 13L23 0V8L0 21Z" fill="#062632"/>
+      <path d="M-23 0L0 -13 23 0 0 13Z" fill="#127976" stroke="#9affeb" stroke-width="1.6"/>
+      <ellipse rx="10" ry="5.8" fill="#3affa5" filter="url(#glow)"/>
+      <ellipse rx="8" ry="4.6" fill="#dbfff6"/>
+    </g>
+    <path id="path" d="M446 217L648 99Q660 92 672 99L792 169Q804 176 816 169L957 87"/>
+  </defs>
+
+  <rect width="1200" height="232" fill="url(#sky)"/>
+  <ellipse cx="985" cy="98" rx="395" ry="221" fill="url(#light)"/>
+  <g mask="url(#east)">
+    <rect width="1200" height="232" fill="url(#grid)"/>
+    <g stroke="#70e6de" stroke-width="1.5" opacity=".32" fill="none" stroke-linejoin="round">
+      <path d="M400 64L552 154 744 42 840 98 1056 -28M552 154V184L672 254"/>
+      <path d="M456 210L528 252M480 0L576 56 744 -42M624 28L744 98 840 42 768 0"/>
+      <path d="M624 252L744 182 888 266M864 252L960 196 1056 252M1104 0L1200 56 1104 112 1224 182"/>
+      <path d="M984 238L1152 140 1224 182M1056 252L1224 154M1176 14L1224 42"/>
+    </g>
+    <g fill="#72e4de" opacity=".64">
+      <circle cx="552" cy="154" r="3"/><circle cx="744" cy="42" r="3"/>
+      <circle cx="840" cy="98" r="3"/><circle cx="576" cy="56" r="3"/>
+      <circle cx="744" cy="182" r="3"/><circle cx="960" cy="196" r="3"/>
+      <circle cx="1152" cy="140" r="3"/><circle cx="1104" cy="112" r="3"/>
+    </g>
+  </g>
+
+  <g fill="none" stroke="url(#trail)">
+    <use xlink:href="#path" stroke-width="9" filter="url(#glow)" opacity=".7"/>
+    <use xlink:href="#path" stroke-width="3.5"/>
+  </g>
+  <use xlink:href="#node" x="660" y="95"/>
+  <use xlink:href="#node" x="804" y="173"/>
+  <path d="M536 164L564 148M709 121L718 126M728 132L746 142M856 146L883 130" stroke="#fff" stroke-width="4" stroke-linecap="round"/>
+
+  <g transform="translate(900 28)">
+    <path d="M15 103L203 42 159 174 87 125 64 145 58 110Z" fill="#002637" opacity=".65" filter="url(#glow)"/>
+    <path d="M4 74L211 8 68 96Z" fill="url(#tile)"/>
+    <path d="M68 96L211 8 86 110 75 158Z" fill="url(#fold)"/>
+    <path d="M75 158L86 110 119 130Z" fill="#38cca9"/>
+    <path d="M86 110L211 8 160 159Z" fill="url(#wing)"/>
+    <path d="M86 110L211 8 4 74" stroke="#f4fffe" stroke-width="1.5" fill="none"/>
+  </g>
+
+  <rect x="68" y="71" width="90" height="90" rx="25" fill="url(#tile)"/>
+  <g transform="translate(77 80) scale(3)" fill="#00816d">
+    <path d="M5 18V7H12V17H19V6" fill="none" stroke="#00816d" stroke-width="2.5" stroke-linejoin="round"/>
+    <circle cx="5" cy="18" r="2.7"/>
+    <circle cx="19" cy="6" r="2.7"/>
+  </g>
+  <text x="185" y="141" fill="#f3fffd" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="76" font-weight="700" letter-spacing="-2">TG Proxy</text>
+</svg>

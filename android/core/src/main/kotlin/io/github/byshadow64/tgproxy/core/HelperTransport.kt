@@ -16,10 +16,10 @@ internal class HelperTransport private constructor(private val socket: Socket, p
 
     override fun send(bytes: ByteArray) = synchronized(sendLock) {
         if (bytes.size > MAX_FRAME_BYTES) throw ProtocolException()
-        io.operation("helper-write", WRITE_TIMEOUT_MS) {
-            output.write(byteArrayOf((bytes.size ushr 24).toByte(), (bytes.size ushr 16).toByte(), (bytes.size ushr 8).toByte(), bytes.size.toByte()))
-            output.write(bytes); output.flush()
-        }
+        val header = byteArrayOf(
+            (bytes.size ushr 24).toByte(), (bytes.size ushr 16).toByte(), (bytes.size ushr 8).toByte(), bytes.size.toByte(),
+        )
+        io.sendFrame(output, header, bytes)
     }
 
     override fun receive(): ByteArray? = try {

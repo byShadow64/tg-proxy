@@ -1,6 +1,8 @@
 """Exercise tray lifecycle on isolated workers and real loopback listeners."""
 import asyncio
+import errno
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -105,6 +107,69 @@ class ProxyLifecycleTest(unittest.TestCase):
             self.assertEqual(ports[-1], port)
             self.assertTrue(tray_common.stop_proxy())
         self.error.assert_not_called()
+
+    def test_stopping_python_listener_cannot_acknowledge_an_update(self):
+        request = threading.Event()
+        stop = asyncio.Event()
+        server = Mock()
+        server.is_serving.return_value = True
+        with patch.object(tray_common, "_proxy_thread", threading.current_thread()), \
+                patch.object(tray_common, "_rust_engine", None), \
+                patch.object(tray_common, "_proxy_stop_requested", request), \
+                patch.object(tray_common, "_async_stop", (None, stop)), \
+                patch.object(tg_ws_proxy, "_server_instance", server), \
+                patch.object(tg_ws_proxy, "_server_stop_event", stop):
+            self.assertTrue(tray_common.proxy_listener_ready())
+            request.set()
+            self.assertFalse(tray_common.proxy_listener_ready())
+            request.clear()
+            stop.set()
+            self.assertFalse(tray_common.proxy_listener_ready())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows error dialogs")
+    def test_open_error_dialog_does_not_keep_failed_workers_running(self):
+        from ui.i18n import t
+
+        for native in (False, True):
+            with self.subTest(native=native):
+                opened, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+                def dialog(message):
+                    opened.set()
+                    release.wait(5)
+                    closed.set()
+
+                failure = OSError(errno.EADDRINUSE, "port busy")
+                report = Mock(side_effect=dialog)
+                engine = Mock()
+                engine.run.side_effect = failure
+                with patch.object(tray_common, "_run", AsyncMock(side_effect=failure)), \
+                        patch("utils.windows_engine.bundled_engine", return_value="engine" if native else None), \
+                        patch("utils.windows_engine.compatible_configuration", return_value={}), \
+                        patch("utils.windows_engine.WindowsEngine", return_value=engine):
+                    try:
+                        self.assertTrue(tray_common.start_proxy(self.config, report))
+                        self.assertTrue(opened.wait(1))
+                        self.workers[-1].join(timeout=1)
+                        self.assertFalse(tray_common.proxy_running())
+                        self.assertIsNone(tray_common._async_stop)
+                        self.assertFalse(closed.is_set())
+                        report.assert_called_once_with(t("diagnostics.port_busy"))
+                    finally:
+                        release.set()
+                        self.assertTrue(closed.wait(1))
+                        self.assertTrue(tray_common.stop_proxy())
+
+    def test_native_process_failure_reports_offline_without_exposing_exception(self):
+        from ui.i18n import t
+
+        engine = Mock()
+        engine.run.side_effect = RuntimeError("native process exited")
+        notified = threading.Event()
+        report = Mock(side_effect=lambda message: notified.set())
+        tray_common._run_windows_engine(engine, report, threading.Event())
+        self.assertTrue(notified.wait(1))
+        report.assert_called_once_with(t("dashboard.offline"))
 
     def test_stop_during_event_loop_startup_is_remembered(self):
         entered, release = threading.Event(), threading.Event()

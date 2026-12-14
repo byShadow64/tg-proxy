@@ -9,9 +9,10 @@ import struct
 import time
 from typing import Optional
 
-from .raw_websocket import enable_tcp_keepalive
+from .raw_websocket import drain_relay, enable_tcp_keepalive
 
 MAX_FRAME_SIZE = 16 * 1024 * 1024
+WRITE_CHUNK = 64 * 1024
 HANDSHAKE_TIMEOUT = 15.0
 FRAME_TIMEOUT = 120.0
 CLOSE_TIMEOUT = 5.0
@@ -39,6 +40,7 @@ class HelperConnection:
         self.host = host
         self.port = port
         self._closed = False
+        self._send_lock = asyncio.Lock()
         self.last_pong = time.monotonic()
         enable_tcp_keepalive(writer)
 
@@ -88,7 +90,7 @@ class HelperConnection:
             raise
         return conn
 
-    async def _write_frame(self, data: bytes, timeout: float = FRAME_TIMEOUT) -> None:
+    async def _write_frame(self, data: bytes, timeout: float) -> None:
         if len(data) > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
         self.writer.write(_HEADER.pack(len(data)) + data)
@@ -115,9 +117,24 @@ class HelperConnection:
         return await asyncio.wait_for(self.reader.readexactly(size), timeout=timeout)
 
     async def send(self, data: bytes) -> None:
-        if self._closed:
-            raise ConnectionError("Helper connection closed")
-        await self._write_frame(data)
+        if len(data) > MAX_FRAME_SIZE:
+            raise ValueError("Helper frame exceeds 16 MiB")
+        # A large payload is still one frame. Do not queue it all in TLS or
+        # let another sender insert a header between its writes.
+        async with self._send_lock:
+            if self._closed:
+                raise ConnectionError("Helper connection closed")
+            try:
+                self.writer.write(_HEADER.pack(len(data)) + data[:WRITE_CHUNK])
+                await drain_relay(self.writer, FRAME_TIMEOUT)
+                for offset in range(WRITE_CHUNK, len(data), WRITE_CHUNK):
+                    self.writer.write(data[offset:offset + WRITE_CHUNK])
+                    await drain_relay(self.writer, FRAME_TIMEOUT)
+            except BaseException:
+                # The peer may be waiting for the remainder of this frame.
+                self._closed = True
+                self._abort()
+                raise
 
     async def send_batch(self, parts: list) -> None:
         for part in parts:

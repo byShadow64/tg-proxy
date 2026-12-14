@@ -29,11 +29,13 @@ def _pending_bytes(writer):
     return size if type(size) is int and size >= 0 else None
 
 
-async def drain_relay(writer):
+async def drain_relay(writer, timeout=None):
     """Keep a single drain pending while the transport's queue shrinks."""
+    if timeout is None:
+        timeout = RELAY_WRITE_TIMEOUT
     pending = _pending_bytes(writer)
     if not pending:
-        async with asyncio.timeout(RELAY_WRITE_TIMEOUT):
+        async with asyncio.timeout(timeout):
             await writer.drain()
         return
 
@@ -46,11 +48,11 @@ async def drain_relay(writer):
                 deadline.reschedule(loop.time())
                 return
             pending = current
-            timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+            timer = loop.call_later(timeout, check_progress)
 
         # drain() can wait for the low watermark even during a healthy transfer.
         # Sample only if the write is still blocked after a full timeout period.
-        timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+        timer = loop.call_later(timeout, check_progress)
         try:
             await writer.drain()
         finally:

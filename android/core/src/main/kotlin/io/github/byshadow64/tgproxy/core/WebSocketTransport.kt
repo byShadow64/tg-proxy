@@ -84,16 +84,7 @@ internal class WebSocketTransport private constructor(
             else -> { header.write(0xff); repeat(4) { header.write(0) }; for (shift in 24 downTo 0 step 8) header.write(bytes.size ushr shift) }
         }
         header.write(mask)
-        io.operation("ws-write", WRITE_TIMEOUT_MS) {
-            output.write(header.toByteArray())
-            var offset = 0
-            while (offset < bytes.size) {
-                val count = minOf(STREAM_CHUNK_BYTES, bytes.size - offset)
-                val masked = ByteArray(count) { (bytes[offset + it].toInt() xor mask[(offset + it) and 3].toInt()).toByte() }
-                output.write(masked); offset += count
-            }
-            output.flush()
-        }
+        io.sendFrame(output, header.toByteArray(), bytes, mask)
     }
 
     private fun receivedPayload(bytes: ByteArray) {

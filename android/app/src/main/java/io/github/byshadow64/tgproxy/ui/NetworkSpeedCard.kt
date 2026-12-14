@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -64,7 +63,7 @@ internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier)
             }
             BoxWithConstraints {
                 val send: @Composable (Modifier) -> Unit = {
-                    SpeedPanel(it, true, upload, metrics.bytesSent, peak, lerp(colors.secondary, colors.primary, 0.35f))
+                    SpeedPanel(it, true, upload, metrics.bytesSent, peak, colors.secondary)
                 }
                 val receive: @Composable (Modifier) -> Unit = {
                     SpeedPanel(it, false, download, metrics.bytesReceived, peak, colors.primary)

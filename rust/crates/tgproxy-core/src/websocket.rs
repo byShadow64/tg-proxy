@@ -14,7 +14,9 @@ use futures_util::{
     stream::{FuturesUnordered, SplitSink, SplitStream},
 };
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
@@ -42,7 +44,9 @@ use crate::DataCenter;
 use crate::dns::Resolver;
 use crate::obfuscated::{Cipher, INIT_LEN};
 use crate::packets::Packets;
-use crate::server::{COPY_BUFFER_SIZE, ProxyStats};
+use crate::server::{
+    COPY_BUFFER_SIZE, ProxyStats, RELAY_WRITE_TIMEOUT as WRITE_TIMEOUT, write_relay_chunk,
+};
 
 mod android;
 mod media;
@@ -61,7 +65,6 @@ const MAX_ROUTE_ATTEMPTS: usize = 4;
 const MAX_DNS_ADDRESSES: usize = 8;
 const INITIAL_RESPONSE_BUDGET: Duration = Duration::from_secs(20);
 const QUICK_ACK_BYTES: usize = 4;
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -700,15 +703,6 @@ async fn first_reply_deadline(
     pending().await
 }
 
-async fn write_boundary<T>(write: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-    let deadline = Instant::now() + WRITE_TIMEOUT;
-    let result = timeout_at(deadline, write).await.map_err(timed_out)?;
-    if Instant::now() >= deadline {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    result
-}
-
 // Keep polling the same send: restarting a partly written WebSocket frame would
 // duplicate bytes. Only successful writes to the transport extend its budget.
 async fn send_frame(
@@ -731,15 +725,23 @@ async fn send_frame(
     }
 }
 
-async fn deliver(writer: &mut (impl AsyncWrite + Unpin), mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        let n = write_boundary(writer.write(bytes)).await?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
+async fn send_request(
+    send: impl Future<Output = io::Result<()>>,
+    reply: &watch::Sender<FirstReply>,
+    first_reply_window: Duration,
+) -> io::Result<()> {
+    // The write has its own progress deadline. The server cannot reply to
+    // an incomplete request. Never reset a pending or already confirmed reply.
+    send.await?;
+    reply.send_if_modified(|phase| {
+        if *phase == FirstReply::WaitingForRequest {
+            *phase = FirstReply::WaitingForReply(Instant::now() + first_reply_window);
+            true
+        } else {
+            false
         }
-        bytes = &bytes[n..];
-    }
-    write_boundary(writer.flush()).await
+    });
+    Ok(())
 }
 
 async fn peer_liveness<F: Future<Output = io::Result<()>>>(
@@ -917,20 +919,11 @@ async fn transfer(
                 for mut packet in packets.push(payload) {
                     relay_write.apply_keystream(&mut packet);
                     if android && packets.started_forwarding() {
-                        reply.send_if_modified(|phase| {
-                            if *phase == FirstReply::WaitingForRequest {
-                                *phase = FirstReply::WaitingForReply(
-                                    Instant::now() + first_reply_window,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                        send_request(write_binary(packet), &reply, first_reply_window).await
+                    } else {
+                        write_binary(packet).await
                     }
-                    write_binary(packet)
-                        .await
-                        .map_err(TransferError::Upstream)?;
+                    .map_err(TransferError::Upstream)?;
                 }
             }
         };
@@ -972,10 +965,14 @@ async fn transfer(
                         },
                         false,
                     ),
+                    // Android handles control frames here. On desktop
+                    // Tungstenite handles Ping internally.
                     Receive::Ping(data) => {
-                        write_boundary(async { to_relay.lock().await.control(10, data).await })
-                            .await
-                            .map_err(TransferError::Upstream)?;
+                        send_frame(&progress, async {
+                            to_relay.lock().await.control(10, data).await
+                        })
+                        .await
+                        .map_err(TransferError::Upstream)?;
                         continue;
                     }
                     Receive::Close(data) => {
@@ -1055,7 +1052,7 @@ async fn transfer(
                     };
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
-                    deliver(&mut client_destination, payload)
+                    write_relay_chunk(&mut client_destination, payload)
                         .await
                         .map_err(TransferError::Client)?;
                     stats.add_download(payload.len());
@@ -1080,7 +1077,10 @@ async fn transfer(
                 return pending().await;
             }
             peer_liveness(received, || {
-                write_boundary(async { to_relay.lock().await.control(9, Vec::new()).await })
+                // A Ping can queue behind a large frame on the same writer.
+                send_frame(&progress, async {
+                    to_relay.lock().await.control(9, Vec::new()).await
+                })
             })
             .await
         };

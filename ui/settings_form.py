@@ -125,8 +125,8 @@ def install_tray_config_form(
         rail, values=[t(f"settings.tab.{key}") for key in tab_keys],
         command=select_page, height=40, corner_radius=13, border_width=4,
         font=(theme.ui_font_family, 12, "bold"),
-        fg_color=theme.field_bg, selected_color=theme.glass_glow,
-        selected_hover_color=theme.accent_soft,
+        fg_color=theme.field_bg, selected_color=theme.accent_soft,
+        selected_hover_color=theme.glass_glow,
         unselected_color=theme.field_bg,
         unselected_hover_color=theme.surface_alt,
         text_color=theme.text_primary, text_color_disabled=theme.text_secondary,
@@ -232,7 +232,8 @@ def _create_header(ctk, frame, theme):
     ).pack()
     title_block = ctk.CTkFrame(header, fg_color="transparent")
     title_block.pack(side="left", fill="x", expand=True)
-    create_label(ctk, title_block, theme, "TG Proxy", size=11).pack(anchor="w")
+    create_label(ctk, title_block, theme, "TG Proxy", size=12, bold=True,
+                 text_color=theme.accent, height=20).pack(anchor="w")
     ctk.CTkLabel(
         title_block, text=t("settings.title"),
         font=(theme.ui_font_family, 23, "bold"),
@@ -242,7 +243,7 @@ def _create_header(ctk, frame, theme):
     version_plate.pack(side="right", padx=(8, 0))
     ctk.CTkLabel(
         version_plate, text=f"v{__version__}",
-        font=(theme.mono_font_family, 11),
+        font=(theme.mono_font_family, 12),
         text_color=theme.text_secondary, anchor="e",
     ).pack(padx=8)
     subtitle = create_label(

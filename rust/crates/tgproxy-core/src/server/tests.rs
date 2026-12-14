@@ -23,6 +23,101 @@ fn failed_websocket_init_counts_once_and_cannot_fall_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn background_idle_preserves_cipher_state_and_stop_cancels_a_blocked_write() {
+    let (init, mut client_cipher, _) = client_init(&SECRET, 2);
+    let hello = obfuscated::inspect(&init, &SECRET, false).unwrap();
+    let relay = hello.relay_init().unwrap();
+    let [decode, encode, _, _] = hello.ciphers(&SECRET, &relay);
+    let (mut peer_cipher, _) = relay_peer(&relay);
+    let (mut client, source) = tokio::io::duplex(32);
+    let (destination, mut peer) = tokio::io::duplex(4);
+    let count = Arc::new(AtomicU64::new(0));
+    let observed = count.clone();
+    let mut sessions = tokio::task::JoinSet::new();
+    sessions.spawn(async move { forward(source, destination, decode, encode, &count).await });
+
+    for mut bytes in [*b"ping", *b"back"] {
+        let expected = bytes;
+        client_cipher.apply_keystream(&mut bytes);
+        client.write_all(&bytes).await.unwrap();
+        peer.read_exact(&mut bytes).await.unwrap();
+        peer_cipher.apply_keystream(&mut bytes);
+        assert_eq!(bytes, expected);
+        tokio::time::advance(RELAY_WRITE_TIMEOUT * 20).await;
+    }
+
+    let mut pending = *b"12345678";
+    client_cipher.apply_keystream(&mut pending);
+    client.write_all(&pending).await.unwrap();
+    let mut first = [peer.read_u8().await.unwrap()];
+    peer_cipher.apply_keystream(&mut first);
+    assert_eq!(first, *b"1");
+    let started = Instant::now();
+    sessions.shutdown().await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(observed.load(Relaxed), 8);
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_write_follows_partial_progress_exactly_once() {
+    let (mut writer, mut peer) = tokio::io::duplex(4);
+    let payload = *b"1234abcd5678efgh";
+    let (result, delivered) = tokio::join!(write_relay_chunk(&mut writer, &payload), async {
+        let mut bytes = [0; 16];
+        for chunk in bytes.chunks_mut(4) {
+            tokio::time::sleep(RELAY_WRITE_TIMEOUT / 2).await;
+            timeout(RELAY_WRITE_TIMEOUT, peer.read_exact(chunk))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        bytes
+    });
+    result.unwrap();
+    assert_eq!(delivered, payload);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_timeout_covers_the_final_flush() {
+    let (writer, mut peer) = tokio::io::duplex(1);
+    let mut buffered = tokio::io::BufWriter::with_capacity(16, writer);
+    let started = tokio::time::Instant::now();
+    let error = write_relay_chunk(&mut buffered, b"data").await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), RELAY_WRITE_TIMEOUT);
+    assert_eq!(peer.read_u8().await.unwrap(), b'd');
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_zero_write_stops_after_the_delivered_prefix() {
+    let mut buffer = [0; 4];
+    let mut output = io::Cursor::new(buffer.as_mut_slice());
+    let started = tokio::time::Instant::now();
+    let error = write_relay_chunk(&mut output, b"sentpending")
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(&buffer, b"sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_write_times_out_from_last_partial_write() {
+    let (mut writer, mut peer) = tokio::io::duplex(4);
+    let started = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(write_relay_chunk(&mut writer, &[7; 16]), async {
+        tokio::time::sleep(RELAY_WRITE_TIMEOUT / 2).await;
+        peer.read_exact(&mut [0; 4]).await.unwrap();
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        started.elapsed(),
+        RELAY_WRITE_TIMEOUT + RELAY_WRITE_TIMEOUT / 2
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn relay_write_releases_when_a_peer_stops_reading() {
     let (mut writer, _slow_peer) = tokio::io::duplex(1);
     let started = tokio::time::Instant::now();

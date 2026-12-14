@@ -63,7 +63,7 @@ class SidebarUpdates:
             font=(theme.mono_font_family, 9), text_color=theme.text_secondary,
         )
         self.progress_details.pack(fill="x", pady=(6, 0))
-        self.progress_bar.bind("<Destroy>", lambda event: self._stop_animation(), add="+")
+        self.progress_bar.bind("<Destroy>", self._stop_animation, add="+")
         self.action = ctk.CTkButton(
             self.frame, text="", height=34, width=142, corner_radius=8,
             fg_color=theme.accent, hover_color=theme.accent_hover,
@@ -187,7 +187,7 @@ class SidebarUpdates:
                 self._animating = True
                 self.progress_bar.start()
 
-    def _stop_animation(self):
+    def _stop_animation(self, _event=None):
         if self._animating:
             try:
                 self.progress_bar.stop()

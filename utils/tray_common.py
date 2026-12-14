@@ -577,6 +577,24 @@ _proxy_diagnostics_state = (0, None)
 PROXY_STOP_TIMEOUT = 5.0
 
 
+def _report_proxy_failure(exc: Exception, on_error: Callable[[str], None]) -> None:
+    from ui.i18n import t
+
+    message, diagnose = diagnose_listen_error(exc)
+
+    def report():
+        on_error(message or t("dashboard.offline"))
+        if diagnose:
+            diagnose()
+
+    # A modal Windows dialog must not keep the failed worker alive or
+    # prevent its event loop from closing while the user is away.
+    if sys.platform == "win32":
+        threading.Thread(target=report, name="proxy-error", daemon=True).start()
+    else:
+        report()
+
+
 def _run_proxy_thread(show_error: Callable[[str], None],
                       stop_requested: Optional[threading.Event] = None,
                       client_owner: Optional[Callable] = None) -> None:
@@ -593,12 +611,9 @@ def _run_proxy_thread(show_error: Callable[[str], None],
             options = {"client_owner": client_owner} if client_owner is not None else {}
             loop.run_until_complete(_run(stop_event=stop_ev, **options))
     except Exception as exc:
-        log.error("Proxy thread crashed: %s", repr(exc))
-        msg, diagnose_called = diagnose_listen_error(exc)
-        if msg:
-            show_error(msg)
-        if diagnose_called:
-            diagnose_called()
+        if stop_requested is None or not stop_requested.is_set():
+            log.error("Proxy thread crashed (%s)", type(exc).__name__)
+            _report_proxy_failure(exc, show_error)
     finally:
         pending = [
             task for task in asyncio.all_tasks(loop)
@@ -617,17 +632,12 @@ def _run_proxy_thread(show_error: Callable[[str], None],
 
 
 def _run_windows_engine(engine, on_error, stop_requested):
-    from ui.i18n import t
-
     try:
         engine.run(stop_requested)
     except Exception as exc:
         if not stop_requested.is_set():
             log.error("Rust proxy stopped unexpectedly (%s)", type(exc).__name__)
-            message, diagnose = diagnose_listen_error(exc)
-            on_error(message or t("dashboard.offline"))
-            if diagnose:
-                diagnose()
+            _report_proxy_failure(exc, on_error)
 
 
 def apply_proxy_config(cfg: dict) -> bool:
@@ -841,10 +851,11 @@ def proxy_listener_ready() -> bool:
     from proxy import tg_ws_proxy
     control = _async_stop
     server = tg_ws_proxy._server_instance
-    if not proxy_running() or control is None or tg_ws_proxy._server_stop_event is not control[1] or server is None:
+    if (not proxy_running() or control is None or tg_ws_proxy._server_stop_event is not control[1]
+            or server is None or stop_requested is None):
         return False
     try:
-        return server.is_serving()
+        return server.is_serving() and not control[1].is_set() and not stop_requested.is_set()
     except (RuntimeError, OSError):
         return False
 
@@ -988,6 +999,27 @@ _ctk_root_thread: Optional[threading.Thread] = None
 _ctk_dialog_waiters: set[threading.Event] = set()
 
 
+def _forget_ctk_windows(ctk, root) -> None:
+    # CTk 5 retains destroyed windows in its process-wide appearance and
+    # DPI trackers. Never release a different Tcl interpreter's windows.
+    appearance = getattr(ctk, "AppearanceModeTracker", None)
+    apps = getattr(appearance, "app_list", None)
+    if isinstance(apps, list) and root in apps:
+        apps.remove(root)
+        if not apps and hasattr(appearance, "update_loop_running"):
+            appearance.update_loop_running = False
+    scaling = getattr(ctk, "ScalingTracker", None)
+    windows = getattr(scaling, "window_widgets_dict", None)
+    interpreter = getattr(root, "tk", None)
+    for registry in (windows, getattr(scaling, "window_dpi_scaling_dict", None)):
+        if isinstance(registry, dict) and interpreter is not None:
+            for window in list(registry):
+                if getattr(window, "tk", None) is interpreter:
+                    registry.pop(window, None)
+    if isinstance(windows, dict) and not windows and hasattr(scaling, "update_loop_running"):
+        scaling.update_loop_running = False
+
+
 def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
     global _ctk_root, _ctk_root_thread
     if ctk is None:
@@ -1019,6 +1051,17 @@ def ensure_ctk_thread(ctk: Any, mode: str = "auto") -> bool:
                     pass
             with _ctk_root_lock:
                 _ctk_root = None
+            # Keep the worker registered, but never run finalizers under the
+            # root lock. Tcl must be collected here on its creator thread.
+            if root is not None:
+                import gc
+                try:
+                    _forget_ctk_windows(ctk, root)
+                except Exception as exc:
+                    log.warning("CTk tracker cleanup failed (%s)", type(exc).__name__)
+                root = None
+                gc.collect()
+            with _ctk_root_lock:
                 _ctk_root_thread = None
                 # Destroying Tk may discard queued callbacks and open dialogs
                 # without running their normal close handlers.
@@ -1076,16 +1119,25 @@ def ctk_run_dialog(build_fn: Callable[[threading.Event], None]) -> None:
     finally:
         with _ctk_root_lock:
             _ctk_dialog_waiters.discard(done)
-    import gc
-    gc.collect()
 
 
-def quit_ctk() -> None:
+def quit_ctk(before_quit=None) -> None:
+    thread = _ctk_root_thread
+
+    def finish():
+        try:
+            if before_quit is not None:
+                before_quit()
+        finally:
+            _ctk_root.quit()
+
     if _ctk_root is not None:
         try:
-            _ctk_root.after(0, _ctk_root.quit)
+            _ctk_root.after(0, finish)
         except Exception:
             pass
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=2)
 
 
 # common bootstrap
