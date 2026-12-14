@@ -191,6 +191,59 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
 }
 
 #[tokio::test]
+async fn stalled_media_client_releases_the_websocket_in_both_modes() {
+    for key in [None, Some(DataCenter { media: true, ..KEY })] {
+        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let route = WebSocketRoute::with_roots(roots);
+        let routes = [active];
+        let opened = route
+            .open(key, &routes, &[0x5a; INIT_LEN])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut upstream = accepted.await.unwrap().unwrap();
+        assert_eq!(
+            upstream.next().await.unwrap().unwrap().into_data(),
+            [0x5a; INIT_LEN].as_slice()
+        );
+        let (mut client, mut relay) = tokio::io::duplex(1);
+        let stats = ProxyStats::default();
+        let transfer = route.relay(
+            key,
+            opened,
+            &mut relay,
+            [cipher(), cipher(), cipher(), cipher()],
+            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+            &stats,
+        );
+        tokio::pin!(transfer);
+        upstream
+            .send(Message::Binary(vec![9; 32].into()))
+            .await
+            .unwrap();
+        // Keep the client connected but stop consuming data after one byte.
+        tokio::select! {
+            result = &mut transfer => panic!("relay ended before delivery: {result:?}"),
+            first = timeout(Duration::from_secs(3), client.read_u8()) => {
+                assert_eq!(first.unwrap().unwrap(), 9);
+            }
+        }
+        tokio::time::pause();
+        let error = timeout(
+            WRITE_TIMEOUT + CLOSE_TIMEOUT + Duration::from_secs(1),
+            transfer,
+        )
+        .await
+        .expect("stalled client retained the WebSocket")
+        .unwrap_err();
+        tokio::time::resume();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(route.candidates(key, &routes), vec![&routes[0]]);
+        assert_eq!(stats.snapshot().upstream_failures, 0);
+    }
+}
+
+#[tokio::test]
 async fn client_eof_after_request_preserves_route_and_failure_counter() {
     timeout(Duration::from_secs(5), async {
         let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
@@ -767,13 +820,60 @@ async fn idle_is_unlimited_but_incomplete_frames_and_writes_have_deadlines() {
     let (mut wire, _stalled) = tokio::io::duplex(16);
     let started = Instant::now();
     assert_eq!(
-        write_boundary(true, wire.write_all(&[0; 32]))
+        write_boundary(wire.write_all(&[0; 32]))
             .await
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
     );
     assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_fragmented_message_cannot_be_kept_open_by_control_frames() {
+    let (mut wire, read) = tokio::io::duplex(16);
+    let mut reader = android::Frames::new(read, 128);
+    let mut data = [0; 8];
+    wire.write_all(&[0x02, 5, 1, 2, 3, 4, 5]).await.unwrap();
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(5)
+    ));
+    let started = Instant::now();
+    advance(Duration::from_secs(90)).await;
+    wire.write_all(&[0x89, 0, 0x00, 0]).await.unwrap();
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Ping(_)
+    ));
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(0)
+    ));
+    let Err(error) = timeout(Duration::from_secs(121), reader.next(&mut data))
+        .await
+        .expect("missing continuation held the session open")
+    else {
+        panic!("received an unexpected continuation");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(started.elapsed(), Duration::from_secs(120));
+}
+
+#[tokio::test(start_paused = true)]
+async fn payload_progress_renews_continuation_deadline_and_completion_clears_it() {
+    let (mut wire, read) = tokio::io::duplex(16);
+    let mut reader = android::Frames::new(read, 3);
+    for (seconds, first, byte) in [(0, 0x02, 1), (100, 0, 2), (100, 0x80, 3), (300, 0x82, 4)] {
+        advance(Duration::from_secs(seconds)).await;
+        wire.write_all(&[first, 1, byte]).await.unwrap();
+        let mut data = [0];
+        assert!(matches!(
+            reader.next(&mut data).await.unwrap(),
+            android::Frame::Data(1)
+        ));
+        assert_eq!(data, [byte]);
+    }
 }
 
 #[tokio::test]

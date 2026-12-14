@@ -700,20 +700,13 @@ async fn first_reply_deadline(
     pending().await
 }
 
-async fn write_boundary(
-    enabled: bool,
-    write: impl Future<Output = io::Result<()>>,
-) -> io::Result<()> {
-    if enabled {
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let result = timeout_at(deadline, write).await.map_err(timed_out)?;
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        result
-    } else {
-        write.await
+async fn write_boundary(write: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let result = timeout_at(deadline, write).await.map_err(timed_out)?;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
     }
+    result
 }
 
 async fn peer_liveness<F: Future<Output = io::Result<()>>>(
@@ -857,10 +850,7 @@ async fn transfer(
         let to_relay = tokio::sync::Mutex::new(to_relay);
         let write_binary = |packet: Vec<u8>| async {
             let written = packet.len();
-            write_boundary(android, async {
-                to_relay.lock().await.binary(packet).await
-            })
-            .await?;
+            write_boundary(async { to_relay.lock().await.binary(packet).await }).await?;
             stats.add_upload(written);
             Ok::<_, io::Error>(())
         };
@@ -946,11 +936,9 @@ async fn transfer(
                         false,
                     ),
                     Receive::Ping(data) => {
-                        write_boundary(true, async {
-                            to_relay.lock().await.control(10, data).await
-                        })
-                        .await
-                        .map_err(TransferError::Upstream)?;
+                        write_boundary(async { to_relay.lock().await.control(10, data).await })
+                            .await
+                            .map_err(TransferError::Upstream)?;
                         continue;
                     }
                     Receive::Close(data) => {
@@ -1030,7 +1018,7 @@ async fn transfer(
                     };
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
-                    write_boundary(android, async {
+                    write_boundary(async {
                         client_destination.write_all(payload).await?;
                         client_destination.flush().await
                     })
@@ -1058,9 +1046,7 @@ async fn transfer(
                 return pending().await;
             }
             peer_liveness(received, || {
-                write_boundary(true, async {
-                    to_relay.lock().await.control(9, Vec::new()).await
-                })
+                write_boundary(async { to_relay.lock().await.control(9, Vec::new()).await })
             })
             .await
         };

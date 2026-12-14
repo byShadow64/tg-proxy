@@ -28,6 +28,7 @@ internal class ServiceNetworkMonitor(
     private var path: DefaultNetworkPath? = null
     private var transports: Set<Int>? = null
     private var validated: Boolean? = null
+    private var suspended = false
     private var blocked: Boolean? = null
     private var legacyIdle = false
 
@@ -77,18 +78,20 @@ internal class ServiceNetworkMonitor(
                 }
             }
 
-            override fun onTransportsChanged(network: Any, transports: Set<Int>) = synchronized(this@ServiceNetworkMonitor) {
+            override fun onCapabilitiesChanged(
+                network: Any, transports: Set<Int>, validated: Boolean, suspended: Boolean,
+            ) = synchronized(this@ServiceNetworkMonitor) {
                 if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
-                val previous = this@ServiceNetworkMonitor.transports
+                val previousTransports = this@ServiceNetworkMonitor.transports
+                val recovered = !suspended && (this@ServiceNetworkMonitor.suspended ||
+                    (this@ServiceNetworkMonitor.validated == false && validated))
                 this@ServiceNetworkMonitor.transports = transports
-                if (previous != null && previous != transports) changed(NetworkChange.RECONNECT_SESSIONS)
-            }
-
-            override fun onValidationChanged(network: Any, validated: Boolean) = synchronized(this@ServiceNetworkMonitor) {
-                if (registration !== this || this@ServiceNetworkMonitor.network != network) return@synchronized
-                val previous = this@ServiceNetworkMonitor.validated
                 this@ServiceNetworkMonitor.validated = validated
-                if (previous == false && validated) changed(NetworkChange.REFRESH_ROUTES)
+                this@ServiceNetworkMonitor.suspended = suspended
+                // A temporary signal loss can leave validation and established sockets intact.
+                // Reconnect already clears failed routes, so act only once per platform update.
+                if (previousTransports != null && previousTransports != transports) changed(NetworkChange.RECONNECT_SESSIONS)
+                else if (recovered) changed(NetworkChange.REFRESH_ROUTES)
             }
 
             override fun onBlockedStatusChanged(network: Any, blocked: Boolean) = synchronized(this@ServiceNetworkMonitor) {
@@ -126,6 +129,7 @@ internal class ServiceNetworkMonitor(
         path = null
         transports = null
         validated = null
+        suspended = false
         blocked = null
     }
 }

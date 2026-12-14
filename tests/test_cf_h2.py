@@ -680,6 +680,27 @@ class HttpMultiplexTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.lane.reply_buffer_bytes, 0)
             self.assertEqual(await self.lane._post(b'b' * 40, 2), b'r' * 16)
 
+    async def test_stalled_native_delivery_releases_channel_but_keeps_lane(self):
+        self._transport(lambda request: httpx.Response(
+            200, content=b'r' * 40, extensions={'http_version': b'HTTP/2'}))
+        started = asyncio.Event()
+
+        async def drain():
+            started.set()
+            await asyncio.Future()
+
+        channel = self._channel()
+        reader = asyncio.StreamReader()
+        reader.feed_data(struct.pack('<I', 40) + b'x' * 40)
+        writer = SimpleNamespace(write=lambda data: None, drain=drain)
+        ctx = SimpleNamespace(clt_enc=_IdentityCipher(), clt_dec=_IdentityCipher())
+        with patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .025, create=True):
+            await asyncio.wait_for(bridge_h2(reader, writer, channel, ctx, PROTO_TAG_INTERMEDIATE), 1)
+        self.assertTrue(started.is_set())
+        self.assertTrue(channel.closed)
+        self.assertEqual(self.lane.failed_until, 0)
+        self.assertEqual(self.lane.reply_buffer_bytes, 0)
+
     async def test_native_disconnect_does_not_cool_down_healthy_lane(self):
         self._transport(lambda request: httpx.Response(
             200, content=b'r' * 65536, extensions={'http_version': b'HTTP/2'}))

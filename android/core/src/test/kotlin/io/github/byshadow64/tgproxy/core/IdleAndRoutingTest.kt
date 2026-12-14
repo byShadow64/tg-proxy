@@ -4,7 +4,9 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class IdleAndRoutingTest {
@@ -33,6 +35,74 @@ class IdleAndRoutingTest {
                 }
                 server.assertSuccess()
             }
+        }
+    }
+
+    @Test fun controlFramesAndEmptyContinuationsCannotKeepAnIncompleteMessageAlive() {
+        for (start in listOf(byteArrayOf(42), ByteArray(0))) {
+            val now = AtomicLong(System.nanoTime())
+            val pong = CountDownLatch(1)
+            LocalServer { socket ->
+                serveUpgrade(socket)
+                val output = socket.getOutputStream()
+                output.write(wsFrame(2, start, fin = false))
+                output.write(wsFrame(9, byteArrayOf(1)))
+                output.flush()
+                assertEquals(10, readClientWs(socket).first)
+                now.addAndGet(TimeUnit.SECONDS.toNanos(90))
+                output.write(wsFrame(10, ByteArray(0)))
+                output.write(wsFrame(0, ByteArray(0), fin = false))
+                output.write(wsFrame(9, byteArrayOf(2)))
+                output.flush()
+                assertEquals(10, readClientWs(socket).first)
+                pong.countDown()
+                assertEquals(-1, socket.getInputStream().read())
+            }.use { server ->
+                SessionIo().use { io ->
+                    val socket = io.track(Socket("127.0.0.1", server.port))
+                    WebSocketTransport.upgrade(socket, "kws2.web.telegram.org", io, keepAliveClock = now::get).use { transport ->
+                        if (start.isNotEmpty()) assertArrayEquals(start, transport.receive())
+                        val read = FutureTask { runCatching { transport.receive() } }
+                        Thread(read).apply { isDaemon = true; start() }
+                        assertTrue(pong.await(2, TimeUnit.SECONDS))
+                        await { "ws-frame" !in deadlines(io) && "ws-write" !in deadlines(io) }
+                        io.expire(now.get() + TimeUnit.SECONDS.toNanos(29))
+                        assertFalse(io.closed)
+                        io.expire(now.get() + TimeUnit.SECONDS.toNanos(30))
+                        assertTrue("Missing continuation must time out after 120 seconds", io.timedOut)
+                        assertEquals(EngineStage.FRAME_PROGRESS, io.failureStage)
+                        assertTrue(socket.isClosed)
+                        read.get(1, TimeUnit.SECONDS)
+                    }
+                }
+                server.assertSuccess()
+            }
+        }
+    }
+
+    @Test fun slowPayloadRenewsContinuationDeadlineAndFinalFrameReturnsToUnlimitedIdle() {
+        val now = AtomicLong(System.nanoTime())
+        LocalServer { socket ->
+            serveUpgrade(socket)
+            socket.getOutputStream().apply {
+                write(wsFrame(2, byteArrayOf(1), fin = false))
+                write(wsFrame(0, byteArrayOf(2), fin = false))
+                write(wsFrame(0, byteArrayOf(3)))
+                write(wsFrame(2, byteArrayOf(4)))
+                flush()
+            }
+        }.use { server ->
+            SessionIo().use { io ->
+                val socket = io.track(Socket("127.0.0.1", server.port))
+                WebSocketTransport.upgrade(socket, "kws2.web.telegram.org", io, keepAliveClock = now::get).use { transport ->
+                    for (value in 1..4) {
+                        assertArrayEquals(byteArrayOf(value.toByte()), transport.receive())
+                        io.expire(now.addAndGet(TimeUnit.SECONDS.toNanos(if (value < 3) 100 else 300)))
+                        assertFalse(io.closed)
+                    }
+                }
+            }
+            server.assertSuccess()
         }
     }
 

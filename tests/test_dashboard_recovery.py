@@ -166,23 +166,25 @@ class DashboardRecoveryTest(unittest.TestCase):
             self.assertIsNone(app._dashboard_window)
             self.assertIsNone(app._dashboard_view)
 
-    def test_dashboard_flag_opens_window_before_tray_event_loop(self):
+    def test_tray_startup_preserves_dashboard_flag_and_defers_background_prompts(self):
         import windows as app
 
-        for enabled, pending_ack, automatic in ((True, True, True), (False, True, True),
-                                                 (True, False, True), (False, False, False)):
-            with self.subTest(dashboard=enabled, pending_ack=pending_ack, automatic=automatic), ExitStack() as stack:
+        for args, pending_ack, automatic in ((["--dashboard"], True, True), ([], True, True),
+                                             (["--dashboard"], False, True), ([], False, False),
+                                             (["--autostart"], False, True)):
+            with self.subTest(args=args, pending_ack=pending_ack, automatic=automatic), ExitStack() as stack:
                 icon = mock.Mock()
                 manager = mock.Mock()
                 show = stack.enter_context(mock.patch.object(app, "_on_show_dashboard"))
                 manager.attach_mock(show, "show")
                 manager.attach_mock(icon.run, "run")
-                stack.enter_context(mock.patch.object(app.sys, "argv", ["TGProxy.exe"] + (["--dashboard"] if enabled else [])))
+                stack.enter_context(mock.patch.object(app.sys, "argv", ["TGProxy.exe", *args]))
                 stack.enter_context(mock.patch.object(app, "pystray", SimpleNamespace(Icon=mock.Mock(return_value=icon))))
                 stack.enter_context(mock.patch.object(app, "ctk", object()))
                 stack.enter_context(mock.patch.object(app, "Image", object()))
                 stack.enter_context(mock.patch.object(app, "_config", {}))
                 stack.enter_context(mock.patch.object(app, "_tray_icon", None))
+                activation = stack.enter_context(mock.patch.object(app, "_instance_activation"))
                 settings = {"auto_install_updates": automatic}
                 stack.enter_context(mock.patch.object(app, "load_config", return_value=settings))
                 acknowledge = stack.enter_context(mock.patch.object(app, "acknowledge_update"))
@@ -193,15 +195,26 @@ class DashboardRecoveryTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(app, "_startup_ack_thread", None))
                 stack.enter_context(mock.patch.object(app, "_exiting", False))
                 stack.enter_context(mock.patch.object(app, "is_windows_dark_theme", return_value=False))
-                for name in ("bootstrap", "start_proxy", "_show_first_run",
-                             "check_ipv6_warning", "load_icon", "_build_menu", "stop_proxy"):
+                first_run = stack.enter_context(mock.patch.object(app, "_show_first_run"))
+                ipv6 = stack.enter_context(mock.patch.object(app, "check_ipv6_warning"))
+                for name in ("bootstrap", "start_proxy", "_migrate_autostart_command",
+                             "load_icon", "_build_menu", "stop_proxy"):
                     stack.enter_context(mock.patch.object(app, name))
                 app.run_tray()
-                expected = [mock.call.show(), mock.call.run(setup=mock.ANY)] if enabled else [mock.call.run(setup=mock.ANY)]
+                if pending_ack or "--autostart" in args:
+                    first_run.assert_not_called()
+                    ipv6.assert_not_called()
+                else:
+                    first_run.assert_called_once_with()
+                    ipv6.assert_called_once_with(app._show_info)
+                expected = [mock.call.show()] if "--dashboard" in args else []
+                expected.append(mock.call.run(setup=mock.ANY))
                 self.assertEqual(manager.mock_calls, expected)
                 acknowledge.assert_not_called()
+                activation.start.assert_not_called()
                 icon.run.call_args.kwargs["setup"](icon)
                 self.assertTrue(icon.visible)
+                activation.start.assert_called_once_with(app._activate_existing_dashboard)
                 if pending_ack:
                     app._startup_ack_thread.join(timeout=2)
                     acknowledge.assert_called_once_with()

@@ -39,8 +39,7 @@ internal interface DefaultNetworkSource {
         fun onAvailable(network: Any)
         fun onLost(network: Any)
         fun onPathChanged(network: Any, path: DefaultNetworkPath) {}
-        fun onTransportsChanged(network: Any, transports: Set<Int>) {}
-        fun onValidationChanged(network: Any, validated: Boolean) {}
+        fun onCapabilitiesChanged(network: Any, transports: Set<Int>, validated: Boolean, suspended: Boolean) {}
         fun onBlockedStatusChanged(network: Any, blocked: Boolean) {}
         fun onLegacyIdleChanged(idle: Boolean) {}
     }
@@ -152,8 +151,13 @@ internal class AndroidDefaultNetworkSource(
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 if (!listener.observesPath) return
-                listener.onTransportsChanged(network, routingTransports.filter(capabilities::hasTransport).toSet())
-                listener.onValidationChanged(network, capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                listener.onCapabilitiesChanged(
+                    network,
+                    routingTransports.filter(capabilities::hasTransport).toSet(),
+                    validated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    suspended = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+                )
             }
 
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {

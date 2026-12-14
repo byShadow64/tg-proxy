@@ -54,6 +54,12 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
     }
     fun receivedFirstReply() { deadlines.remove("first-reply") }
 
+    // A continuation can span several receive calls and interleaved control frames.
+    fun expectContinuation(nowNanos: Long) {
+        if (!closed) deadlines["ws-continuation"] = Deadline(nowNanos + TimeUnit.MILLISECONDS.toNanos(READ_TIMEOUT_MS.toLong()), null)
+    }
+    fun receivedContinuation() { deadlines.remove("ws-continuation") }
+
     @Synchronized fun track(socket: Socket, raw: Socket? = null): Socket {
         if (closed) { socket.close(); throw EOFException() }
         sockets.add(socket)
@@ -74,8 +80,10 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
     }
     fun expire(now: Long) {
         children.forEach { it.expire(now) }
-        val expired = deadlines.entries.filter { now >= it.value.until && !it.value.fired.get() }.minByOrNull { it.value.until }
-        if (!closed && expired != null && expired.value.fired.compareAndSet(false, true)) {
+        val expired = deadlines.entries.filter { now >= it.value.until }.minByOrNull { it.value.until }
+        // A read may have completed or renewed this deadline since the scan.
+        if (!closed && expired != null && deadlines.remove(expired.key, expired.value)) {
+            expired.value.fired.set(true)
             failure(stage(expired.key))
             if (expired.value.abortSocket != null) abort(expired.value.abortSocket!!)
             else { timeout(stage(expired.key)); close() }
@@ -108,7 +116,7 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
         "helper-auth" -> EngineStage.HELPER_AUTH
         "helper-setup" -> EngineStage.HELPER_AUTH
         "first-reply" -> EngineStage.FIRST_REPLY
-        "ws-frame", "helper-frame" -> EngineStage.FRAME_PROGRESS
+        "ws-frame", "ws-continuation", "helper-frame" -> EngineStage.FRAME_PROGRESS
         "client-write", "helper-write", "ws-write" -> EngineStage.WRITE
         else -> null
     }

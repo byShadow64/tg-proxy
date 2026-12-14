@@ -12,7 +12,7 @@ from .stats import stats
 from .balancer import balancer
 from .config import proxy_config
 from .route_policy import require_telegram_ip
-from .raw_websocket import RawWebSocket, enable_tcp_keepalive
+from .raw_websocket import RawWebSocket, drain_relay, enable_tcp_keepalive
 from .pool import CfWebSocketBackoff, cf_worker_pool
 from .network_debug import WsActivity
 from .cf_h2 import bridge_h2
@@ -592,7 +592,7 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                 plain = ctx.tg_dec.update(data)
                 data = ctx.clt_enc.update(plain)
                 writer.write(data)
-                await writer.drain()
+                await drain_relay(writer)
                 if activity is not None:
                     activity.delivered(n)
         except asyncio.CancelledError:
@@ -658,7 +658,7 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     plain = ctx.tg_dec.update(data)
                     data = ctx.clt_enc.update(plain)
                 dst_w.write(data)
-                await dst_w.drain()
+                await drain_relay(dst_w)
         except asyncio.CancelledError:
             pass
         except Exception as e:

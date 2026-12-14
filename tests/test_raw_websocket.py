@@ -260,6 +260,74 @@ class CloseCleanupTest(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
 
+    async def test_only_started_frames_or_messages_have_a_progress_deadline(self):
+        class ShortRead(RawWebSocket):
+            FRAME_TIMEOUT = .025
+
+        for prefix in (b'\x82', b'\x82\x7e\x01', b'\x82\x03x',
+                       b'\x02\x00', b'\x02\x01a\x89\x00'):
+            with self.subTest(prefix=prefix):
+                reader = asyncio.StreamReader()
+                reader.feed_data(prefix)
+                ws = ShortRead(reader, _NullWriter())
+                async with asyncio.timeout(1):
+                    with self.assertRaises(TimeoutError):
+                        await ws.recv()
+
+        reader = asyncio.StreamReader()
+        ws = ShortRead(reader, _NullWriter())
+        pending = asyncio.create_task(ws.recv())
+        await asyncio.sleep(.075)
+        reader.feed_data(b'\x82\x03abc')
+        self.assertEqual(await asyncio.wait_for(pending, 1), b'abc')
+
+    async def test_payload_progress_renews_budget_but_pong_does_not(self):
+        class ShortRead(RawWebSocket):
+            FRAME_TIMEOUT = 1
+
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = [0.0]
+        with patch.object(loop, 'time', lambda: real_time() + advance[0]):
+            reader = asyncio.StreamReader()
+            ws = ShortRead(reader, _NullWriter())
+            reader.feed_data(b'\x82\x04a')
+            task = asyncio.create_task(ws.recv())
+            for byte in (b'b', b'c', b'd'):
+                await asyncio.sleep(0)
+                advance[0] += .5
+                reader.feed_data(byte)
+            self.assertEqual(await task, b'abcd')
+            reader.feed_data(b'\x02\x01x')
+            task = asyncio.create_task(ws.recv())
+            for _ in range(3):
+                await asyncio.sleep(0)
+                advance[0] += .45
+                reader.feed_data(b'\x8a\x00')
+            async with asyncio.timeout(2):
+                with self.assertRaises(TimeoutError):
+                    await task
+
+    async def test_stalled_data_batch_and_pong_writes_end_the_session(self):
+        async def stall():
+            await asyncio.Future()
+
+        for mode in ('data', 'batch', 'pong'):
+            with self.subTest(mode=mode), patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .02, create=True):
+                writer = Mock(drain=AsyncMock(side_effect=stall))
+                reader = asyncio.StreamReader()
+                reader.feed_data(b'\x89\x00')
+                ws = RawWebSocket(reader, writer)
+                async with asyncio.timeout(1):
+                    with self.assertRaises(TimeoutError):
+                        if mode == 'data':
+                            await ws.send(b'a')
+                        elif mode == 'batch':
+                            await ws.send_batch([b'a', b'b'])
+                        else:
+                            await ws.recv()
+                writer.drain.assert_awaited_once()
+
     async def test_local_close_is_idempotent(self):
         writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
         ws = RawWebSocket(None, writer)

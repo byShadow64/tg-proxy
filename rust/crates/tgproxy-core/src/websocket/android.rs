@@ -18,7 +18,7 @@ pub(super) struct Frames<R> {
     source: R,
     limit: usize,
     remaining: u32,
-    fragmented: bool,
+    continuation_deadline: Option<Instant>,
     message_bytes: usize,
 }
 
@@ -28,7 +28,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             source,
             limit,
             remaining: 0,
-            fragmented: false,
+            continuation_deadline: None,
             message_bytes: 0,
         }
     }
@@ -37,12 +37,22 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         self.message_bytes - self.remaining as usize
     }
 
-    /// Only the first byte of a new frame can wait indefinitely. While a frame
-    /// is incomplete, each bounded read must make progress before its deadline.
+    /// Only the first byte of a new message can wait indefinitely. Interleaved
+    /// control frames and empty fragments cannot extend a pending continuation.
     pub(super) async fn next(&mut self, data: &mut [u8]) -> io::Result<Frame> {
         if self.remaining == 0 {
-            let first = self.source.read_u8().await?;
-            let deadline = Instant::now() + FRAME_PROGRESS_TIMEOUT;
+            let (first, deadline) = match self.continuation_deadline {
+                Some(deadline) => (
+                    timeout_at(deadline, self.source.read_u8())
+                        .await
+                        .map_err(super::timed_out)??,
+                    deadline,
+                ),
+                None => (
+                    self.source.read_u8().await?,
+                    Instant::now() + FRAME_PROGRESS_TIMEOUT,
+                ),
+            };
             let frame = timeout_at(deadline, self.header(first))
                 .await
                 .map_err(super::timed_out)??;
@@ -69,6 +79,9 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.remaining -= count as u32;
+        if self.remaining == 0 && self.continuation_deadline.is_some() {
+            self.continuation_deadline = Some(Instant::now() + FRAME_PROGRESS_TIMEOUT);
+        }
         Ok(Frame::Data(count))
     }
 
@@ -101,18 +114,23 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         if (size_tag == 126 && size < 126)
             || (size_tag == 127 && size <= u64::from(u16::MAX))
             || size > self.limit as u64
-            || (opcode == 0) != self.fragmented
+            || (opcode == 0) != self.continuation_deadline.is_some()
         {
             return Err(invalid_frame());
         }
-        if !self.fragmented {
+        if opcode == 2 {
             self.message_bytes = 0;
         }
         self.message_bytes += size as usize;
         if self.message_bytes > self.limit {
             return Err(invalid_frame());
         }
-        self.fragmented = !final_frame;
+        if final_frame {
+            self.continuation_deadline = None;
+        } else {
+            self.continuation_deadline
+                .get_or_insert_with(|| Instant::now() + FRAME_PROGRESS_TIMEOUT);
+        }
         self.remaining = size as u32;
         Ok(None)
     }

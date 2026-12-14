@@ -96,17 +96,23 @@ internal class WebSocketTransport private constructor(
         }
     }
 
+    private fun receivedPayload(bytes: ByteArray) {
+        remaining -= bytes.size
+        if (fragmented) io.expectContinuation(keepAliveClock()) else io.receivedContinuation()
+        receivedProgress()
+    }
+
     override fun receive(): ByteArray? = try {
         var result: ByteArray? = null
         while (!closed) {
             if (remaining > 0) {
                 result = io.operation("ws-frame", READ_TIMEOUT_MS) {
                     val count = minOf(STREAM_CHUNK_BYTES, remaining)
-                    input.readChunk(count).also { remaining -= it.size; receivedProgress() }
+                    input.readChunk(count).also(::receivedPayload)
                 }
                 break
             }
-            // A missing next frame is ordinary idle time, not a broken transport.
+            // Only a new message can idle indefinitely. The watchdog still covers a missing continuation.
             val first = input.read()
             if (first < 0) throw EOFException()
             var dataFrame = false
@@ -152,11 +158,18 @@ internal class WebSocketTransport private constructor(
                     remaining = size.toInt()
                     if (remaining > 0) {
                         val count = minOf(STREAM_CHUNK_BYTES, remaining)
-                        result = input.readChunk(count).also { remaining -= it.size; receivedProgress() }
+                        result = input.readChunk(count).also(::receivedPayload)
                         dataFrame = true
                     } else {
                         receivedProgress()
-                        if (fin) { result = ByteArray(0); dataFrame = true }
+                        if (fin) {
+                            io.receivedContinuation()
+                            result = ByteArray(0)
+                            dataFrame = true
+                        } else if (opcode == 2) {
+                            // An empty opening fragment starts the wait. Empty continuations cannot renew it.
+                            io.expectContinuation(keepAliveClock())
+                        }
                     }
                 }
             }

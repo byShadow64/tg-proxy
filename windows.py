@@ -825,7 +825,8 @@ def run_tray() -> None:
     start_proxy(_config, _show_error)
     # The installer restarts the app to confirm listener health, including
     # on rollback. A new check there could immediately retry a failed update.
-    if not update_ack_pending():
+    pending_ack = update_ack_pending()
+    if not pending_ack:
         check_update_async(
             _config, lambda: _exiting,
             lambda version, url: _trigger_update_flow(automatic=bool(_config.get("auto_install_updates", True))),
@@ -842,8 +843,11 @@ def run_tray() -> None:
             stop_proxy()
         return
 
-    _show_first_run()
-    check_ipv6_warning(_show_info)
+    # A missing first-run marker must not block sign-in or the installer's
+    # startup acknowledgement. Leave both prompts for a manual launch.
+    if not pending_ack and "--autostart" not in sys.argv:
+        _show_first_run()
+        check_ipv6_warning(_show_info)
 
     _tray_icon = pystray.Icon(APP_NAME, load_icon(), t("app.name"), menu=_build_menu())
     log.info("Tray icon running")
