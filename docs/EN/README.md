@@ -1,62 +1,96 @@
-<div align="center">
+[Русский](../../README.md) · **English** · [Documentation (RU)](../README.md)
 
-<img src="../../ui/assets/byshadow64.png" width="96" height="96" alt="TG Proxy logo">
+<p align="center">
+  <img src="../images/tg-proxy.svg" width="100%" alt="TG Proxy">
+</p>
 
-# TG Proxy
+<p align="center">
+  <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml"><img alt="CI" src="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml"><img alt="Rust" src="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml/badge.svg?branch=main"></a>
+  <a href="#windows"><img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-096e77"></a>
+  <a href="#android"><img alt="Android 8.0+ · dev" src="https://img.shields.io/badge/Android-8.0%2B%20dev-08836b"></a>
+  <a href="../../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-47616c"></a>
+</p>
 
-**A local MTProto proxy for Telegram on Windows and Android.**
+<p align="center">
+  <strong><a href="#quick-start">Quick start</a></strong>　·
+  <a href="#windows">Windows</a>　·
+  <a href="#android">Android</a>　·
+  <a href="#helper">Helper</a>　·
+  <a href="#troubleshooting">Troubleshooting</a>　·
+  <a href="#building">Building</a>
+</p>
 
-[Windows](README.windows.md) · [Android (Russian)](../../android/README.md) · [Documentation (Russian)](../README.md) · [Русский](../../README.md)
+**TG Proxy** runs a local MTProto proxy for Telegram on your computer or phone. Start the app, open the link in Telegram and confirm the connection. You can get started without a server or typing in a key.
 
-</div>
+TG Proxy selects a route to Telegram’s servers, including WebSocket routes. The dashboard shows transfer speeds and session totals. Other apps keep their network settings.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../images/windows-en-dark.png">
+  <img src="../images/windows-en-light.png" width="100%" alt="The Windows dashboard with the Telegram connection button, upload and download graphs and connection test">
+</picture>
+
+[Windows changes](../../CHANGELOG.md) · [Android changes](../../android/CHANGELOG.md) · [Connection settings](TrayConfig.md)
 
 ## Quick start
 
-1. Open **Releases** in this repository and choose your platform. Run the EXE on
-   Windows. On Android, install the APK and tap **Start proxy**.
-2. Select **Connect Telegram** on Windows or **Open in Telegram** on Android.
-   Confirm the connection in Telegram.
-3. Keep TG Proxy running while Telegram uses the proxy.
+Choose a build in **Releases**. Install TG Proxy on the same device as Telegram. To use it on both a computer and a phone, set up each device separately.
 
-The proxy runs on the same device as Telegram. The address `127.0.0.1` refers
-to that computer or phone. Open the new connection link after changing the port.
-Disable the proxy in Telegram before exiting TG Proxy.
+### Windows
 
-## Platforms
+1. On Windows 10 or 11 x64, run `TgWsProxy_windows.exe`. Open the dashboard from the system tray.
+2. Select **Connect Telegram** and confirm the connection in Telegram.
+3. Close the dashboard. The proxy keeps running in the tray.
 
-- **Windows 10/11 x64.** A tray dashboard with speed graphs, a connection log,
-  startup at login and portable mode. You can restrict local proxy connections
-  to a selected `Telegram.exe`.
-- **Android 8.0+ · dev.** Speed graphs, tap and swipe navigation, background
-  operation, a Stop action in the notification, a log and in-app help.
-  [Guide and screenshots (Russian)](../../android/README.md#интерфейс).
-- **Linux and macOS.** Tray and console operation from source.
-  [Linux](README.linux.md) · [macOS](README.macos.md).
+You can start TG Proxy at login and restrict connections to a specific `Telegram.exe`. Portable mode is also available.
 
-Both clients support Russian and English, light and dark themes.
+[Windows guide](README.windows.md) · [Linux](README.linux.md) · [macOS](README.macos.md)
 
-## Routes and Helper
+### Android
 
-TG Proxy accepts a local MTProto connection from Telegram and finds a route
-to its servers, including WebSocket routes. Configure the proxy in Telegram
-to use it for that connection.
+1. On Android 8.0 or later, install the APK from the **TG Proxy Android** release. This is a development build.
+2. Open TG Proxy and tap **Start proxy**.
+3. Tap **Open in Telegram**, choose your client and confirm the connection.
 
-A VPS is optional. Run a Helper on your own server to add another route.
-Connecting to an existing Helper by IP requires its owner to allow registered
-clients to connect.
+You can leave the app in the background and stop the proxy from the notification. The app includes a connection log and help with background operation.
 
-[Helper guide (Russian)](../RU/Helper.md) · [SSH setup (Russian)](../SSH_SETUP.md)
+[Android guide and screenshots (RU)](../../android/README.md#интерфейс)
 
-## Development
+## Helper
 
-[Build the desktop app](BuildFromSource.md) · [Build Android](../../android/BUILDING.md) ·
-[Contributing](CONTRIBUTING.md)
+If Telegram keeps disconnecting on a particular network, you can add a route through your own VPS. Install Helper on the server or enter the IP address of an existing Helper. To connect by IP, the server owner must allow access for registered clients.
 
-[Desktop changelog](../../CHANGELOG.md) · [Android changelog](../../android/CHANGELOG.md)
+[Helper guide (RU)](../RU/Helper.md) · [SSH setup (RU)](../SSH_SETUP.md)
+
+## Troubleshooting
+
+<details>
+<summary><strong>Why does Telegram show 127.0.0.1?</strong></summary>
+
+This address points to your own device. The connection link contains a secret key. Keep it private. After changing the port or key, open a fresh link from TG Proxy.
+
+</details>
+
+<details>
+<summary><strong>What if Telegram stays on “Connecting…”?</strong></summary>
+
+Check that TG Proxy is running and open its link again. On Windows, run the connection check in the dashboard. On Android, open **Help**, especially if the connection drops when the screen locks. Disable the proxy in Telegram before quitting TG Proxy.
+
+</details>
+
+<details>
+<summary><strong>How do I update the app or change the theme and language?</strong></summary>
+
+Both apps check for updates at startup. Windows can install updates automatically. Android downloads over unmetered Wi-Fi by default and may ask you to confirm installation. Settings include light and dark themes and a choice of English or Russian.
+
+</details>
+
+## Building
+
+[Desktop](BuildFromSource.md) · [Android](../../android/BUILDING.md) · [Contributing](CONTRIBUTING.md)
 
 ## Credits and license
 
-Maintained by [byShadow64](https://github.com/byShadow64).
-Based on [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy).
-Development of the Android client also took [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android) as a reference.
+Maintained by [byShadow64](https://github.com/byShadow64). Based on [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy). The Android client also draws on [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android).
+
 [MIT license](../../LICENSE).

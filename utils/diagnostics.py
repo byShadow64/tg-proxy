@@ -15,13 +15,13 @@ _WSA_EADDRNOTAVAIL = 10049
 def diagnose_listen_error(exc: BaseException) -> Tuple[Optional[str], Optional[Callable]]:
     """Map a listen-socket bind failure to a user-facing message.
 
-    Returns None when the exception is not a recognizable bind failure,
+    Returns (None, None) when the exception is not a recognizable bind failure,
     so callers can fall back to generic handling.
     """
     from ui.i18n import t
 
     if not isinstance(exc, OSError):
-        return None
+        return None, None
 
     err = exc.errno
     winerror = getattr(exc, "winerror", None)

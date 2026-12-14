@@ -1,62 +1,96 @@
-<div align="center">
+**Русский** · [English](docs/EN/README.md) · [Документация](docs/README.md)
 
-<img src="ui/assets/byshadow64.png" width="96" height="96" alt="Логотип TG Proxy">
+<p align="center">
+  <img src="docs/images/tg-proxy.svg" width="100%" alt="TG Proxy">
+</p>
 
-# TG Proxy
+<p align="center">
+  <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml"><img alt="CI" src="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml"><img alt="Rust" src="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml/badge.svg?branch=main"></a>
+  <a href="#windows"><img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-096e77"></a>
+  <a href="#android"><img alt="Android 8.0+ · dev" src="https://img.shields.io/badge/Android-8.0%2B%20dev-08836b"></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-47616c"></a>
+</p>
 
-**Локальный MTProto-прокси для Telegram на Windows и Android.**
+<p align="center">
+  <strong><a href="#быстрый-старт">Быстрый старт</a></strong>　·
+  <a href="#windows">Windows</a>　·
+  <a href="#android">Android</a>　·
+  <a href="#helper">Helper</a>　·
+  <a href="#вопросы-и-ответы">Вопросы и ответы</a>　·
+  <a href="#сборка">Сборка</a>
+</p>
 
-[Windows](docs/RU/README.windows.md) · [Android](android/README.md) · [Документация](docs/README.md) · [English](docs/EN/README.md)
+**TG Proxy** подключает Telegram через локальный MTProto-прокси на компьютере или телефоне. Запустите приложение, откройте ссылку в Telegram и подтвердите подключение. Для первого запуска не нужны свой сервер и ручной ввод ключа.
 
-</div>
+Прокси выбирает маршрут до серверов Telegram, в том числе через WebSocket. В панели видно, сколько данных передано и с какой скоростью. Настройки сети остальных приложений не меняются.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-ru-dark.png">
+  <img src="docs/images/windows-ru-light.png" width="100%" alt="Панель TG Proxy в Windows с кнопкой подключения Telegram, графиками скорости и проверкой соединения">
+</picture>
+
+[Что нового в Windows](CHANGELOG.md) · [Что нового в Android](android/CHANGELOG.md) · [Настройки подключения](docs/RU/TrayConfig.md)
 
 ## Быстрый старт
 
-1. Откройте раздел **Releases** и выберите сборку для своей платформы. На Windows
-   запустите EXE, на Android установите APK и нажмите **Запустить прокси**.
-2. В Windows нажмите **Подключить Telegram**, на Android — **Открыть в Telegram**.
-   Подтвердите подключение в Telegram.
-3. Оставьте TG Proxy запущенным, пока Telegram использует прокси.
+Выберите сборку для своего устройства в разделе **Releases**. Установите TG Proxy там же, где пользуетесь Telegram. Если он нужен и на компьютере, и на телефоне, подключите каждое устройство отдельно.
 
-Прокси работает на том же устройстве, что и Telegram. Адрес `127.0.0.1` относится
-к этому компьютеру или телефону. После смены порта откройте новую ссылку.
-Перед выходом из TG Proxy отключите его прокси в Telegram.
+### Windows
 
-## Платформы
+1. На Windows 10 или 11 x64 запустите `TgWsProxy_windows.exe`. Откройте панель через значок в трее.
+2. Нажмите **Подключить Telegram** и подтвердите подключение в Telegram.
+3. Закройте панель. Прокси останется работать в трее.
 
-- **Windows 10/11 x64.** Панель в трее с графиками скорости, журнал, автозапуск
-  и портативный режим.
-  Доступ к локальному прокси можно ограничить выбранным `Telegram.exe`.
-- **Android 8.0+ · dev.** Графики скорости, переключение вкладок нажатием или
-  смахиванием, работа в фоне, остановка из уведомления, журнал и справка.
-  [Руководство и скриншоты](android/README.md#интерфейс).
-- **Linux и macOS.** Запуск из исходников с панелью в трее или из консоли.
-  [Linux](docs/RU/README.linux.md) · [macOS](docs/RU/README.macos.md).
+В настройках можно включить автозапуск или разрешить подключение только выбранному `Telegram.exe`. Доступен и портативный режим.
 
-В обоих клиентах есть русский и английский языки, светлая и тёмная темы.
+[Руководство для Windows](docs/RU/README.windows.md) · [Linux](docs/RU/README.linux.md) · [macOS](docs/RU/README.macos.md)
 
-## Маршруты и Helper
+### Android
 
-TG Proxy принимает MTProto-подключение от Telegram и подбирает маршрут до его
-серверов, в том числе через WebSocket. Прокси настраивается в самом Telegram
-и действует на это подключение.
+1. На Android 8.0 и новее установите APK из выпуска **TG Proxy Android**. Это тестовая версия.
+2. Откройте TG Proxy и нажмите **Запустить прокси**.
+3. Нажмите **Открыть в Telegram**, выберите клиент и подтвердите подключение.
 
-Для обычного запуска VPS не нужен. Если нужен отдельный маршрут через свой
-сервер, настройте [Helper](docs/RU/Helper.md). Подключение готового Helper по IP
-доступно, если его владелец разрешил подключение зарегистрированным клиентам.
+Приложение можно свернуть. Остановить прокси можно из уведомления. Журнал и подсказки по работе в фоне доступны в самом приложении.
 
-[Установка Helper через SSH](docs/SSH_SETUP.md)
+[Руководство для Android и снимки экранов](android/README.md#интерфейс)
 
-## Разработка
+## Helper
 
-[Сборка настольной версии](docs/RU/BuildFromSource.md) · [Сборка Android](android/BUILDING.md) ·
-[Как внести вклад](docs/CONTRIBUTING.md)
+Если Telegram часто теряет связь в конкретной сети, можно добавить маршрут через свой VPS. Установите на нём Helper или укажите IP уже настроенного сервера. Для подключения по IP владелец сервера должен разрешить доступ зарегистрированным клиентам.
 
-[История настольной версии](CHANGELOG.md) · [История Android](android/CHANGELOG.md)
+[Настройка Helper](docs/RU/Helper.md) · [Установка по SSH](docs/SSH_SETUP.md)
+
+## Вопросы и ответы
+
+<details>
+<summary><strong>Почему в Telegram указан адрес 127.0.0.1?</strong></summary>
+
+Это адрес самого устройства. Ссылка ведёт к запущенному на нём прокси и содержит секретный ключ. Не пересылайте её другим людям. После смены порта или ключа откройте новую ссылку из TG Proxy.
+
+</details>
+
+<details>
+<summary><strong>Что делать, если Telegram пишет «Соединение…»?</strong></summary>
+
+Убедитесь, что TG Proxy запущен, и ещё раз откройте ссылку из него. В Windows нажмите **Проверить соединение**. На Android загляните в раздел **Помощь**, особенно если связь пропадает после блокировки экрана. Перед выходом из TG Proxy отключите прокси в Telegram.
+
+</details>
+
+<details>
+<summary><strong>Как обновиться и где поменять тему или язык?</strong></summary>
+
+Оба приложения проверяют обновления при запуске. Windows может установить обновление автоматически. На Android загрузка по умолчанию идёт по безлимитному Wi-Fi, система может запросить подтверждение установки. В настройках доступны светлая и тёмная темы, русский и английский языки.
+
+</details>
+
+## Сборка
+
+[Настольная версия](docs/RU/BuildFromSource.md) · [Android](android/BUILDING.md) · [Как внести вклад](docs/CONTRIBUTING.md)
 
 ## Авторы и лицензия
 
-Проект поддерживает [byShadow64](https://github.com/byShadow64).
-Основа — [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy).
-При работе над Android изучался [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android).
+Проект поддерживает [byShadow64](https://github.com/byShadow64). Основа проекта — [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy). При разработке Android-клиента изучался [amurcanov/tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android).
+
 Лицензия [MIT](LICENSE).

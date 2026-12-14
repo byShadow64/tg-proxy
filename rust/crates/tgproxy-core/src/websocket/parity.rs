@@ -437,6 +437,87 @@ async fn streaming_parser_defers_coalesced_bytes_until_after_upgrade() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_request_does_not_spend_its_reply_budget_during_upload() {
+    let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
+    let remaining = INITIAL_RESPONSE_BUDGET - SETUP_TIMEOUT;
+    let (client, mut peer) = tokio::io::duplex(4);
+    let mut wire = HeaderBound::new(client, false);
+    let progress = Arc::clone(&wire.write_progress);
+    let deadline = first_reply_deadline(true, replies);
+    tokio::pin!(deadline);
+    let send = send_frame(&progress, wire.write_all(&[1; 8]));
+    let transfer = send_request(send, &reply, remaining);
+    let read = async {
+        tokio::time::sleep(remaining + Duration::from_secs(1)).await;
+        peer.read_exact(&mut [0; 8]).await.unwrap();
+    };
+    tokio::select! {
+        biased;
+        result = &mut deadline => panic!("reply timeout while still sending: {result:?}"),
+        result = async { tokio::join!(transfer, read) } => result.0.unwrap(),
+    }
+    let sent = Instant::now();
+    advance(remaining / 2).await;
+    send_request(async { Ok(()) }, &reply, remaining)
+        .await
+        .unwrap();
+    assert_eq!(deadline.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(sent.elapsed(), remaining);
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_frame_queued_behind_a_slow_upload_keeps_the_wire_order() {
+    let (client, mut peer) = tokio::io::duplex(4);
+    let wire = HeaderBound::new(client, false);
+    let progress = Arc::clone(&wire.write_progress);
+    let writer = tokio::sync::Mutex::new(wire);
+    let upload = send_frame(&progress, async {
+        writer.lock().await.write_all(&[1; 16]).await
+    });
+    let control = send_frame(&progress, async {
+        writer.lock().await.write_all(&[2; 4]).await
+    });
+    let drain = async {
+        for expected in [1, 1, 1, 1, 2] {
+            tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+            let mut chunk = [0; 4];
+            timeout(WRITE_TIMEOUT, peer.read_exact(&mut chunk))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(chunk, [expected; 4]);
+        }
+    };
+    let (sent, ping, ()) = tokio::join!(biased; upload, control, drain);
+    sent.unwrap();
+    ping.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_or_already_answered_upload_does_not_arm_a_new_deadline() {
+    let (reply, _) = watch::channel(FirstReply::WaitingForRequest);
+    let failed = send_request(
+        async { Err(io::ErrorKind::BrokenPipe.into()) },
+        &reply,
+        INITIAL_RESPONSE_BUDGET,
+    )
+    .await;
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(*reply.borrow() == FirstReply::WaitingForRequest);
+    send_request(
+        async {
+            reply.send_replace(FirstReply::Confirmed);
+            Ok(())
+        },
+        &reply,
+        INITIAL_RESPONSE_BUDGET,
+    )
+    .await
+    .unwrap();
+    assert!(*reply.borrow() == FirstReply::Confirmed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
     let mut context = Context::from_waker(std::task::Waker::noop());
     let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
@@ -820,7 +901,7 @@ async fn idle_is_unlimited_but_incomplete_frames_and_writes_have_deadlines() {
     let (mut wire, _stalled) = tokio::io::duplex(16);
     let started = Instant::now();
     assert_eq!(
-        write_boundary(wire.write_all(&[0; 32]))
+        write_relay_chunk(&mut wire, &[0; 32])
             .await
             .unwrap_err()
             .kind(),
@@ -848,7 +929,7 @@ async fn slow_receiver_keeps_partial_writes_alive_without_replaying_data() {
                 let progress = Arc::clone(&wire.write_progress);
                 send_frame(&progress, wire.write_all(&data)).await
             } else {
-                deliver(&mut client, &data).await
+                write_relay_chunk(&mut client, &data).await
             }
         };
         let (result, ()) = tokio::join!(write, consume);

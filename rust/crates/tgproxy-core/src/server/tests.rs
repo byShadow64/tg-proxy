@@ -23,6 +23,40 @@ fn failed_websocket_init_counts_once_and_cannot_fall_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn relay_write_follows_partial_progress_exactly_once() {
+    let (mut writer, mut peer) = tokio::io::duplex(4);
+    let payload = *b"1234abcd5678efgh";
+    let (result, delivered) = tokio::join!(write_relay_chunk(&mut writer, &payload), async {
+        let mut bytes = [0; 16];
+        for chunk in bytes.chunks_mut(4) {
+            tokio::time::sleep(RELAY_WRITE_TIMEOUT / 2).await;
+            timeout(RELAY_WRITE_TIMEOUT, peer.read_exact(chunk))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        bytes
+    });
+    result.unwrap();
+    assert_eq!(delivered, payload);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_write_times_out_from_last_partial_write() {
+    let (mut writer, mut peer) = tokio::io::duplex(4);
+    let started = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(write_relay_chunk(&mut writer, &[7; 16]), async {
+        tokio::time::sleep(RELAY_WRITE_TIMEOUT / 2).await;
+        peer.read_exact(&mut [0; 4]).await.unwrap();
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(
+        started.elapsed(),
+        RELAY_WRITE_TIMEOUT + RELAY_WRITE_TIMEOUT / 2
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn relay_write_releases_when_a_peer_stops_reading() {
     let (mut writer, _slow_peer) = tokio::io::duplex(1);
     let started = tokio::time::Instant::now();

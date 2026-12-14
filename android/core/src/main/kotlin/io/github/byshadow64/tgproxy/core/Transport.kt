@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy.core
 import java.io.Closeable
 import java.io.EOFException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -14,6 +15,7 @@ internal const val CONNECT_TIMEOUT_MS = 10_000
 internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
+private const val WRITE_CHUNK_BYTES = 16 * 1024
 internal const val QUICK_ACK_BYTES = 4
 
 internal class ProtocolException : Exception()
@@ -30,7 +32,10 @@ internal interface BinaryTransport : Closeable {
 }
 
 /** Each blocking operation has a deadline. The engine watchdog closes sockets on expiry. */
-internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
+internal class SessionIo(
+    private val parent: SessionIo? = null,
+    private val nanoTime: () -> Long = System::nanoTime,
+) : Closeable {
     private class Deadline(val until: Long, val abortSocket: Socket?, val fired: AtomicBoolean = AtomicBoolean())
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
     private val rawSockets = ConcurrentHashMap<Socket, Socket>()
@@ -46,11 +51,11 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
     fun activateTransfer() { activeTransfer = true }
     @Synchronized fun child(): SessionIo {
         if (closed) throw EOFException()
-        return SessionIo(this).also(children::add)
+        return SessionIo(this, nanoTime).also(children::add)
     }
 
     fun expectFirstReply() {
-        if (!closed) deadlines.putIfAbsent("first-reply", Deadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(20), null))
+        if (!closed) deadlines.putIfAbsent("first-reply", Deadline(nanoTime() + TimeUnit.SECONDS.toNanos(20), null))
     }
     fun receivedFirstReply() { deadlines.remove("first-reply") }
 
@@ -68,7 +73,7 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
     }
     fun <T> operation(name: String, timeoutMs: Int, abortSocket: Socket? = null, action: () -> T): T {
         if (closed) throw EOFException()
-        val deadline = Deadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong()), abortSocket)
+        val deadline = Deadline(nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong()), abortSocket)
         deadlines[name] = deadline
         try { return action() }
         catch (failure: Exception) {
@@ -120,6 +125,32 @@ internal class SessionIo(private val parent: SessionIo? = null) : Closeable {
         "client-write", "helper-write", "ws-write" -> EngineStage.WRITE
         else -> null
     }
+}
+
+/** Caller holds its send lock. Split blocking writes, never the wire frame. */
+internal fun SessionIo.sendFrame(
+    output: OutputStream, header: ByteArray, payload: ByteArray, mask: ByteArray? = null,
+) {
+    val stage = if (mask == null) "helper-write" else "ws-write"
+    val scratch = if (mask == null) null else ByteArray(minOf(WRITE_CHUNK_BYTES, payload.size))
+    var offset = 0
+    do {
+        // A slow frame can span many TLS records. Renew only after output.write returns.
+        operation(stage, WRITE_TIMEOUT_MS) {
+            if (offset == 0) output.write(header)
+            val count = minOf(WRITE_CHUNK_BYTES, payload.size - offset)
+            if (scratch != null && mask != null) {
+                for (i in 0 until count) {
+                    scratch[i] = (payload[offset + i].toInt() xor mask[(offset + i) and 3].toInt()).toByte()
+                }
+                output.write(scratch, 0, count)
+            } else {
+                output.write(payload, offset, count)
+            }
+            offset += count
+            if (offset == payload.size) output.flush()
+        }
+    } while (offset < payload.size)
 }
 
 internal fun InputStream.exactly(size: Int): ByteArray {

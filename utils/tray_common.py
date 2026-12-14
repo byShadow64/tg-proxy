@@ -577,6 +577,24 @@ _proxy_diagnostics_state = (0, None)
 PROXY_STOP_TIMEOUT = 5.0
 
 
+def _report_proxy_failure(exc: Exception, on_error: Callable[[str], None]) -> None:
+    from ui.i18n import t
+
+    message, diagnose = diagnose_listen_error(exc)
+
+    def report():
+        on_error(message or t("dashboard.offline"))
+        if diagnose:
+            diagnose()
+
+    # A modal Windows dialog must not keep the failed worker alive or
+    # prevent its event loop from closing while the user is away.
+    if sys.platform == "win32":
+        threading.Thread(target=report, name="proxy-error", daemon=True).start()
+    else:
+        report()
+
+
 def _run_proxy_thread(show_error: Callable[[str], None],
                       stop_requested: Optional[threading.Event] = None,
                       client_owner: Optional[Callable] = None) -> None:
@@ -593,12 +611,9 @@ def _run_proxy_thread(show_error: Callable[[str], None],
             options = {"client_owner": client_owner} if client_owner is not None else {}
             loop.run_until_complete(_run(stop_event=stop_ev, **options))
     except Exception as exc:
-        log.error("Proxy thread crashed: %s", repr(exc))
-        msg, diagnose_called = diagnose_listen_error(exc)
-        if msg:
-            show_error(msg)
-        if diagnose_called:
-            diagnose_called()
+        if stop_requested is None or not stop_requested.is_set():
+            log.error("Proxy thread crashed (%s)", type(exc).__name__)
+            _report_proxy_failure(exc, show_error)
     finally:
         pending = [
             task for task in asyncio.all_tasks(loop)
@@ -617,17 +632,12 @@ def _run_proxy_thread(show_error: Callable[[str], None],
 
 
 def _run_windows_engine(engine, on_error, stop_requested):
-    from ui.i18n import t
-
     try:
         engine.run(stop_requested)
     except Exception as exc:
         if not stop_requested.is_set():
             log.error("Rust proxy stopped unexpectedly (%s)", type(exc).__name__)
-            message, diagnose = diagnose_listen_error(exc)
-            on_error(message or t("dashboard.offline"))
-            if diagnose:
-                diagnose()
+            _report_proxy_failure(exc, on_error)
 
 
 def apply_proxy_config(cfg: dict) -> bool:
@@ -841,10 +851,11 @@ def proxy_listener_ready() -> bool:
     from proxy import tg_ws_proxy
     control = _async_stop
     server = tg_ws_proxy._server_instance
-    if not proxy_running() or control is None or tg_ws_proxy._server_stop_event is not control[1] or server is None:
+    if (not proxy_running() or control is None or tg_ws_proxy._server_stop_event is not control[1]
+            or server is None or stop_requested is None):
         return False
     try:
-        return server.is_serving()
+        return server.is_serving() and not control[1].is_set() and not stop_requested.is_set()
     except (RuntimeError, OSError):
         return False
 

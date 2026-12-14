@@ -27,6 +27,49 @@ from proxy.helper_conn import HelperConnection
 
 
 class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_helper_upload_bounds_buffering_and_preserves_frame_order(self):
+        queued = bytearray()
+        delivered = bytearray()
+        writer = Mock()
+        writer.write.side_effect = queued.extend
+
+        async def drain():
+            self.assertLessEqual(len(queued), 65536 + 4)
+            await asyncio.sleep(0)
+            delivered.extend(queued)
+            queued.clear()
+
+        writer.drain = drain
+        conn = HelperConnection(asyncio.StreamReader(), writer, 'route', 'localhost', 0)
+        parts = [bytes(range(256)) * 4096, b'short', b'', b'z' * 65537]
+        await asyncio.gather(*(conn.send(part) for part in parts))
+        self.assertEqual(delivered, b''.join(len(p).to_bytes(4, 'big') + p for p in parts))
+
+    async def test_stalled_or_cancelled_helper_upload_cannot_reuse_partial_frame(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                writer = Mock()
+                blocked = asyncio.Event()
+
+                async def drain():
+                    if writer.write.call_count == 2:
+                        blocked.set()
+                        await asyncio.Future()
+
+                writer.drain = drain
+                conn = HelperConnection(asyncio.StreamReader(), writer, 'route', 'localhost', 0)
+                with patch('proxy.helper_conn.FRAME_TIMEOUT', 2 if cancel else 0.05):
+                    task = asyncio.create_task(conn.send(b'x' * 200_000))
+                    if cancel:
+                        await asyncio.wait_for(blocked.wait(), 1)
+                        task.cancel()
+                    with self.assertRaises(asyncio.CancelledError if cancel else TimeoutError):
+                        await asyncio.wait_for(task, 1)
+                writer.transport.abort.assert_called_once_with()
+                with self.assertRaises(ConnectionError):
+                    await conn.send(b'new frame')
+                self.assertEqual(writer.write.call_count, 2)
+
     async def test_declared_frame_is_admitted_before_any_body_read(self):
         memory = RelayMemory(16)
         reader = AsyncMock(spec=asyncio.StreamReader)
