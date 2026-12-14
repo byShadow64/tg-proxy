@@ -965,6 +965,8 @@ async fn transfer(
                         },
                         false,
                     ),
+                    // Android handles control frames here. On desktop
+                    // Tungstenite handles Ping internally.
                     Receive::Ping(data) => {
                         send_frame(&progress, async {
                             to_relay.lock().await.control(10, data).await
