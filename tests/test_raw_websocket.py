@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from proxy.raw_websocket import RawWebSocket, WsHandshakeError, _xor_mask
+from proxy.raw_websocket import RawWebSocket, WsHandshakeError, _xor_mask, drain_relay
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -193,6 +193,67 @@ class ParseCloseTest(unittest.TestCase):
         self.assertEqual(RawWebSocket._parse_close(b''), (None, ''))
 
 
+class DrainProgressTest(unittest.IsolatedAsyncioTestCase):
+    async def test_decreasing_buffer_keeps_a_single_drain_alive(self):
+        complete = asyncio.Event()
+        sizes = iter((4096, 3000, 1000, 0))
+
+        def pending():
+            remaining = next(sizes)
+            if not remaining:
+                complete.set()
+            return remaining
+
+        writer = Mock(drain=AsyncMock(side_effect=complete.wait))
+        writer.transport.get_write_buffer_size.side_effect = pending
+        with patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .02):
+            async with asyncio.timeout(1):
+                await drain_relay(writer)
+        writer.drain.assert_awaited_once()
+        self.assertTrue(complete.is_set())
+
+    async def test_stalled_or_growing_buffer_after_progress_times_out(self):
+        for last in (512, 1024, None):
+            writer = Mock(drain=AsyncMock(side_effect=asyncio.Event().wait))
+            sizes = writer.transport.get_write_buffer_size
+            sizes.side_effect = (1024, 512, last)
+            with self.subTest(last=last), patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .02):
+                async with asyncio.timeout(1):
+                    with self.assertRaises(TimeoutError):
+                        await drain_relay(writer)
+                self.assertEqual(sizes.call_count, 3)
+                writer.drain.assert_awaited_once()
+
+    async def test_cancel_during_backpressure_stops_monitoring(self):
+        started = asyncio.Event()
+
+        async def stall():
+            started.set()
+            await asyncio.Future()
+
+        writer = Mock(drain=AsyncMock(side_effect=stall))
+        writer.transport.get_write_buffer_size.return_value = 4096
+        with patch('proxy.raw_websocket.RELAY_WRITE_TIMEOUT', .05):
+            task = asyncio.create_task(drain_relay(writer))
+            await asyncio.wait_for(started.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(.075)
+        writer.transport.get_write_buffer_size.assert_called_once()
+
+    async def test_fast_writes_stay_in_the_callers_task(self):
+        caller = asyncio.current_task()
+
+        async def drain():
+            self.assertIs(caller, asyncio.current_task())
+
+        writer = Mock(drain=drain)
+        for size in (0, 4096):
+            writer.transport.get_write_buffer_size.return_value = size
+            await drain_relay(writer)
+
+
 class CloseCleanupTest(unittest.IsolatedAsyncioTestCase):
     async def test_real_peer_valid_fragments_ping_and_invalid_control(self):
         accepted = asyncio.get_running_loop().create_future()
@@ -307,6 +368,25 @@ class CloseCleanupTest(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(2):
                 with self.assertRaises(TimeoutError):
                     await task
+
+    async def test_continuation_header_alone_does_not_renew_payload_deadline(self):
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        advance = 0
+        reader = asyncio.StreamReader()
+        ws = RawWebSocket(reader, _NullWriter())
+        with (patch.object(loop, 'time', lambda: real_time() + advance),
+              patch.object(loop, 'slow_callback_duration', 300)):
+            reader.feed_data(b'\x02\x01a')
+            task = asyncio.create_task(ws.recv())
+            await asyncio.sleep(0)
+            advance += 100
+            reader.feed_data(b'\x80\x01')
+            await asyncio.sleep(0)
+            advance += 21
+            reader.feed_data(b'b')
+            with self.assertRaises(TimeoutError):
+                await task
 
     async def test_stalled_data_batch_and_pong_writes_end_the_session(self):
         async def stall():

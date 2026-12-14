@@ -700,13 +700,46 @@ async fn first_reply_deadline(
     pending().await
 }
 
-async fn write_boundary(write: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+async fn write_boundary<T>(write: impl Future<Output = io::Result<T>>) -> io::Result<T> {
     let deadline = Instant::now() + WRITE_TIMEOUT;
     let result = timeout_at(deadline, write).await.map_err(timed_out)?;
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
     result
+}
+
+// Keep polling the same send: restarting a partly written WebSocket frame would
+// duplicate bytes. Only successful writes to the transport extend its budget.
+async fn send_frame(
+    progress: &Mutex<Instant>,
+    send: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let mut deadline = Instant::now() + WRITE_TIMEOUT;
+    tokio::pin!(send);
+    loop {
+        let result = timeout_at(deadline, &mut send).await;
+        if Instant::now() >= deadline {
+            deadline = *progress.lock().expect("write progress") + WRITE_TIMEOUT;
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        if let Ok(result) = result {
+            return result;
+        }
+    }
+}
+
+async fn deliver(writer: &mut (impl AsyncWrite + Unpin), mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let n = write_boundary(writer.write(bytes)).await?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[n..];
+    }
+    write_boundary(writer.flush()).await
 }
 
 async fn peer_liveness<F: Future<Output = io::Result<()>>>(
@@ -826,6 +859,7 @@ async fn transfer(
         .map_or(INITIAL_RESPONSE_BUDGET, |route| route.first_reply_window);
     let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
     let (inbound, received) = watch::channel(Instant::now());
+    let progress = Arc::clone(&socket.get_ref().write_progress);
     let mut socket = Some(socket);
     let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
     let outcome = {
@@ -850,7 +884,10 @@ async fn transfer(
         let to_relay = tokio::sync::Mutex::new(to_relay);
         let write_binary = |packet: Vec<u8>| async {
             let written = packet.len();
-            write_boundary(async { to_relay.lock().await.binary(packet).await }).await?;
+            send_frame(&progress, async {
+                to_relay.lock().await.binary(packet).await
+            })
+            .await?;
             stats.add_upload(written);
             Ok::<_, io::Error>(())
         };
@@ -1018,12 +1055,9 @@ async fn transfer(
                     };
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
-                    write_boundary(async {
-                        client_destination.write_all(payload).await?;
-                        client_destination.flush().await
-                    })
-                    .await
-                    .map_err(TransferError::Client)?;
+                    deliver(&mut client_destination, payload)
+                        .await
+                        .map_err(TransferError::Client)?;
                     stats.add_download(payload.len());
                     if let Some(feedback) = media_feedback {
                         let delivered_at = Instant::now();
@@ -1113,6 +1147,7 @@ fn handshake_error(error: tokio_tungstenite::tungstenite::Error) -> io::Error {
 /// WebSocket data normally once CRLF-CRLF has been read.
 pub(crate) struct HeaderBound<S> {
     stream: S,
+    write_progress: Arc<Mutex<Instant>>,
     remaining: Option<usize>,
     marker: u32,
     defer_body: bool,
@@ -1123,6 +1158,7 @@ impl<S> HeaderBound<S> {
     fn new(stream: S, defer_body: bool) -> Self {
         Self {
             stream,
+            write_progress: Arc::new(Mutex::new(Instant::now())),
             remaining: Some(MAX_HEADERS),
             marker: 0,
             defer_body,
@@ -1193,7 +1229,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeaderBound<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let result = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            *self.write_progress.lock().expect("write progress") = Instant::now();
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

@@ -20,10 +20,42 @@ log = logging.getLogger('tg-mtproto-proxy')
 RELAY_WRITE_TIMEOUT = 30.0
 
 
+def _pending_bytes(writer):
+    try:
+        size = writer.transport.get_write_buffer_size()
+    except Exception:
+        # Some stream adapters cannot report a queue size.
+        return None
+    return size if type(size) is int and size >= 0 else None
+
+
 async def drain_relay(writer):
-    """Bound backpressure on a write without timing out an idle connection."""
-    async with asyncio.timeout(RELAY_WRITE_TIMEOUT):
-        await writer.drain()
+    """Keep a single drain pending while the transport's queue shrinks."""
+    pending = _pending_bytes(writer)
+    if not pending:
+        async with asyncio.timeout(RELAY_WRITE_TIMEOUT):
+            await writer.drain()
+        return
+
+    loop = asyncio.get_running_loop()
+    async with asyncio.timeout(None) as deadline:
+        def check_progress():
+            nonlocal pending, timer
+            current = _pending_bytes(writer)
+            if current is None or current >= pending:
+                deadline.reschedule(loop.time())
+                return
+            pending = current
+            timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+
+        # drain() can wait for the low watermark even during a healthy transfer.
+        # Sample only if the write is still blocked after a full timeout period.
+        timer = loop.call_later(RELAY_WRITE_TIMEOUT, check_progress)
+        try:
+            await writer.drain()
+        finally:
+            timer.cancel()
+            del check_progress  # Break the callback's self-reference and release the stream immediately.
 
 
 _st_BB = struct.Struct('>BB')
@@ -454,20 +486,26 @@ class RawWebSocket:
         if loop.time() >= deadline:
             raise TimeoutError("WebSocket frame stalled")
         if opcode < 0x8:
-            payload = await self._read_data(length)
+            payload = await self._read_data(length, deadline)
         return opcode, payload, fin
 
-    async def _read_data(self, length: int) -> bytes:
-        # Refresh on actual progress, even for a slow large media frame.
+    async def _read_data(self, length: int, deadline: float) -> bytes:
+        # A continuation header is not payload progress. Retain the deadline
+        # until bytes arrive, then renew it for each chunk of slow media.
+        loop = asyncio.get_running_loop()
         partial = bytearray()
         while len(partial) < length:
-            async with asyncio.timeout(self.FRAME_TIMEOUT):
+            async with asyncio.timeout_at(deadline):
                 chunk = await self.reader.read(min(65536, length - len(partial)))
+            now = loop.time()
+            if now >= deadline:
+                raise TimeoutError("WebSocket frame stalled")
             if not chunk:
                 raise asyncio.IncompleteReadError(bytes(partial), length)
             if len(chunk) == length:
                 return chunk
             partial.extend(chunk)
+            deadline = now + self.FRAME_TIMEOUT
         return bytes(partial)
 
     async def _read_header(self, hdr: bytes) -> Tuple[int, int, bool]:

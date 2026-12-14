@@ -40,7 +40,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
     /// Only the first byte of a new message can wait indefinitely. Interleaved
     /// control frames and empty fragments cannot extend a pending continuation.
     pub(super) async fn next(&mut self, data: &mut [u8]) -> io::Result<Frame> {
-        if self.remaining == 0 {
+        let deadline = if self.remaining == 0 {
             let (first, deadline) = match self.continuation_deadline {
                 Some(deadline) => (
                     timeout_at(deadline, self.source.read_u8())
@@ -65,10 +65,13 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             if self.remaining == 0 {
                 return Ok(Frame::Data(0));
             }
-        }
+            // A continuation header is not payload progress.
+            deadline
+        } else {
+            Instant::now() + FRAME_PROGRESS_TIMEOUT
+        };
 
         let chunk = data.len().min(self.remaining as usize);
-        let deadline = Instant::now() + FRAME_PROGRESS_TIMEOUT;
         let count = timeout_at(deadline, self.source.read(&mut data[..chunk]))
             .await
             .map_err(super::timed_out)??;

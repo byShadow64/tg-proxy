@@ -830,6 +830,67 @@ async fn idle_is_unlimited_but_incomplete_frames_and_writes_have_deadlines() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn slow_receiver_keeps_partial_writes_alive_without_replaying_data() {
+    let data: Vec<u8> = (0..20).collect();
+    for uplink in [true, false] {
+        let (mut client, mut peer) = tokio::io::duplex(4);
+        let consume = async {
+            let mut received = [0; 20];
+            for block in received.chunks_mut(4) {
+                tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+                peer.read_exact(block).await.unwrap();
+            }
+            assert_eq!(received.as_slice(), data);
+        };
+        let write = async {
+            if uplink {
+                let mut wire = HeaderBound::new(client, false);
+                let progress = Arc::clone(&wire.write_progress);
+                send_frame(&progress, wire.write_all(&data)).await
+            } else {
+                deliver(&mut client, &data).await
+            }
+        };
+        let (result, ()) = tokio::join!(write, consume);
+        result.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_upload_expires_from_the_last_successful_write() {
+    let (client, mut peer) = tokio::io::duplex(4);
+    let mut wire = HeaderBound::new(client, false);
+    let progress = Arc::clone(&wire.write_progress);
+    let start = Instant::now();
+    let (result, _) = tokio::join!(send_frame(&progress, wire.write_all(&[1; 16])), async {
+        tokio::time::sleep(WRITE_TIMEOUT / 2).await;
+        peer.read_exact(&mut [0; 4]).await.unwrap();
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), WRITE_TIMEOUT + WRITE_TIMEOUT / 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuation_header_does_not_buy_another_payload_timeout() {
+    let (mut wire, read) = tokio::io::duplex(16);
+    let mut reader = android::Frames::new(read, 128);
+    let mut data = [0; 8];
+    wire.write_all(&[0x02, 1, 42]).await.unwrap();
+    assert!(matches!(
+        reader.next(&mut data).await.unwrap(),
+        android::Frame::Data(1)
+    ));
+    let start = Instant::now();
+    advance(Duration::from_secs(119)).await;
+    wire.write_all(&[0x80, 1]).await.unwrap();
+    let Err(error) = reader.next(&mut data).await else {
+        panic!("missing continuation payload was accepted");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), Duration::from_secs(120));
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_fragmented_message_cannot_be_kept_open_by_control_frames() {
     let (mut wire, read) = tokio::io::duplex(16);
     let mut reader = android::Frames::new(read, 128);
