@@ -132,8 +132,9 @@ reading a large client frame. The owner can set `--relay-memory-mib` between
 96 and 2048 for a manually managed service. This setting covers relay buffers.
 The OS, TLS and process also need memory.
 A FIFO bounded to two waiters per registered connection admits against both budgets
-atomically. Small downloads cannot overtake an older whole-message upload; cancelling
-a waiter removes it without spending or retaining quota credit.
+atomically. Only the first request waits on a refill timer. Completion or cancellation
+wakes the next request immediately. Small downloads cannot overtake an older
+whole-message upload. Cancelled requests spend no quota credit.
 Every registered message costs at least 4 KiB of billable budget, limiting tiny
 messages to 1,024/s per device and 4,096/s shared after the bounded initial bursts
 at the default rates. Empty registered uploads are rejected before forwarding.

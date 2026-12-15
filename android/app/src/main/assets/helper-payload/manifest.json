@@ -58,8 +58,8 @@
     },
     {
       "path": "helper_server.py",
-      "size": 32395,
-      "sha256": "11a3679f299c5d6eaabe4ffc66ed249668d6d99d5560be27cb7e175b18e6b2b2"
+      "size": 32676,
+      "sha256": "5947a34158b6b113875ecd892a3800f8e8640196542b0bad271aa7ba47aaa1c0"
     },
     {
       "path": "proxy/__init__.py",
@@ -88,8 +88,8 @@
     },
     {
       "path": "proxy/registry_helper.py",
-      "size": 8577,
-      "sha256": "5473c0d146ccfad22e6b5cd96db4b4b185a47a9dd7da76d02b21d15cddd92757"
+      "size": 9451,
+      "sha256": "ec5ef1cc13e62643e6119f8581e119d9f6e885c7270f12e9b3c9c326cecbcd82"
     },
     {
       "path": "proxy/registry_protocol.py",

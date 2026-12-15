@@ -1,7 +1,7 @@
 """Optional Helper lease authorization. Legacy private-token clients stay intact."""
 from __future__ import annotations
 
-import asyncio
+from asyncio import Event, get_running_loop, sleep
 from collections import deque
 from pathlib import Path
 import threading
@@ -123,6 +123,22 @@ class RegistryLeaseAuthorizer:
             raise RegistryError("invalid_data")
         await self.throttle(identifier, max(MIN_REGISTERED_MESSAGE_COST, amount))
 
+    def _delay_and_charge(self, identifier: str, amount: int) -> float:
+        """Only the head calls this, under the budget lock."""
+        device = self._buckets.get(identifier)
+        if device is None or identifier not in self._counts:
+            raise RegistryError("denied")
+        now = time.monotonic()
+        shared = self._shared_bucket
+        for bucket, rate in ((device, self.device_rate), (shared, self.shared_rate)):
+            bucket[0] = min(self._burst(rate), bucket[0] + (now - bucket[1]) * rate)
+            bucket[1] = now
+        delay = max((amount - device[0]) / self.device_rate, (amount - shared[0]) / self.shared_rate, 0)
+        if delay <= 0:
+            device[0] -= amount
+            shared[0] -= amount
+        return delay
+
     async def throttle(self, identifier: str, amount: int):
         """Registered traffic only; shared quota remains effective across new keys.
 
@@ -136,37 +152,44 @@ class RegistryLeaseAuthorizer:
             raise RegistryError("invalid_data")
         if not amount:
             return
-        waiter = object()
         with self._lock:
             if identifier not in self._counts:
                 raise RegistryError("denied")
             # Two relay pumps per admitted connection; no unbounded waiter list.
             if len(self._waiters) >= self.max_registered_connections * 2:
                 raise RegistryError("quota")
+            first = not self._waiters
+            if first:
+                delay = self._delay_and_charge(identifier, amount)
+                if not delay:
+                    return
+            loop = get_running_loop()
+            ready = Event()
+            waiter = (loop, ready)
             self._waiters.append(waiter)
         try:
-            while True:
-                delay = 0.1
+            # Only the head needs a refill timer. A handoff before wait() is
+            # retained by Event, including when a cancelled head exits early.
+            if not first:
+                await ready.wait()
                 with self._lock:
-                    device = self._buckets.get(identifier)
-                    if device is None or identifier not in self._counts:
-                        raise RegistryError("denied")
-                    if self._waiters[0] is waiter:
-                        now = time.monotonic()
-                        shared = self._shared_bucket
-                        for bucket, rate in ((device, self.device_rate), (shared, self.shared_rate)):
-                            bucket[0] = min(self._burst(rate), bucket[0] + (now - bucket[1]) * rate)
-                            bucket[1] = now
-                        delay = max((amount - device[0]) / self.device_rate, (amount - shared[0]) / self.shared_rate, 0)
-                        if delay <= 0:
-                            device[0] -= amount
-                            shared[0] -= amount
-                            self._waiters.popleft()
-                            return
-                await asyncio.sleep(min(delay, 0.1))
+                    delay = self._delay_and_charge(identifier, amount)
+            while delay > 0:
+                await sleep(min(delay, 0.1))
+                with self._lock:
+                    delay = self._delay_and_charge(identifier, amount)
         finally:
+            successor = None
             with self._lock:
-                try:
+                if self._waiters[0] is waiter:
+                    self._waiters.popleft()
+                    if self._waiters:
+                        successor = self._waiters[0]
+                else:
                     self._waiters.remove(waiter)
-                except ValueError:
-                    pass
+            if successor is not None:
+                owner, signal = successor
+                if owner is loop:
+                    signal.set()
+                else:
+                    owner.call_soon_threadsafe(signal.set)

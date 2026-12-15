@@ -1,11 +1,13 @@
 import asyncio
 import datetime
+import gc
 import ipaddress
 import socket
 import ssl
 import tempfile
 import time
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -129,6 +131,70 @@ class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
                     "kws2.web.telegram.org", registry_device="synthetic-device"), 1)
         writer.write.assert_not_called()
         self.assertEqual(helper._relay_memory.used, 0)
+
+    async def test_idle_download_releases_message_and_chunk_views_before_next_receive(self):
+        # bytes itself cannot be weak-referenced. Track an object owned only by
+        # the message, plus any views handed to the writer without copying.
+        class Payload(bytes):
+            pass
+
+        class Marker:
+            pass
+
+        large = STREAM_BUFFER_LIMIT + 11
+        device = "synthetic-device"
+        for secure, registered, size in ((False, None, large), (True, None, large),
+                                          (True, device, 3), (True, device, large)):
+            with self.subTest(secure=secure, registered=registered, size=size):
+                idle = asyncio.Event()
+                owners, views, lengths = [], [], []
+
+                class Upstream:
+                    subprotocol = "binary"
+                    transport = Mock(get_extra_info=Mock(return_value=None))
+
+                    def __aiter__(self):
+                        return self
+
+                    async def recv(self):
+                        if owners:
+                            idle.set()
+                            await asyncio.Future()
+                        data = Payload(size)
+                        data.marker = Marker()
+                        owners.append(weakref.ref(data.marker))
+                        return data
+
+                    __anext__ = recv
+
+                def write(data):
+                    lengths.append(len(data))
+                    if isinstance(data, memoryview):
+                        views.append(weakref.ref(data))
+
+                writer = SimpleNamespace(write=write, drain=AsyncMock())
+                authorizer = AsyncMock()
+                helper = HelperServer("a" * 64, registry_authorizer=authorizer)
+                context = AsyncMock()
+                context.__aenter__.return_value = Upstream()
+                with patch("helper_server._telegram_connect", return_value=context):
+                    task = asyncio.create_task(helper._relay(asyncio.StreamReader(), writer,
+                        "kws2.web.telegram.org", secure=secure, registry_device=registered))
+                    try:
+                        await asyncio.wait_for(idle.wait(), 1)
+                        gc.collect()
+                        self.assertTrue(all(ref() is None for ref in owners + views))
+                        chunks = [STREAM_BUFFER_LIMIT, 11] if registered and size == large else [size]
+                        expected = ([4, 2] if secure else []) + [n for chunk in chunks for n in (4, chunk)]
+                        self.assertEqual(lengths, expected)
+                        self.assertEqual(writer.drain.await_count, len(expected) // 2)
+                        self.assertEqual(len(views), 2 if registered and size == large else 0)
+                        self.assertEqual(authorizer.throttle.await_count, len(views))
+                        self.assertEqual(authorizer.throttle_message.await_count, int(size == 3))
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual(helper._relay_memory.used, 0)
 
     async def test_abnormal_websocket_close_records_direction_and_codes_without_peer_text(self):
         remote_close = Close(1008, "synthetic remote detail")

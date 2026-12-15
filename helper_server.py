@@ -449,11 +449,14 @@ class HelperServer:
                             del payload
 
             async def upstream_to_client() -> None:
+                # The next receive may idle indefinitely. Drop our references
+                # after draining each reply, including views of a large message.
                 if registry_device is None:
                     async for payload in upstream:
                         if isinstance(payload, str):
                             raise ValueError("unexpected_text_frame")
                         await write_frame(writer, payload)
+                        del payload
                 else:
                     from proxy.registry_helper import MIN_REGISTERED_MESSAGE_COST
                     while True:
@@ -463,11 +466,13 @@ class HelperServer:
                         if len(payload) < MIN_REGISTERED_MESSAGE_COST:
                             await self._registry_authorizer.throttle_message(registry_device, len(payload))
                             await write_frame(writer, payload)
-                            continue
-                        for offset in range(0, max(1, len(payload)), STREAM_BUFFER_LIMIT):
-                            part = memoryview(payload)[offset:offset + STREAM_BUFFER_LIMIT]
-                            await self._registry_authorizer.throttle(registry_device, len(part))
-                            await write_frame(writer, part)
+                        else:
+                            for offset in range(0, max(1, len(payload)), STREAM_BUFFER_LIMIT):
+                                part = memoryview(payload)[offset:offset + STREAM_BUFFER_LIMIT]
+                                await self._registry_authorizer.throttle(registry_device, len(part))
+                                await write_frame(writer, part)
+                                del part
+                        del payload
 
             tasks = {
                 asyncio.create_task(client_to_upstream()): "client_to_upstream",
