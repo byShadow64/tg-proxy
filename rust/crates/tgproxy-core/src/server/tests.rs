@@ -105,6 +105,63 @@ async fn only_partial_headers_count_as_invalid_when_a_client_closes_early() {
     .unwrap();
 }
 
+async fn close_empty_probe(listen: SocketAddr, stats: &ProxyStats) {
+    let mut activity = stats.subscribe_activity();
+    let mut probe = TcpStream::connect(listen).await.unwrap();
+    assert_eq!(activity.changed().await, Some(1));
+    probe.shutdown().await.unwrap();
+    assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(activity.changed().await, Some(0));
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.accepted, 1);
+    assert_eq!(snapshot.invalid_handshakes, 0);
+    assert_eq!(snapshot.upstream_failures, 0);
+    assert_eq!(snapshot.tcp_connections, 0);
+}
+
+#[tokio::test]
+async fn empty_probe_returns_the_only_slot_to_the_next_authenticated_client() {
+    timeout(TEST_LIMIT, async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
+            .unwrap()
+            .with_connection_limits(1, 1)
+            .unwrap();
+        config.routes.local_fixture = Some(upstream.local_addr().unwrap());
+        let server = ProxyServer::bind(config).await.unwrap();
+        let listen = server.local_addr().unwrap();
+        let stats = server.stats();
+        let (stop, signal) = watch::channel(false);
+        let run = tokio::spawn(server.run(signal));
+        close_empty_probe(listen, &stats).await;
+
+        // A zero active count alone would not detect a leaked admission permit.
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        let (init, _, mut incoming) = client_init(&SECRET, 2);
+        client.write_all(&init).await.unwrap();
+        let (mut peer, _) = upstream.accept().await.unwrap();
+        let mut relay = [0; INIT_LEN];
+        peer.read_exact(&mut relay).await.unwrap();
+        let (_, mut outgoing) = relay_peer(&relay);
+        let mut reply = *b"ready";
+        outgoing.apply_keystream(&mut reply);
+        peer.write_all(&reply).await.unwrap();
+        client.read_exact(&mut reply).await.unwrap();
+        incoming.apply_keystream(&mut reply);
+        assert_eq!(&reply, b"ready");
+        stop.send(true).unwrap();
+        run.await.unwrap().unwrap();
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.accepted, 2);
+        assert_eq!(snapshot.denied, 0);
+        assert_eq!(snapshot.invalid_handshakes, 0);
+        assert_eq!(snapshot.tcp_connections, 1);
+        assert_eq!(snapshot.active, 0);
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(feature = "websocket")]
 #[test]
 fn failed_websocket_init_counts_once_and_cannot_fall_back() {
@@ -513,6 +570,8 @@ mod masking {
             let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
                 .unwrap()
                 .with_fake_tls_domain("example.org".to_owned())
+                .unwrap()
+                .with_connection_limits(1, 1)
                 .unwrap();
             config.routes.local_fixture = Some(upstream.local_addr().unwrap());
             let server = ProxyServer::bind(config).await.unwrap();
@@ -521,6 +580,7 @@ mod masking {
             let (stop, signal) = watch::channel(false);
             let run = tokio::spawn(server.run(signal));
 
+            close_empty_probe(listen, &stats).await;
             let mut invalid = TcpStream::connect(listen).await.unwrap();
             invalid.write_all(&signed_hello(&[0; 16])).await.unwrap();
             assert_eq!(invalid.read(&mut [0]).await.unwrap(), 0);

@@ -397,8 +397,12 @@ private fun Help(
 ) {
     var showConnectionHelp by rememberSaveable { mutableStateOf(false) }
     var showBackgroundHelp by rememberSaveable { mutableStateOf(false) }
+    var showBatteryGuide by rememberSaveable { mutableStateOf(false) }
     var showHelperHelp by rememberSaveable { mutableStateOf(false) }
     var showDevices by rememberSaveable { mutableStateOf(false) }
+    if (showBatteryGuide) {
+        BatteryGuideDialog(onClose = { showBatteryGuide = false }, onSettings = actions.onOpenBatterySettings)
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("help_content"),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -446,9 +450,17 @@ private fun Help(
                     Text(stringResource(R.string.help_notifications_button))
                 }
                 Spacer(Modifier.height(10.dp))
-                GlassButton(onClick = actions.onOpenBatterySettings,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_battery")) {
-                    Text(stringResource(R.string.help_battery_button))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GlassButton(onClick = actions.onOpenBatterySettings,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("help_battery")) {
+                        Text(stringResource(R.string.help_battery_button))
+                    }
+                    val guideTitle = stringResource(R.string.battery_guide_description)
+                    GlassButton(onClick = { showBatteryGuide = true },
+                        modifier = Modifier.size(48.dp).testTag("battery_guide_open")
+                            .semantics { contentDescription = guideTitle }) {
+                        Glyph(AppIcon.HELP, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 TextButton(onClick = { showDevices = !showDevices },

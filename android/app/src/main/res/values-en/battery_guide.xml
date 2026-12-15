@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="battery_guide_description">How to allow background activity</string>
+    <string name="battery_guide_title">Background activity</string>
+    <string name="battery_guide_close">Close guide</string>
+    <string name="battery_guide_step">Step %1$d of 3</string>
+    <string name="battery_guide_next">Next</string>
+    <string name="battery_guide_prev">Back</string>
+    <string name="battery_guide_settings">Open settings</string>
+    <string name="battery_guide_app_info">App info</string>
+    <string name="battery_guide_open_title">Open TG Proxy app info</string>
+    <string name="battery_guide_open_body">Touch and hold TG Proxy on the home screen and tap ⓘ. Open settings at the end of this guide takes you to the same screen.</string>
+    <string name="battery_guide_miui_menu">Battery saver</string>
+    <string name="battery_guide_hyperos_menu">Battery saver</string>
+    <string name="battery_guide_oneui_menu">Battery</string>
+    <string name="battery_guide_miui_path">Select Battery saver</string>
+    <string name="battery_guide_miui_alt">If missing, look for App battery saver under Battery.</string>
+    <string name="battery_guide_hyperos_path">Open battery settings</string>
+    <string name="battery_guide_hyperos_alt">Look for Battery or App battery saver. You can also go to Settings → Battery → TG Proxy.</string>
+    <string name="battery_guide_oneui_path">Tap Battery</string>
+    <string name="battery_guide_oneui_alt">If there is no ⓘ icon, go to Settings → Apps → TG Proxy → Battery.</string>
+    <string name="battery_guide_samsung_free">Unrestricted</string>
+    <string name="battery_guide_xiaomi_free">No restrictions</string>
+    <string name="battery_guide_optimized">Optimized</string>
+    <string name="battery_guide_recommended">Battery saver (recommended)</string>
+    <string name="battery_guide_restricted">Restricted</string>
+    <string name="battery_guide_select">Select %1$s</string>
+    <string name="battery_guide_final">Use this mode for TG Proxy only if the connection drops in the background. Battery use may increase.</string>
+    <string name="battery_guide_permissions">Permissions</string>
+    <string name="battery_guide_notifications">Notifications</string>
+    <string name="battery_guide_hyperos_free">No restrictions</string>
+    <string name="battery_guide_hyperos_final">Use this mode only if the connection drops in the background. Battery use may increase.</string>
+    <string name="battery_guide_samsung_info">App info</string>
+    <string name="battery_guide_mobile">Mobile data</string>
+    <string name="battery_guide_storage">Storage</string>
+    <string name="battery_guide_miui_title">Background settings</string>
+    <string name="battery_guide_miui_less">Restrict background apps</string>
+    <string name="battery_guide_miui_more">Restrict background activity</string>
+</resources>

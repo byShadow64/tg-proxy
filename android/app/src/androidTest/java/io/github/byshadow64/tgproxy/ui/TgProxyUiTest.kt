@@ -41,6 +41,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -585,15 +586,17 @@ class TgProxyUiTest {
 
         compose.onNodeWithTag("nav_1").performClick()
         scrollTo("routes_content", "field_localPort")
-        compose.onNodeWithTag("field_localPort").performTextReplacement("2443")
-        scrollTo("routes_content", "save_settings")
-        compose.onNodeWithTag("save_settings").assertIsEnabled().performClick()
-        compose.onNodeWithText(text(R.string.ui_restart_title)).assertIsDisplayed()
+        // Keep the IME from pulling the focused editor back over the physical Save tap.
+        setDraftText("field_localPort", "2443")
+        saveDraft()
+        val title = text(R.string.ui_restart_title)
+        compose.waitUntil(4_000) { compose.onAllNodes(hasText(title)).fetchSemanticsNodes().size == 1 }
+        compose.onNodeWithText(title).assertIsDisplayed()
         compose.runOnIdle {
             assertEquals(0, restarts)
             assertEquals(0, saves)
         }
-        compose.onNodeWithText(text(R.string.ui_restart_confirm)).performClick()
+        compose.onNodeWithText(text(R.string.ui_restart_confirm)).assertIsDisplayed().assertIsEnabled().performClick()
         compose.runOnIdle {
             assertEquals(1, restarts)
             assertEquals("2443", appliedPort)
@@ -1122,6 +1125,82 @@ class TgProxyUiTest {
         captureReview("link-$locale", "Link preview with synthetic input; no network or configuration applied",
             compact = true, localeTag = locale, theme = if (dark) "dark" else "light",
             syntheticTokenMasked = true, targetTag = "link_dialog")
+    }
+
+    @Test
+    fun batteryGuideShowsThreeStepsPerSystemAndOnlyOpensSettingsOnRequest() {
+        var settings = 0
+        render(actions = TgProxyActions(onOpenBatterySettings = { settings++ }), localeTag = "ru", dark = false)
+        compose.onNodeWithTag("nav_3").performClick().assertIsSelected()
+        scrollTo("help_content", "help_background_toggle")
+        compose.onNodeWithTag("help_background_toggle").performClick()
+        scrollTo("help_content", "battery_guide_open")
+        compose.onNodeWithTag("battery_guide_open").assertIsDisplayed().assertIsEnabled().performClick()
+
+        val dialog = compose.onNodeWithTag("battery_guide_dialog")
+        val pager = compose.onNodeWithTag("battery_guide_pager")
+        val openSettings = compose.onNodeWithTag("battery_guide_settings")
+        fun checkStep(step: Int) {
+            val tag = "battery_guide_step_$step"
+            // A pager may compose the next illustration before it moves into the viewport.
+            compose.waitUntil(4_000) {
+                compose.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes()
+                    .any { it.boundsInRoot.width > 0f && it.boundsInRoot.height > 0f }
+            }
+            compose.waitForIdle()
+            dialog.assertIsDisplayed()
+            pager.assertIsDisplayed()
+            compose.onNodeWithTag(tag, useUnmergedTree = true).assertIsDisplayed()
+        }
+        checkStep(1)
+        compose.onNode(hasText("Откройте сведения о TG Proxy")).assertIsDisplayed()
+        pager.performTouchInput { swipeLeft(startX = width * .8f, endX = width * .2f) }
+        checkStep(2)
+        pager.performTouchInput { swipeRight(startX = width * .2f, endX = width * .8f) }
+        checkStep(1)
+        for ((index, system) in listOf("miui", "hyperos", "oneui").withIndex()) {
+            val tab = compose.onNodeWithTag("battery_guide_$system")
+            tab.assertIsDisplayed().assertIsEnabled().performClick()
+            for (step in 1..3) {
+                // Switching tabs from the final step must return to the first illustration.
+                checkStep(step)
+                tab.assertIsSelected()
+                compose.runOnIdle { assertEquals(index, settings) }
+                if (step < 3) openSettings.assertDoesNotExist()
+                else openSettings.assertIsDisplayed().assertIsEnabled()
+                captureReview("battery-$system-step-$step", "Battery guide for $system, step $step with a fake settings callback",
+                    localeTag = "ru", theme = "light", targetTag = "battery_guide_dialog")
+                if (step < 3) compose.onNodeWithTag("battery_guide_next").assertIsDisplayed().assertIsEnabled().performClick()
+            }
+            openSettings.performClick()
+            compose.runOnIdle { assertEquals(index + 1, settings) }
+            checkStep(3)
+        }
+        compose.onNodeWithTag("battery_guide_close").assertIsDisplayed().performClick()
+        dialog.assertDoesNotExist()
+        compose.runOnIdle { assertEquals(3, settings) }
+    }
+
+    @Test
+    fun batteryGuideInEnglishUsesTheAppLanguageAndSupportsBack() {
+        render(localeTag = "en", dark = true, compact = true)
+        compose.onNodeWithTag("nav_3").performClick()
+        scrollTo("help_content", "help_background_toggle")
+        compose.onNodeWithTag("help_background_toggle").performClick()
+        scrollTo("help_content", "battery_guide_open")
+        compose.onNodeWithTag("battery_guide_open").performClick()
+        compose.onNodeWithTag("battery_guide_oneui").performClick()
+        compose.onNode(hasText("Open TG Proxy app info")).assertIsDisplayed()
+        compose.onNodeWithTag("battery_guide_prev").assertIsNotEnabled()
+        compose.onNodeWithTag("battery_guide_next").performClick()
+        compose.waitForIdle()
+        compose.onNode(hasText("Tap Battery")).assertIsDisplayed()
+        captureReview("battery-oneui-dark-en", "Samsung app settings in dark mode",
+            localeTag = "en", theme = "dark", targetTag = "battery_guide_dialog")
+        compose.onNodeWithTag("battery_guide_prev").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("battery_guide_prev").assertIsNotEnabled()
+        compose.onNode(hasText("Open TG Proxy app info")).assertIsDisplayed()
     }
 
     @Test
