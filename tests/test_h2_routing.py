@@ -98,7 +98,8 @@ class H2RoutingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cf_route_setups_share_one_deadline_before_trying_direct_tcp(self):
         loop = asyncio.get_running_loop()
-        clock = loop.time()
+        # Keep the fake clock and all whole-second deadlines exactly representable.
+        clock = 1000.0
         attempts = []
 
         async def connect(host, domain, *, timeout, **kwargs):

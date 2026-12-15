@@ -535,10 +535,9 @@ class TgProxyUiTest {
             toggleBounds.bottom <= navigationBounds.top + 1.dp)
         compose.onNodeWithTag("helper_toggle").assertIsOn().performClick().assertIsOff()
         scrollTo("routes_content", "field_localPort")
-        compose.onNodeWithTag("field_localPort").performTextReplacement("2443")
+        setDraftText("field_localPort", "2443")
         compose.onNodeWithTag("helper_toggle").assertIsOff()
-        scrollTo("routes_content", "save_settings")
-        compose.onNodeWithTag("save_settings").performClick()
+        saveDraft()
         compose.runOnIdle {
             assertEquals(false, saved?.helperEnabled)
             assertEquals("2443", saved?.localPort)
@@ -660,11 +659,10 @@ class TgProxyUiTest {
         )) }
         compose.onNodeWithTag("nav_1").performClick()
         assertNoLegacyHelperEditors()
-        compose.onNodeWithTag("field_pairHost").performTextReplacement("9.9.9.9")
+        setDraftText("field_pairHost", "9.9.9.9")
         scrollTo("routes_content", "field_localPort")
-        compose.onNodeWithTag("field_localPort").performTextReplacement("2443")
-        scrollTo("routes_content", "save_settings")
-        compose.onNodeWithTag("save_settings").performClick()
+        setDraftText("field_localPort", "2443")
+        saveDraft()
         compose.runOnIdle {
             assertEquals(0, requests)
             assertEquals(original.helperHost, saved?.helperHost)
@@ -1358,6 +1356,24 @@ class TgProxyUiTest {
                 }
             }
         }
+    }
+
+    // These cases verify what is persisted. Keep the IME from scrolling back to
+    // a focused field while the test moves to the next part of the lazy list.
+    private fun setDraftText(tag: String, value: String) {
+        compose.onNodeWithTag(tag).assertIsEnabled().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.SetText) { assertTrue(it(AnnotatedString(value))) }
+        assertEquals(value, compose.onNodeWithTag(tag).fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+    }
+
+    private fun saveDraft() {
+        scrollTo("routes_content", "save_settings")
+        compose.waitForIdle()
+        val button = compose.onNodeWithTag("save_settings").assertIsDisplayed().assertIsEnabled()
+        val bounds = button.getUnclippedBoundsInRoot()
+        val rail = compose.onNodeWithTag("nav_1").getUnclippedBoundsInRoot()
+        assertTrue("Save target covered by navigation", (bounds.top + bounds.bottom) / 2 < rail.top)
+        button.performClick()
     }
 
     private fun scrollTo(containerTag: String, targetTag: String) {
