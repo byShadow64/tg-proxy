@@ -121,6 +121,15 @@ async fn close_empty_probe(listen: SocketAddr, stats: &ProxyStats) {
 
 #[tokio::test]
 async fn empty_probe_returns_the_only_slot_to_the_next_authenticated_client() {
+    check_single_slot_after_probe(false).await;
+}
+
+#[tokio::test]
+async fn stale_link_after_empty_probe_only_rejects_the_outdated_secret() {
+    check_single_slot_after_probe(true).await;
+}
+
+async fn check_single_slot_after_probe(try_stale_link: bool) {
     timeout(TEST_LIMIT, async {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
@@ -135,8 +144,27 @@ async fn empty_probe_returns_the_only_slot_to_the_next_authenticated_client() {
         let run = tokio::spawn(server.run(signal));
         close_empty_probe(listen, &stats).await;
 
+        let mut activity = stats.subscribe_activity();
+        if try_stale_link {
+            // Observe admission before sending the stale header so the watch
+            // channel cannot coalesce its open and close into one update.
+            let mut stale = TcpStream::connect(listen).await.unwrap();
+            assert_eq!(activity.changed().await, Some(1));
+            let (old_init, _, _) = client_init(&[0xff; 16], 2);
+            stale.write_all(&old_init).await.unwrap();
+            assert_eq!(stale.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(activity.changed().await, Some(0));
+            let snapshot = stats.snapshot();
+            assert_eq!(snapshot.accepted, 2);
+            assert_eq!(snapshot.denied, 0);
+            assert_eq!(snapshot.invalid_handshakes, 1);
+            assert_eq!(snapshot.tcp_connections, 0);
+            assert_eq!(snapshot.upstream_failures, 0);
+        }
+
         // A zero active count alone would not detect a leaked admission permit.
         let mut client = TcpStream::connect(listen).await.unwrap();
+        assert_eq!(activity.changed().await, Some(1));
         let (init, _, mut incoming) = client_init(&SECRET, 2);
         client.write_all(&init).await.unwrap();
         let (mut peer, _) = upstream.accept().await.unwrap();
@@ -151,11 +179,14 @@ async fn empty_probe_returns_the_only_slot_to_the_next_authenticated_client() {
         assert_eq!(&reply, b"ready");
         stop.send(true).unwrap();
         run.await.unwrap().unwrap();
+        assert_eq!(activity.changed().await, Some(0));
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.accepted, 2);
+        let rejected = u64::from(try_stale_link);
+        assert_eq!(snapshot.accepted, 2 + rejected);
         assert_eq!(snapshot.denied, 0);
-        assert_eq!(snapshot.invalid_handshakes, 0);
+        assert_eq!(snapshot.invalid_handshakes, rejected);
         assert_eq!(snapshot.tcp_connections, 1);
+        assert_eq!(snapshot.upstream_failures, 0);
         assert_eq!(snapshot.active, 0);
     })
     .await

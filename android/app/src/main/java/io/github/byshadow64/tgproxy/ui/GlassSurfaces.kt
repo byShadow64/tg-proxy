@@ -26,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.byshadow64.tgproxy.ui.theme.LightGlass
@@ -220,12 +221,15 @@ internal fun GlassAlertDialog(
     text: @Composable (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val resources = LocalResources.current
+    fun localized(content: @Composable () -> Unit): @Composable () -> Unit =
+        { CompositionLocalProvider(LocalResources provides resources, content = content) }
     AlertDialog(
         onDismissRequest = onDismissRequest,
-        confirmButton = confirmButton,
-        dismissButton = dismissButton,
-        title = title,
-        text = text,
+        confirmButton = localized(confirmButton),
+        dismissButton = dismissButton?.let(::localized),
+        title = title?.let(::localized),
+        text = text?.let(::localized),
         modifier = modifier.glassSurface(28.dp, modal = true),
         shape = RoundedCornerShape(28.dp),
         containerColor = Color.Transparent,

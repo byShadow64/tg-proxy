@@ -1003,7 +1003,7 @@ class TgProxyUiTest {
             onOpenImportedTelegramProxy = { opened = it; remote++ },
             onConnectHelperIp = { helper++ }, onOpenTelegram = { local++ },
         ))
-        openLinkDialog()
+        openTelegramLinkDialog()
         compose.onNodeWithTag("field_import_link")
             .performTextReplacement("https://t.me/proxy?server=proxy.example.invalid&port=443&secret=dd$syntheticSecret")
         compose.onNodeWithTag("preview_import_link").performClick()
@@ -1029,7 +1029,7 @@ class TgProxyUiTest {
         var local = 0
         var remote = 0
         compose.setContent { TgProxyApp(state, TgProxyActions(onOpenTelegram = { local++ }, onOpenImportedTelegramProxy = { remote++ })) }
-        openLinkDialog()
+        openTelegramLinkDialog()
         compose.onNodeWithTag("field_import_link").performTextReplacement(
             "tg://proxy?server=127.0.0.1&port=9999&secret=dd0123456789abcdef0123456789abcdef")
         compose.onNodeWithTag("preview_import_link").performClick()
@@ -1037,6 +1037,23 @@ class TgProxyUiTest {
         compose.runOnIdle { assertEquals(0, local); assertEquals(0, remote); state = state.copy(status = ProxyStatus.RUNNING) }
         compose.onNodeWithTag("confirm_import_link").assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals(1, local); assertEquals(0, remote) }
+    }
+
+    @Test
+    fun helperAndTelegramLinksCannotBeConfirmedInTheWrongDialog() {
+        render()
+        openLinkDialog()
+        compose.onNodeWithTag("field_import_link").performTextReplacement(
+            "tg://proxy?server=proxy.example.invalid&port=443&secret=dd0123456789abcdef0123456789abcdef")
+        compose.onNodeWithTag("preview_import_link").performClick()
+        compose.onNodeWithText(text(R.string.link_use_telegram)).assertExists()
+        compose.onNodeWithTag("confirm_import_link").assertDoesNotExist()
+        compose.onNodeWithTag("dismiss_import_link").performClick()
+        openTelegramLinkDialog()
+        compose.onNodeWithTag("field_import_link").performTextReplacement("tgproxy://helper?ip=9.9.9.9")
+        compose.onNodeWithTag("preview_import_link").performClick()
+        compose.onNodeWithText(text(R.string.link_use_helper)).assertExists()
+        compose.onNodeWithTag("confirm_import_link").assertDoesNotExist()
     }
 
     @Test
@@ -1116,7 +1133,7 @@ class TgProxyUiTest {
 
     private fun linkCompact(locale: String, dark: Boolean, link: String) {
         render(compact = true, localeTag = locale, dark = dark)
-        openLinkDialog()
+        if (link.startsWith("tgproxy:")) openLinkDialog() else openTelegramLinkDialog()
         compose.onNodeWithTag("field_import_link").performTextReplacement(link)
         compose.onNodeWithTag("preview_import_link").performClick()
         compose.onNodeWithTag("confirm_import_link").assertIsDisplayed().assertIsEnabled()
@@ -1223,13 +1240,14 @@ class TgProxyUiTest {
         compose.onNodeWithTag("nav_3").performClick()
         // Help is informational: opening it must not enroll a device or start a proxy.
         compose.runOnIdle { assertEquals(0, connections) }
-        // The pager retains an opened topic when we return to Help.
+        scrollTo("help_content", "help_links_toggle")
+        compose.onNodeWithTag("help_links_toggle").performClick()
         scrollTo("help_content", "import_link_help")
         compose.onNodeWithTag("import_link_help").performClick()
         compose.onNodeWithTag("link_dialog").assertIsDisplayed()
         compose.onNodeWithTag("dismiss_import_link").performClick()
-        scrollTo("help_content", "help_helper_toggle")
-        compose.onNodeWithTag("help_helper_toggle").performClick()
+        scrollTo("help_content", "help_links_toggle")
+        compose.onNodeWithTag("help_links_toggle").performClick()
         compose.onNodeWithTag("import_link_help").assertDoesNotExist()
     }
 
@@ -1346,6 +1364,15 @@ class TgProxyUiTest {
         scrollTo("help_content", "help_journal")
         compose.onNodeWithTag("help_journal").performClick()
         compose.onNodeWithTag("nav_2").assertIsSelected()
+    }
+
+    private fun openTelegramLinkDialog() {
+        compose.onNodeWithTag("nav_3").performClick()
+        scrollTo("help_content", "help_links_toggle")
+        compose.onNodeWithTag("help_links_toggle").performClick()
+        scrollTo("help_content", "import_link_help")
+        compose.onNodeWithTag("import_link_help").performClick()
+        compose.onNodeWithTag("link_dialog").assertExists()
     }
 
     private fun openLinkDialog() {
