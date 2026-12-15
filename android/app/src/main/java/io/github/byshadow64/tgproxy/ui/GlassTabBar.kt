@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import io.github.byshadow64.tgproxy.ui.theme.LightGlass
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -230,19 +231,19 @@ internal fun GlassTabBar(
     val currentTab by rememberUpdatedState(selected)
     val selectTab by rememberUpdatedState(onTabSelected)
     val dropTab by rememberUpdatedState(onTabDropped)
-    val selectedTint = if (dark) Color.White else colors.primary
+    val selectedTint = if (dark) Color.White else colors.onPrimaryContainer
 
     val railTint = Brush.verticalGradient(
         listOf(
-            if (dark) Color(0xFF145C47).copy(alpha = 0.85f) else Color(0xFFF8FFFE).copy(alpha = 0.81f),
-            if (dark) Color(0xFF00271F).copy(alpha = 0.83f) else Color(0xFFD8F4EF).copy(alpha = 0.84f),
+            if (dark) Color(0xFF145C47).copy(alpha = 0.85f) else LightGlass.railTop,
+            if (dark) Color(0xFF00271F).copy(alpha = 0.83f) else LightGlass.railBottom,
         ),
     )
     val railEdge = Brush.verticalGradient(
         listOf(
             Color.White.copy(alpha = if (dark) 0.66f else 0.98f),
-            colors.outline.copy(alpha = if (dark) 0.39f else 0.24f),
-            (if (dark) colors.primary else Color.White).copy(alpha = 0.68f),
+            colors.outline.copy(alpha = if (dark) 0.39f else 0.41f),
+            if (dark) colors.primary.copy(alpha = 0.68f) else colors.outline.copy(alpha = 0.50f),
         ),
     )
     Box(
@@ -323,11 +324,14 @@ internal fun GlassTabBar(
             ) {
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
                     Box(Modifier.clip(railShape)) {
-                        val platter = if (dark) Color(0xFF006341) else Color(0xFFACF7D5)
+                        val platter = if (dark) Color(0xFF006341) else LightGlass.lens
                         Box(Modifier.matchParentSize().drawBehind {
                             drawRect(platter, alpha = 0.98f * (1f - geometry().lift))
                         })
-                        lensBackdrop(Modifier.matchParentSize().graphicsLayer { alpha = geometry().lift }) { geometry().lift }
+                        // Keep dark labels legible even as the lens crosses a dark button or graphic.
+                        lensBackdrop(Modifier.matchParentSize().graphicsLayer {
+                            alpha = geometry().lift * if (dark) 1f else LightGlass.LENS_BACKDROP_ALPHA
+                        }) { geometry().lift }
                         Box(Modifier.matchParentSize().lensSheen(dark) { geometry().lift })
                     }
                 }
@@ -382,7 +386,7 @@ internal fun GlassTabBar(
                     }
                 }
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
-                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark) { geometry().lift })
+                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark, colors.primary) { geometry().lift })
                 }
             }
         }
@@ -409,10 +413,10 @@ private fun GlassLensPlacement(
 
 private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache {
     val sheen = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = if (dark) 0.19f else 0.48f),
-        0.26f to Color.White.copy(alpha = if (dark) 0.045f else 0.12f),
+        0f to Color.White.copy(alpha = if (dark) 0.19f else 0.36f),
+        0.26f to Color.White.copy(alpha = if (dark) 0.045f else 0.09f),
         0.55f to Color.Transparent,
-        1f to Color.White.copy(alpha = if (dark) 0.09f else 0.21f),
+        1f to Color.White.copy(alpha = if (dark) 0.09f else 0.13f),
     )
     val flash = if (dark) Color(0xFF6DFFBB) else Color.White
     val flare = listOf(flash.copy(alpha = 0.87f), flash.copy(alpha = 0f))
@@ -431,15 +435,15 @@ private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache
     }
 }
 
-private fun Modifier.lensRim(dark: Boolean, lift: () -> Float) = drawWithCache {
+private fun Modifier.lensRim(dark: Boolean, accent: Color, lift: () -> Float) = drawWithCache {
     val width = 0.9.dp.toPx()
     val inset = width / 2f
     val inner = Size((size.width - width).coerceAtLeast(0f), (size.height - width).coerceAtLeast(0f))
     val edge = Brush.verticalGradient(
         0f to Color.White.copy(alpha = if (dark) 0.56f else 0.78f),
-        0.34f to Color.White.copy(alpha = if (dark) 0.15f else 0.31f),
-        0.66f to Color.White.copy(alpha = if (dark) 0.07f else 0.16f),
-        1f to (if (dark) Color(0xFFBDFFDC) else Color.White).copy(alpha = 0.88f),
+        0.34f to if (dark) Color.White.copy(alpha = 0.15f) else accent.copy(alpha = 0.32f),
+        0.66f to if (dark) Color.White.copy(alpha = 0.07f) else accent.copy(alpha = 0.42f),
+        1f to if (dark) Color(0xFFBDFFDC).copy(alpha = 0.88f) else accent.copy(alpha = 0.62f),
     )
     val stroke = Stroke(width)
     onDrawBehind {

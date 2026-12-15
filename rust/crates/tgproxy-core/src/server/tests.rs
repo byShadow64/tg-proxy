@@ -1,8 +1,197 @@
 use super::*;
 use crate::obfuscated::fixtures::{client_init, relay_peer};
+use tokio::time::timeout;
 
 const SECRET: [u8; 16] = [0x5a; 16];
 const TEST_LIMIT: Duration = Duration::from_secs(3);
+
+#[tokio::test(start_paused = true)]
+async fn transient_accept_errors_back_off_and_keep_the_listener_available() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, accepted) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept(),
+    );
+    let mut replies = [
+        Err(io::ErrorKind::ConnectionReset.into()),
+        Err(io::ErrorKind::OutOfMemory.into()),
+        accepted,
+    ]
+    .into_iter();
+    let start = Instant::now();
+    let (socket, peer) = accept_client(|| std::future::ready(replies.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(peer, client.unwrap().local_addr().unwrap());
+    assert!(start.elapsed() >= Duration::from_millis(75));
+    assert!(socket.nodelay().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_retry_is_cancellable_and_does_not_hide_permanent_errors() {
+    let mut attempts = 0;
+    let cancelled = timeout(
+        Duration::from_millis(100),
+        accept_client(|| {
+            attempts += 1;
+            std::future::ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    assert_eq!(attempts, 3);
+    for (kind, expected) in [
+        (io::ErrorKind::InvalidInput, 1),
+        (io::ErrorKind::PermissionDenied, 1),
+        (io::ErrorKind::Other, 6),
+    ] {
+        attempts = 0;
+        let err = accept_client(|| {
+            attempts += 1;
+            std::future::ready(Err(kind.into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(attempts, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_probes_and_slow_partial_headers_share_one_deadline() {
+    let (mut client, mut peer) = tokio::io::duplex(INIT_LEN);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    assert_eq!(read_client_init(&mut client, deadline).await.unwrap(), None);
+    assert!(Instant::now() >= deadline);
+
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let (result, ()) = tokio::join!(read_client_init(&mut client, deadline), async {
+        tokio::time::sleep(HANDSHAKE_TIMEOUT - Duration::from_secs(1)).await;
+        peer.write_all(&[1]).await.unwrap();
+    },);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() < deadline + Duration::from_millis(10));
+
+    let (mut client, mut peer) = tokio::io::duplex(5);
+    let (result, sent) = tokio::join!(
+        read_client_init(&mut client, Instant::now() + HANDSHAKE_TIMEOUT),
+        peer.write_all(&[7; INIT_LEN]),
+    );
+    sent.unwrap();
+    assert_eq!(result.unwrap(), Some([7; INIT_LEN]));
+}
+
+#[tokio::test]
+async fn only_partial_headers_count_as_invalid_when_a_client_closes_early() {
+    timeout(TEST_LIMIT, async {
+        let (upstream, listen, stats, stop, server) = fixture(|_, _| true).await;
+        for (len, invalid) in [(0, 0), (1, 1), (INIT_LEN - 1, 2)] {
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            client.write_all(&[1; INIT_LEN][..len]).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stats.snapshot().invalid_handshakes, invalid);
+        }
+        assert!(
+            timeout(Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err()
+        );
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(stats.snapshot().active, 0);
+    })
+    .await
+    .unwrap();
+}
+
+async fn close_empty_probe(listen: SocketAddr, stats: &ProxyStats) {
+    let mut activity = stats.subscribe_activity();
+    let mut probe = TcpStream::connect(listen).await.unwrap();
+    assert_eq!(activity.changed().await, Some(1));
+    probe.shutdown().await.unwrap();
+    assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(activity.changed().await, Some(0));
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.accepted, 1);
+    assert_eq!(snapshot.invalid_handshakes, 0);
+    assert_eq!(snapshot.upstream_failures, 0);
+    assert_eq!(snapshot.tcp_connections, 0);
+}
+
+#[tokio::test]
+async fn empty_probe_returns_the_only_slot_to_the_next_authenticated_client() {
+    check_single_slot_after_probe(false).await;
+}
+
+#[tokio::test]
+async fn stale_link_after_empty_probe_only_rejects_the_outdated_secret() {
+    check_single_slot_after_probe(true).await;
+}
+
+async fn check_single_slot_after_probe(try_stale_link: bool) {
+    timeout(TEST_LIMIT, async {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
+            .unwrap()
+            .with_connection_limits(1, 1)
+            .unwrap();
+        config.routes.local_fixture = Some(upstream.local_addr().unwrap());
+        let server = ProxyServer::bind(config).await.unwrap();
+        let listen = server.local_addr().unwrap();
+        let stats = server.stats();
+        let (stop, signal) = watch::channel(false);
+        let run = tokio::spawn(server.run(signal));
+        close_empty_probe(listen, &stats).await;
+
+        let mut activity = stats.subscribe_activity();
+        if try_stale_link {
+            // Observe admission before sending the stale header so the watch
+            // channel cannot coalesce its open and close into one update.
+            let mut stale = TcpStream::connect(listen).await.unwrap();
+            assert_eq!(activity.changed().await, Some(1));
+            let (old_init, _, _) = client_init(&[0xff; 16], 2);
+            stale.write_all(&old_init).await.unwrap();
+            assert_eq!(stale.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(activity.changed().await, Some(0));
+            let snapshot = stats.snapshot();
+            assert_eq!(snapshot.accepted, 2);
+            assert_eq!(snapshot.denied, 0);
+            assert_eq!(snapshot.invalid_handshakes, 1);
+            assert_eq!(snapshot.tcp_connections, 0);
+            assert_eq!(snapshot.upstream_failures, 0);
+        }
+
+        // A zero active count alone would not detect a leaked admission permit.
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        assert_eq!(activity.changed().await, Some(1));
+        let (init, _, mut incoming) = client_init(&SECRET, 2);
+        client.write_all(&init).await.unwrap();
+        let (mut peer, _) = upstream.accept().await.unwrap();
+        let mut relay = [0; INIT_LEN];
+        peer.read_exact(&mut relay).await.unwrap();
+        let (_, mut outgoing) = relay_peer(&relay);
+        let mut reply = *b"ready";
+        outgoing.apply_keystream(&mut reply);
+        peer.write_all(&reply).await.unwrap();
+        client.read_exact(&mut reply).await.unwrap();
+        incoming.apply_keystream(&mut reply);
+        assert_eq!(&reply, b"ready");
+        stop.send(true).unwrap();
+        run.await.unwrap().unwrap();
+        assert_eq!(activity.changed().await, Some(0));
+        let snapshot = stats.snapshot();
+        let rejected = u64::from(try_stale_link);
+        assert_eq!(snapshot.accepted, 2 + rejected);
+        assert_eq!(snapshot.denied, 0);
+        assert_eq!(snapshot.invalid_handshakes, rejected);
+        assert_eq!(snapshot.tcp_connections, 1);
+        assert_eq!(snapshot.upstream_failures, 0);
+        assert_eq!(snapshot.active, 0);
+    })
+    .await
+    .unwrap();
+}
 
 #[cfg(feature = "websocket")]
 #[test]
@@ -412,6 +601,8 @@ mod masking {
             let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
                 .unwrap()
                 .with_fake_tls_domain("example.org".to_owned())
+                .unwrap()
+                .with_connection_limits(1, 1)
                 .unwrap();
             config.routes.local_fixture = Some(upstream.local_addr().unwrap());
             let server = ProxyServer::bind(config).await.unwrap();
@@ -420,6 +611,7 @@ mod masking {
             let (stop, signal) = watch::channel(false);
             let run = tokio::spawn(server.run(signal));
 
+            close_empty_probe(listen, &stats).await;
             let mut invalid = TcpStream::connect(listen).await.unwrap();
             invalid.write_all(&signed_hello(&[0; 16])).await.unwrap();
             assert_eq!(invalid.read(&mut [0]).await.unwrap(), 0);

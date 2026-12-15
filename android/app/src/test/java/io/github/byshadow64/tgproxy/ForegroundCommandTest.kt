@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ForegroundCommandTest {
+    @Test fun reconnectFromNotificationRequiresItsOwnLiveAppliedSession() {
+        val applied = AppSettings(port = 15678, secretHex = "45".repeat(16))
+        try {
+            AppRuntime.running(applied)
+            val first = checkNotNull(AppRuntime.runningSession())
+            assertSame(applied, AppRuntime.reconnectSettings(first, listenerRunning = true))
+            assertNull(AppRuntime.reconnectSettings(first, listenerRunning = false))
+            assertNull(AppRuntime.reconnectSettings(null, listenerRunning = true))
+            AppRuntime.setStatus(io.github.byshadow64.tgproxy.ui.ProxyStatus.STARTING)
+            assertNull(AppRuntime.reconnectSettings(first, listenerRunning = true))
+            AppRuntime.running(applied)
+            val second = checkNotNull(AppRuntime.runningSession())
+            assertNull(AppRuntime.reconnectSettings(first, listenerRunning = true))
+            assertSame(applied, AppRuntime.reconnectSettings(second, listenerRunning = true))
+            AppRuntime.setStatus(io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPING)
+            assertNull(AppRuntime.reconnectSettings(second, listenerRunning = true))
+            AppRuntime.stopped()
+            assertNull(AppRuntime.reconnectSettings(second, listenerRunning = true))
+            AppRuntime.running(applied)
+            assertNull(AppRuntime.reconnectSettings(second, listenerRunning = true))
+        } finally { AppRuntime.stopped() }
+    }
+
     @Test fun delayedApplyCannotRestartAfterStopEvenWhenTheSameProfileStartsAgain() {
         val settings = AppSettings(secretHex = "12".repeat(16))
         val pending = PendingForegroundCommand()

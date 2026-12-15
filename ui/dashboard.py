@@ -24,7 +24,7 @@ from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
-UPLOAD_ACCENT = ("#006478", "#6AEFFC")
+UPLOAD_ACCENT = ("#00628A", "#6AEFFC")
 OVERVIEW_MAX_WIDTH = 1000
 
 
@@ -116,7 +116,7 @@ class DashboardView:
         sidebar_wash = ctk.CTkFrame(sidebar, width=1, height=1, fg_color="transparent")
         sidebar_wash.grid(row=4, column=0, sticky="nsew", padx=8)
         ctk.CTkLabel(sidebar_wash, text="", image=ctk.CTkImage(
-            light_image=_ambient_image("#14B5A7", theme.accent[0], "#10A69C"),
+            light_image=_ambient_image("#12B6A1", theme.accent[0], "#48D8BC"),
             dark_image=_ambient_image("#129DA5", theme.accent[1], "#D5FFF4"),
             size=(168, 170),
         )).place(relx=0.5, rely=0.5, anchor="center")
@@ -159,7 +159,7 @@ class DashboardView:
         body.grid_columnconfigure(0, weight=1)
         self.overview = ctk.CTkScrollableFrame(
             body, fg_color="transparent", corner_radius=0,
-            scrollbar_button_color=theme.glass_edge,
+            scrollbar_button_color=(theme.field_border[0], theme.glass_edge[1]),
             scrollbar_button_hover_color=theme.text_muted,
         )
         self.overview.grid(row=0, column=0, sticky="nsew")
@@ -207,6 +207,7 @@ class DashboardView:
             connection_actions, height=42, corner_radius=13, font=(theme.ui_font_family, 13, "bold"),
             border_spacing=7,
             fg_color=theme.accent, hover_color=theme.accent_hover, text_color=theme.on_accent,
+            text_color_disabled=theme.on_accent_disabled,
             image=icon_image("arrow-right", theme, 16, color="on_accent"),
             compound="right", command=on_telegram,
         ), "dashboard.connect_telegram")
@@ -243,7 +244,8 @@ class DashboardView:
         self.endpoint_port.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 8))
         self.copy_button = self._localized(glass(ctk.CTkButton)(
             endpoint, width=135, height=30, corner_radius=10,
-            fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
+            fg_color=theme.surface_alt, hover_color=(theme.field_hover[0], theme.glass_edge[1]),
+            text_color=theme.text_primary,
             anchor="w", image=icon_image("copy", theme, 14), font=(theme.ui_font_family, 11),
             command=on_copy or self._copy_link,
         ), "dashboard.copy_link")
@@ -333,7 +335,8 @@ class DashboardView:
         self.routes.grid(row=0, column=0, sticky="ew", padx=(14, 0), pady=(9, 0))
         self.restart_button = self._localized(glass(ctk.CTkButton)(
             routing, width=140, height=30, corner_radius=8,
-            fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
+            fg_color=theme.surface_alt, hover_color=(theme.field_hover[0], theme.glass_edge[1]),
+            text_color=theme.text_primary,
             image=icon_image("restart", theme, 15), font=(theme.ui_font_family, 11), command=on_restart,
         ), "dashboard.restart")
         enable_ctk_button_keyboard(self.restart_button, focus_color=theme.accent)
@@ -366,7 +369,7 @@ class DashboardView:
         button = self._localized(glass(self.ctk.CTkButton)(
             parent, height=41, corner_radius=13, anchor="w", border_spacing=12,
             image=icon_image(icon, self.theme, 19), font=(self.theme.ui_font_family, 13),
-            fg_color="transparent", hover_color=self.theme.surface_alt,
+            fg_color="transparent", hover_color=self.theme.secondary_hover,
             text_color=self.theme.text_secondary, command=callback,
         ), key)
         enable_ctk_button_keyboard(button, focus_color=self.theme.accent)
@@ -377,6 +380,8 @@ class DashboardView:
         self.page_title.configure(text=t("logs.title" if self.logs_visible else "dashboard.overview"))
         for button, active in ((self.overview_button, not self.logs_visible), (self.logs_button, self.logs_visible)):
             button.configure(fg_color=self.theme.accent_soft if active else "transparent",
+                             hover_color=(self.theme.selected_hover[0], self.theme.surface_alt[1])
+                             if active else self.theme.secondary_hover,
                              text_color=self.theme.text_primary if active else self.theme.text_secondary)
 
     def _fit_footer(self, event):

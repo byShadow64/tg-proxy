@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="battery_guide_description">Как разрешить работу в фоне</string>
+    <string name="battery_guide_title">Работа в фоне</string>
+    <string name="battery_guide_close">Закрыть подсказку</string>
+    <string name="battery_guide_step">Шаг %1$d из 3</string>
+    <string name="battery_guide_next">Далее</string>
+    <string name="battery_guide_prev">Назад</string>
+    <string name="battery_guide_settings">К настройкам</string>
+    <string name="battery_guide_app_info">О приложении</string>
+    <string name="battery_guide_open_title">Откройте сведения о TG Proxy</string>
+    <string name="battery_guide_open_body">Удерживайте значок TG Proxy на главном экране и нажмите ⓘ. Кнопка «К настройкам» в конце инструкции откроет тот же экран.</string>
+    <string name="battery_guide_miui_menu">Контроль активности</string>
+    <string name="battery_guide_hyperos_menu">Экономия заряда батареи</string>
+    <string name="battery_guide_oneui_menu">Батарея</string>
+    <string name="battery_guide_miui_path">Выберите «Контроль активности»</string>
+    <string name="battery_guide_miui_alt">Если этого пункта нет, откройте «Батарея» и найдите «Контроль активности» там.</string>
+    <string name="battery_guide_hyperos_path">Откройте настройки батареи</string>
+    <string name="battery_guide_hyperos_alt">Пункт может называться «Батарея» или «Контроль активности». Другой путь — «Настройки» → «Батарея» → TG Proxy.</string>
+    <string name="battery_guide_oneui_path">Нажмите «Батарея»</string>
+    <string name="battery_guide_oneui_alt">Если значка ⓘ нет, откройте «Настройки» → «Приложения» → TG Proxy → «Батарея».</string>
+    <string name="battery_guide_samsung_free">Не ограничено</string>
+    <string name="battery_guide_xiaomi_free">Нет ограничений</string>
+    <string name="battery_guide_optimized">Оптимизировано</string>
+    <string name="battery_guide_recommended">Умный режим (рекомендуется)</string>
+    <string name="battery_guide_restricted">Ограничено</string>
+    <string name="battery_guide_select">Выберите «%1$s»</string>
+    <string name="battery_guide_final">Если связь пропадает в фоне, выберите этот режим для TG Proxy. Расход батареи может вырасти.</string>
+    <string name="battery_guide_permissions">Разрешения</string>
+    <string name="battery_guide_notifications">Уведомления</string>
+    <string name="battery_guide_hyperos_free">Без ограничений</string>
+    <string name="battery_guide_hyperos_final">На некоторых моделях — «Нет ограничений». Меняйте режим только при обрывах в фоне. Расход батареи может вырасти.</string>
+    <string name="battery_guide_samsung_info">Информация о приложении</string>
+    <string name="battery_guide_mobile">Мобильные данные</string>
+    <string name="battery_guide_storage">Хранилище</string>
+    <string name="battery_guide_miui_title">Контроль фоновой активности</string>
+    <string name="battery_guide_miui_less">Мягкое ограничение</string>
+    <string name="battery_guide_miui_more">Жесткое ограничение</string>
+</resources>

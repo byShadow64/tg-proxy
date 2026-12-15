@@ -64,7 +64,7 @@
     {
       "path": "proxy/__init__.py",
       "size": 275,
-      "sha256": "a698327ebb63f18d3744286f48d25ea8374e489f3c8304d79ae0dde623b77c8c"
+      "sha256": "b4091083dedbb358eb6fa7f3baa730b493a9652708f2d16a8c3fd2a251f4ff20"
     },
     {
       "path": "proxy/balancer.py",

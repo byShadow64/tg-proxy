@@ -5,6 +5,8 @@ import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +51,41 @@ internal class SessionIo(
     private fun failure(stage: EngineStage?) { failureStage = stage; parent?.failure(stage) }
     private fun timeout(stage: EngineStage?) { timedOut = true; failure(stage); if (activeTransfer) parent?.timeout(stage) }
     fun activateTransfer() { activeTransfer = true }
+
+    /** A local port probe can connect without ever sending an MTProto header. */
+    fun readClientInit(client: Socket, input: InputStream): ByteArray? {
+        val header = ByteArray(64)
+        var received = 0
+        val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(HANDSHAKE_TIMEOUT_MS.toLong())
+        try {
+            // Abort only this socket so the reader can distinguish an empty probe
+            // from a stalled header. finish() must not emit a second timeout.
+            operation("client-init", HANDSHAKE_TIMEOUT_MS, client) {
+                while (received < header.size) {
+                    val remaining = deadline - nanoTime()
+                    if (remaining <= 0) throw SocketTimeoutException()
+                    // A trickle of bytes cannot renew the original read budget.
+                    client.soTimeout = (TimeUnit.NANOSECONDS.toMillis(remaining - 1) + 1).toInt()
+                    val count = input.read(header, received, header.size - received)
+                    if (count < 0) break
+                    received += count
+                    if (deadline - nanoTime() <= 0) throw SocketTimeoutException()
+                }
+            }
+        } catch (timeout: SocketTimeoutException) {
+            if (received > 0) throw timeout
+        } catch (_: EOFException) {
+            // Handle a truncated header just like read() returning -1.
+        } catch (_: SocketException) {
+            // A local reset before setup says nothing about upstream availability.
+        }
+        return when {
+            closed || received == 0 -> null
+            received == header.size -> header
+            else -> header.copyOf(received) // Obfuscated2 rejects an incomplete header before decryption.
+        }
+    }
+
     @Synchronized fun child(): SessionIo {
         if (closed) throw EOFException()
         return SessionIo(this, nanoTime).also(children::add)

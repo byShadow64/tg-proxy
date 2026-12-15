@@ -62,7 +62,7 @@ class SSHSetup:
         self.header_button = glass(ctk.CTkButton)(
             self.frame, text=t("ssh.title"), height=38, corner_radius=10,
             anchor="w", font=(theme.ui_font_family, 12, "bold"),
-            fg_color="transparent", hover_color=theme.field_border, text_color=theme.accent,
+            fg_color="transparent", hover_color=theme.field_hover, text_color=theme.accent,
             image=icon_image("arrow-right", theme, 16, color="accent"), command=self.toggle,
         )
         self.header_button.pack(fill="x", padx=4, pady=4)
@@ -131,12 +131,13 @@ class SSHSetup:
             self.details, text=t("ssh.install"), height=40, corner_radius=10,
             font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent,
             hover_color=theme.accent_hover, text_color=theme.on_accent,
+            text_color_disabled=theme.on_accent_disabled,
             command=self.install,
         )
         self.install_button.pack(fill="x")
         self.progress = ctk.CTkProgressBar(
             self.details, mode="indeterminate", height=4, width=1,
-            fg_color=theme.field_border, progress_color=theme.accent,
+            fg_color=theme.field_hover, progress_color=theme.accent,
         )
         self.status = create_label(
             ctk, self.details, theme, "", size=11, height=1,

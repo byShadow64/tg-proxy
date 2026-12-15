@@ -93,7 +93,7 @@ def build_helper_settings(ctk, root, theme: CtkTheme, config: dict, *,
 
     ctk.CTkOptionMenu(mode_section, variable=mode,
                       values=list(mode_labels.values()), height=42,
-                      fg_color=theme.field_bg, button_color=theme.field_border,
+                      fg_color=theme.field_bg, button_color=theme.field_hover,
                       button_hover_color=theme.accent_soft, text_color=theme.text_primary,
                       dropdown_fg_color=theme.field_bg, dropdown_text_color=theme.text_primary,
                       dropdown_hover_color=theme.accent_soft,

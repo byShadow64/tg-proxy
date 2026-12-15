@@ -57,10 +57,10 @@ def create_action_button(ctk, parent, theme, *, primary=False, **options):
         "height": 42, "corner_radius": 12, "border_width": 1,
         "font": (theme.ui_font_family, 13, "bold" if primary else "normal"),
         "fg_color": theme.accent if primary else theme.field_bg,
-        "hover_color": theme.accent_hover if primary else theme.surface_alt,
+        "hover_color": theme.accent_hover if primary else theme.secondary_hover,
         "text_color": theme.on_accent if primary else theme.text_primary,
         "border_color": theme.accent if primary else theme.field_border,
-        "text_color_disabled": theme.text_muted,
+        "text_color_disabled": theme.on_accent_disabled if primary else theme.text_muted,
     }
     styles.update(options)
     button = glass(ctk.CTkButton, primary=primary)(parent, **styles)
@@ -119,7 +119,7 @@ def create_combobox(ctk, parent, theme, *, variable, values, command=None):
         text_color=theme.text_primary, text_color_disabled=theme.text_muted,
         fg_color=theme.field_bg,
         border_width=1, border_color=theme.field_border,
-        button_color=theme.surface_alt, button_hover_color=theme.field_border,
+        button_color=theme.surface_alt, button_hover_color=theme.field_hover,
         dropdown_fg_color=theme.surface,
         dropdown_text_color=theme.text_primary,
         dropdown_hover_color=theme.accent_soft,

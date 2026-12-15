@@ -8,31 +8,52 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF006442),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFB7F6DF),
-    onPrimaryContainer = Color(0xFF003B29),
-    secondary = Color(0xFF006473),
-    secondaryContainer = Color(0xFFC1F3F4),
-    onSecondaryContainer = Color(0xFF003E47),
-    background = Color(0xFFE6F7F6),
-    onBackground = Color(0xFF081E24),
-    surface = Color(0xFFF9FFFF),
-    onSurface = Color(0xFF081E24),
-    surfaceVariant = Color(0xFFD3EFE9),
-    surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFF0FCFA),
-    surfaceContainer = Color(0xFFE8F7F5),
-    surfaceContainerHigh = Color(0xFFD8F4EB),
-    surfaceContainerHighest = Color(0xFFCEEAE6),
-    onSurfaceVariant = Color(0xFF223D43),
-    outline = Color(0xFF52766E),
-    outlineVariant = Color(0xFFA3C8BF),
-    error = Color(0xFFAD343A),
-    errorContainer = Color(0xFFFFDAD9),
-    onErrorContainer = Color(0xFF680D18),
+internal val LightColors = lightColorScheme(
+    primary = Color(0xFF005D43),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFC8F5E3),
+    onPrimaryContainer = Color(0xFF003E30),
+    secondary = Color(0xFF005975),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFD4F1F8),
+    onSecondaryContainer = Color(0xFF073C4B),
+    background = Color(0xFFDCEFEB),
+    onBackground = Color(0xFF0B2829),
+    surface = Color(0xFFFCFFFE),
+    onSurface = Color(0xFF0B2829),
+    surfaceVariant = Color(0xFFDEEFEB),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF5FCFA),
+    surfaceContainer = Color(0xFFEDF8F5),
+    surfaceContainerHigh = Color(0xFFE1F2EF),
+    surfaceContainerHighest = Color(0xFFD2EAE5),
+    onSurfaceVariant = Color(0xFF233F43),
+    outline = Color(0xFF4F716E),
+    outlineVariant = Color(0xFF82ABA3),
+    inverseSurface = Color(0xFF143D38),
+    inverseOnSurface = Color(0xFFF3FFFA),
+    inversePrimary = Color(0xFF85EDC5),
+    error = Color(0xFF94253D),
+    errorContainer = Color(0xFFFDE5E8),
+    onErrorContainer = Color(0xFF630E23),
 )
+
+/** Light glass uses translucent layers in addition to the opaque Material color roles. */
+internal object LightGlass {
+    val topGlow = Color(0xFF92E8CD).copy(alpha = 0.53f)
+    val bottomGlow = Color(0xFF7ED9DF).copy(alpha = 0.36f)
+    val action = listOf(Color(0xFF006950), Color(0xFF00563F), Color(0xFF004D3A), Color(0xFF006349))
+    val actionGloss = Color.White.copy(alpha = 0.09f)
+    val actionGlint = Color(0xFF63FFD1).copy(alpha = 0.065f)
+    val disabledInk = Color(0xFF48625F)
+    val disabledFill = Color(0xFFDDE9E7)
+    val warning = Color(0xFF784300)
+    val railTop = Color(0xFFFBFFFE).copy(alpha = 0.90f)
+    val railBottom = Color(0xFFD9F1EC).copy(alpha = 0.92f)
+    val lens = Color(0xFF89E9C9)
+    const val LENS_BACKDROP_ALPHA = 0.22f
+    const val GRAPH_BASELINE_ALPHA = 0.70f
+}
 
 private val DarkColors = darkColorScheme(
     primary = Color(0xFF7CFFCD),

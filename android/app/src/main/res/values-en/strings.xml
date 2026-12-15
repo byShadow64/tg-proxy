@@ -32,7 +32,7 @@
     <string name="ui_copy_telegram_link">Copy link</string>
     <string name="ui_telegram_stopped_hint">Start the proxy first.</string>
     <string name="ui_background_title">Background operation</string>
-    <string name="ui_background_body">Disable the proxy in Telegram before stopping it from the notification.</string>
+    <string name="ui_background_body">Reconnect or stop the proxy from its notification. Disable the proxy in Telegram before stopping it.</string>
     <string name="ui_routes_title">Connection</string>
     <string name="ui_routes_subtitle">Your server and proxy settings.</string>
     <string name="ui_saved">Saved</string>

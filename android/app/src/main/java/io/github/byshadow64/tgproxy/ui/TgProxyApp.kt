@@ -112,6 +112,7 @@ import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.ConnectionAvailability
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
+import io.github.byshadow64.tgproxy.ui.theme.LightGlass
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 
@@ -184,22 +185,21 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
         var helperIp by remember(state.settings.helperHost, state.settings.helperRegistryManaged) {
             mutableStateOf(if (state.settings.helperRegistryManaged) state.settings.helperHost else "")
         }
-        var showLinkImport by remember { mutableStateOf(false) }
+        var linkPurpose by remember { mutableStateOf<LinkPurpose?>(null) }
         var incomingPreview by remember { mutableStateOf<HelperIpLink?>(null) }
-        val openLinkImport = { incomingPreview = null; showLinkImport = true }
         LaunchedEffect(state.incomingHelperLink) {
             state.incomingHelperLink?.let {
                 incomingPreview = it
-                showLinkImport = true
+                linkPurpose = LinkPurpose.HELPER
                 actions.onConsumeIncomingHelperLink()
             }
         }
         val labels = listOf(stringResource(R.string.ui_overview), stringResource(R.string.nav_routes),
             stringResource(R.string.ui_journal), stringResource(R.string.help_tab))
         val icons = listOf(AppIcon.OVERVIEW, AppIcon.ROUTES, AppIcon.JOURNAL, AppIcon.HELP)
-        if (showLinkImport) {
-            LinkImportDialog(state, actions, incomingPreview,
-                onDismiss = { showLinkImport = false; incomingPreview = null },
+        linkPurpose?.let { purpose ->
+            LinkImportDialog(state, actions, purpose, incomingPreview,
+                onDismiss = { linkPurpose = null; incomingPreview = null },
                 onHelperConfirmed = { selectTab(1) },
             )
         }
@@ -274,12 +274,12 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                                 helperIp = helperIp,
                                 onHelperIpChange = { helperIp = it },
                                 actions = actions,
-                                onImportLink = openLinkImport,
+                                onImportLink = { linkPurpose = LinkPurpose.HELPER },
                                 contentPadding = pagePadding,
                                 modifier = Modifier.onFocusChanged { routesHasFocus = it.hasFocus }.focusGroup(),
                             )
                             2 -> Journal(state, actions, pagePadding)
-                            else -> Help(state.update, actions, openLinkImport, selectTab, pagePadding)
+                            else -> Help(state.update, actions, { linkPurpose = LinkPurpose.TELEGRAM }, selectTab, pagePadding)
                         }
                     }
                 }
@@ -288,18 +288,22 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
     }
 }
 
+private enum class LinkPurpose { HELPER, TELEGRAM }
+
 @Composable
 private fun LinkImportDialog(
     state: TgProxyUiState,
     actions: TgProxyActions,
+    purpose: LinkPurpose,
     initial: HelperIpLink?,
     onDismiss: () -> Unit,
     onHelperConfirmed: () -> Unit,
 ) {
     // A pasted Telegram link contains a secret. No saved state or automatic clipboard access.
-    var input by remember(initial) { mutableStateOf(initial?.uri.orEmpty()) }
-    var parsed by remember(initial) { mutableStateOf<ParsedProxyLink?>(initial) }
-    var invalid by remember(initial) { mutableStateOf(false) }
+    val helper = purpose == LinkPurpose.HELPER
+    var input by remember(purpose, initial) { mutableStateOf(initial?.uri.orEmpty()) }
+    var parsed by remember(purpose, initial) { mutableStateOf<ParsedProxyLink?>(initial) }
+    var error by remember(purpose, initial) { mutableStateOf<Int?>(null) }
     val preview = parsed
     val busy = state.isSaving || state.pairingStatus == PairingStatus.CONNECTING ||
         state.status in setOf(ProxyStatus.STARTING, ProxyStatus.STOPPING) ||
@@ -314,32 +318,40 @@ private fun LinkImportDialog(
     GlassAlertDialog(
         modifier = Modifier.widthIn(max = (LocalConfiguration.current.screenWidthDp - 32).coerceAtLeast(280).dp).testTag("link_dialog"),
         onDismissRequest = { dismiss() },
-        title = { Text(stringResource(R.string.link_title)) },
+        title = { Text(stringResource(if (helper) R.string.link_title else R.string.link_telegram_title)) },
         text = {
             Column(Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { input = it.take(ProxyLinkParser.MAX_LINK_LENGTH + 1); parsed = null; invalid = false },
+                    onValueChange = { input = it.take(ProxyLinkParser.MAX_LINK_LENGTH + 1); parsed = null; error = null },
                     label = { Text(stringResource(R.string.link_input)) },
                     keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth().testTag("field_import_link"),
                     maxLines = 3,
-                    isError = invalid,
+                    isError = error != null,
                     shape = RoundedCornerShape(14.dp),
                     colors = glassFieldColors(),
                 )
-                BodyText(stringResource(R.string.link_formats))
+                if (preview == null && error == null) {
+                    BodyText(stringResource(if (helper) R.string.link_helper_hint else R.string.link_formats))
+                }
                 GlassButton(
                     onClick = {
-                        parsed = runCatching { ProxyLinkParser.parse(input) }.getOrNull()
-                        invalid = parsed == null
+                        val link = runCatching { ProxyLinkParser.parse(input) }.getOrNull()
+                        error = when {
+                            link == null -> R.string.link_invalid
+                            helper && link is TelegramProxyLink -> R.string.link_use_telegram
+                            !helper && link is HelperIpLink -> R.string.link_use_helper
+                            else -> null
+                        }
+                        parsed = link.takeIf { error == null }
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("preview_import_link"),
                     enabled = input.isNotBlank(),
                 ) { Text(stringResource(R.string.link_preview_button)) }
-                if (invalid) Notice(stringResource(R.string.link_invalid), error = true)
+                error?.let { Notice(stringResource(it), error = true) }
                 when (preview) {
                     is HelperIpLink -> {
                         Text(stringResource(R.string.link_helper_title), fontWeight = FontWeight.SemiBold)
@@ -358,7 +370,6 @@ private fun LinkImportDialog(
                     }
                     null -> Unit
                 }
-                BodyText(stringResource(R.string.link_format_only))
             }
         },
         confirmButton = {
@@ -396,8 +407,13 @@ private fun Help(
 ) {
     var showConnectionHelp by rememberSaveable { mutableStateOf(false) }
     var showBackgroundHelp by rememberSaveable { mutableStateOf(false) }
+    var showBatteryGuide by rememberSaveable { mutableStateOf(false) }
     var showHelperHelp by rememberSaveable { mutableStateOf(false) }
+    var showTelegramLinks by rememberSaveable { mutableStateOf(false) }
     var showDevices by rememberSaveable { mutableStateOf(false) }
+    if (showBatteryGuide) {
+        BatteryGuideDialog(onClose = { showBatteryGuide = false }, onSettings = actions.onOpenBatterySettings)
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("help_content"),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -445,9 +461,17 @@ private fun Help(
                     Text(stringResource(R.string.help_notifications_button))
                 }
                 Spacer(Modifier.height(10.dp))
-                GlassButton(onClick = actions.onOpenBatterySettings,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_battery")) {
-                    Text(stringResource(R.string.help_battery_button))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    GlassButton(onClick = actions.onOpenBatterySettings,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("help_battery")) {
+                        Text(stringResource(R.string.help_battery_button))
+                    }
+                    val guideTitle = stringResource(R.string.battery_guide_description)
+                    GlassButton(onClick = { showBatteryGuide = true },
+                        modifier = Modifier.size(48.dp).testTag("battery_guide_open")
+                            .semantics { contentDescription = guideTitle }) {
+                        Glyph(AppIcon.HELP, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 TextButton(onClick = { showDevices = !showDevices },
@@ -474,10 +498,16 @@ private fun Help(
                 TextButton(onClick = { onNavigate(1) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_routes")) {
                     Text(stringResource(R.string.help_routes_button))
                 }
-                Spacer(Modifier.height(6.dp))
+            }
+        }
+        item(key = "help_telegram_links") {
+            HelpTopic(AppIcon.TELEGRAM, stringResource(R.string.link_telegram_topic),
+                showTelegramLinks, { showTelegramLinks = !showTelegramLinks }, "help_links_toggle") {
+                BodyText(stringResource(R.string.link_format_only))
+                Spacer(Modifier.height(10.dp))
                 GlassButton(onClick = onImportLink,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_help")) {
-                    Text(stringResource(R.string.link_open))
+                    Text(stringResource(R.string.link_telegram_action))
                 }
             }
         }
@@ -1100,7 +1130,7 @@ private fun JournalEvent(entry: JournalEntry) {
 @Composable
 private fun logColor(level: LogLevel): Color = when (level) {
     LogLevel.INFO -> MaterialTheme.colorScheme.primary
-    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else Color(0xFF8A5900)
+    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else LightGlass.warning
     LogLevel.ERROR -> MaterialTheme.colorScheme.error
 }
 

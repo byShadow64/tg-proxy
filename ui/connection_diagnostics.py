@@ -87,7 +87,7 @@ class ConnectionDiagnostics:
         self.check_button = glass(ctk.CTkButton)(
             controls, text="", height=36, width=180, corner_radius=9,
             font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_soft,
-            hover_color=theme.glass_glow, text_color=theme.accent,
+            hover_color=theme.selected_hover, text_color=theme.accent,
             image=icon_image("connection", theme, 16, color="accent"), command=self.start,
         )
         self.check_button.grid(row=0, column=0, sticky="w")

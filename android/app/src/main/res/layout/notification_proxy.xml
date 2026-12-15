@@ -8,6 +8,11 @@
             style="@style/TextAppearance.Compat.Notification.Title"
             android:text="TG Proxy" android:textSize="16sp" android:textStyle="bold" android:maxLines="1" android:ellipsize="end" />
     </LinearLayout>
+    <ImageButton android:id="@+id/notification_reconnect"
+        android:layout_width="48dp" android:layout_height="48dp" android:visibility="gone"
+        android:src="@drawable/ic_notification_reconnect" android:scaleType="center"
+        android:contentDescription="@string/connection_reconnect"
+        android:background="?android:attr/selectableItemBackgroundBorderless" />
     <TextView android:id="@+id/notification_stop" android:layout_width="wrap_content" android:layout_height="match_parent"
         android:minWidth="96dp" android:gravity="center" android:paddingHorizontal="12dp" android:text="@string/service_stop"
         style="@style/TextAppearance.Compat.Notification"
