@@ -127,9 +127,9 @@ def install_tray_config_form(
         command=select_page, height=40, corner_radius=13, border_width=4,
         font=(theme.ui_font_family, 12, "bold"),
         fg_color=theme.field_bg, selected_color=theme.accent_soft,
-        selected_hover_color=theme.glass_glow,
+        selected_hover_color=theme.selected_hover,
         unselected_color=theme.field_bg,
-        unselected_hover_color=theme.surface_alt,
+        unselected_hover_color=theme.secondary_hover,
         text_color=theme.text_primary, text_color_disabled=theme.text_secondary,
     )
     navigation.pack(fill="x", padx=8, pady=5)
@@ -477,7 +477,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
     _cf_test_widget = glass(ctk.CTkButton)(
         cf_row, text=t("button.test"), width=74, height=34,
         font=(theme.ui_font_family, 13), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
         command=_on_cf_test,
     )
@@ -512,7 +512,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
     glass(ctk.CTkButton)(
         cf_custom_row, text="?", width=28, height=32,
         font=(theme.ui_font_family, 14), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
         command=lambda: webbrowser.open(_get_doc_url("CfProxy")),
     ).pack(side="right")
@@ -604,7 +604,7 @@ def _create_cfworker(ctk, frame, theme, cfg, default_config, no_secure_var):
     glass(ctk.CTkButton)(
         cf_worker_input, text="?", width=28, height=32,
         font=(theme.ui_font_family, 14), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
         command=lambda: webbrowser.open(_get_doc_url("CfWorker")),
     ).pack(side="right")
@@ -612,7 +612,7 @@ def _create_cfworker(ctk, frame, theme, cfg, default_config, no_secure_var):
     _cfworker_test_widget = glass(ctk.CTkButton)(
         cf_worker_row, text=t("button.test"), width=74, height=34,
         font=(theme.ui_font_family, 13), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
         command=_on_cfworker_test,
     )
@@ -703,7 +703,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
     check_button = glass(ctk.CTkButton)(
         upd_inner, text=t("button.check_updates"), height=32,
         font=(theme.ui_font_family, 13), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1, border_color=theme.field_border,
         command=check,
     )
@@ -713,7 +713,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
     release_button = glass(ctk.CTkButton)(
         upd_btn_row, text=t("button.open_release"), height=32,
         font=(theme.ui_font_family, 13), corner_radius=8,
-        fg_color=theme.field_bg, hover_color=theme.field_border,
+        fg_color=theme.field_bg, hover_color=theme.field_hover,
         text_color=theme.text_primary, border_width=1,
         border_color=theme.field_border,
     )
@@ -722,7 +722,8 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         upd_btn_row, text=t("button.update"), height=32,
         font=(theme.ui_font_family, 13, "bold"), corner_radius=8,
         fg_color=theme.accent, hover_color=theme.accent_hover,
-        text_color=theme.accent_text, command=on_update_click,
+        text_color=theme.accent_text, text_color_disabled=theme.on_accent_disabled,
+        command=on_update_click,
     )
 
     def refresh():

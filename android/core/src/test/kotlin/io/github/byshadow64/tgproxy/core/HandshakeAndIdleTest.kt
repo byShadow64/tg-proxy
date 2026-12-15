@@ -2,7 +2,13 @@ package io.github.byshadow64.tgproxy.core
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.io.SequenceInputStream
+import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
@@ -13,6 +19,112 @@ import java.util.concurrent.atomic.AtomicLong
 
 class HandshakeAndIdleTest {
     private val secret = "31".repeat(16)
+
+    @Test fun emptyProbeIsQuietAndTruncatedHeadersNeverDialOrOccupyTheNextSlot() {
+        val port = freePort()
+        val events = CopyOnWriteArrayList<EngineEvent>()
+        val dials = AtomicInteger()
+        val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { _, _ ->
+            dials.incrementAndGet()
+            error("Incomplete client header")
+        }
+        val init = clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2)
+        ProxyEngine(EngineConfig(port, secret, maxConnections = 1), connector, events::add).use { engine ->
+            engine.start()
+            for ((index, size) in listOf(0, 1, 63, 0).withIndex()) {
+                Socket("127.0.0.1", port).use { client ->
+                    client.soTimeout = 2_000
+                    if (size != 0) client.getOutputStream().write(init, 0, size)
+                    client.shutdownOutput()
+                    assertEquals(-1, client.getInputStream().read())
+                }
+                await { events.count { it.code == EventCode.CONNECTION_CLOSED } == index + 1 }
+                assertEquals(0, engine.snapshot().activeConnections)
+            }
+            assertEquals(0, dials.get())
+            val failures = events.filterNot { it.code in setOf(EventCode.STARTED, EventCode.CONNECTION_OPENED, EventCode.CONNECTION_CLOSED) }
+            assertEquals(2, failures.size)
+            assertTrue(failures.all { it.code == EventCode.INVALID_HANDSHAKE &&
+                it.stage == EngineStage.CLIENT_HANDSHAKE && it.handshakeFailure == HandshakeFailure.INVALID_LENGTH })
+        }
+    }
+
+    @Test fun resetOrReadTimeoutOnlyReportsAStartedClientHeaderOnce() {
+        for (prefix in listOf(0, 7)) for (timeout in listOf(false, true)) {
+            val input = SequenceInputStream(ByteArrayInputStream(ByteArray(prefix)), object : InputStream() {
+                override fun read(): Int = if (timeout) throw SocketTimeoutException() else throw SocketException()
+            })
+            val client = object : Socket() {
+                override fun getInputStream(): InputStream = input
+                override fun setTcpNoDelay(on: Boolean) = Unit
+                override fun setSoTimeout(timeout: Int) = Unit
+            }
+            val server = object : ServerSocket() {
+                private var first = true
+                override fun accept(): Socket {
+                    if (!first) return super.accept()
+                    first = false
+                    return client
+                }
+            }
+            val events = CopyOnWriteArrayList<EngineEvent>()
+            ProxyEngine(EngineConfig(freePort(), secret), listenerSocket = { server }, listener = events::add).use { engine ->
+                engine.start()
+                await { events.any { it.code == EventCode.CONNECTION_CLOSED } }
+                assertTrue(client.isClosed)
+                assertEquals(0, engine.snapshot().activeConnections)
+                val failures = events.filterNot { it.code in setOf(EventCode.STARTED, EventCode.CONNECTION_OPENED, EventCode.CONNECTION_CLOSED) }
+                if (prefix == 0) assertTrue(failures.isEmpty()) else {
+                    val failure = failures.single()
+                    assertEquals(EngineStage.CLIENT_HANDSHAKE, failure.stage)
+                    assertEquals(if (timeout) EventCode.TIMEOUT else EventCode.INVALID_HANDSHAKE, failure.code)
+                    assertEquals(if (timeout) null else HandshakeFailure.INVALID_LENGTH, failure.handshakeFailure)
+                }
+            }
+        }
+    }
+
+    @Test fun clientHeaderUsesOneDeadlineEvenWhenTheLastReadReturnsAllRemainingBytes() {
+        val init = clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2)
+        for (late in listOf(false, true)) {
+            var now = 0L
+            SessionIo(nanoTime = { now }).use { io ->
+                val client = io.track(Socket())
+                val input = object : ByteArrayInputStream(init + byteArrayOf(77)) {
+                    override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                        assertEquals(if (offset == 0) HANDSHAKE_TIMEOUT_MS else 1, client.soTimeout)
+                        val elapsed = if (offset > 0 && late) HANDSHAKE_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS - 1
+                        now = TimeUnit.MILLISECONDS.toNanos(elapsed.toLong())
+                        return super.read(bytes, offset, if (offset == 0) 1 else length)
+                    }
+                }
+                if (late) {
+                    assertThrows(SocketTimeoutException::class.java) { io.readClientInit(client, input) }
+                    assertEquals(EngineStage.CLIENT_HANDSHAKE, io.failureStage)
+                } else {
+                    assertArrayEquals(init, io.readClientInit(client, input))
+                    assertEquals(77, input.read())
+                }
+            }
+        }
+    }
+
+    @Test fun watchdogWinsRacingReadWithoutASecondFinishTimeoutOrDial() {
+        for (bytes in listOf(0, 64)) SessionIo().use { io ->
+            val client = io.track(Socket())
+            val input = object : ByteArrayInputStream(ByteArray(bytes)) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    io.expire(Long.MAX_VALUE)
+                    return super.read(buffer, offset, length)
+                }
+            }
+            if (bytes == 0) assertNull(io.readClientInit(client, input))
+            else assertThrows(SocketTimeoutException::class.java) { io.readClientInit(client, input) }
+            assertTrue(client.isClosed)
+            assertFalse(io.timedOut)
+            assertEquals(EngineStage.CLIENT_HANDSHAKE, io.failureStage)
+        }
+    }
 
     @Test fun parserSeparatesWrongSecretAndMissingDcWithoutAcceptingEither() {
         for (protocol in TransportProtocol.entries) {

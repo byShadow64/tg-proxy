@@ -112,6 +112,7 @@ import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.ConnectionAvailability
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
+import io.github.byshadow64.tgproxy.ui.theme.LightGlass
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 
@@ -1100,7 +1101,7 @@ private fun JournalEvent(entry: JournalEntry) {
 @Composable
 private fun logColor(level: LogLevel): Color = when (level) {
     LogLevel.INFO -> MaterialTheme.colorScheme.primary
-    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else Color(0xFF8A5900)
+    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else LightGlass.warning
     LogLevel.ERROR -> MaterialTheme.colorScheme.error
 }
 

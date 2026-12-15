@@ -24,7 +24,7 @@
     <string name="event_helper_connected">Защищённый транспорт через Helper установлен.</string>
     <string name="event_connection_closed">Локальное подключение закрыто.</string>
     <string name="event_connection_limit">Достигнут лимит одновременных подключений.</string>
-    <string name="event_invalid_handshake">Подключение отклонено: неверный MTProto handshake.</string>
+    <string name="event_invalid_handshake">Не удалось прочитать заголовок MTProto.</string>
     <string name="event_unsupported_dc">Этот дата-центр пока не поддерживается.</string>
     <string name="event_unavailable">Маршрут недоступен. Проверьте сеть и параметры маршрута.</string>
     <string name="event_pin_mismatch">Сертификат Helper не совпал с отпечатком. Токен не передан.</string>
@@ -37,7 +37,7 @@
     <string name="event_protocol_error">Маршрут вернул некорректные данные протокола.</string>
     <string name="event_timeout">Время ожидания соединения истекло.</string>
     <string name="event_first_reply_timeout">Маршрут не ответил на первый пакет. Telegram может повторить подключение.</string>
-    <string name="event_client_timeout">Telegram не завершил начальное подключение вовремя.</string>
+    <string name="event_client_timeout">Локальный клиент начал подключение, но не передал весь заголовок за 15 секунд.</string>
     <string name="event_frame_timeout">Передача кадра остановилась: время ожидания истекло.</string>
     <string name="service_pair_address">Введите IP-адрес Helper. При необходимости добавьте :порт.</string>
     <string name="service_pair_code">Вставьте одноразовый код TG1, полученный через SSH.</string>

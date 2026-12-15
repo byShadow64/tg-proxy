@@ -32,6 +32,7 @@ class ProxyService : Service() {
     private var latestStartId = 0
     // Main-thread state. Android recreation uses a null Intent.
     private var restartRequested = false
+    private var reconnectAction: PendingIntent? = null
     private val resumeSettings by lazy { SecureSettingsStore(this, prefsName = "tgproxy.private.running") }
     private val wakePolicy = NetworkWakePolicy(SystemClock::elapsedRealtime)
     private var networkWakeLock: PowerManager.WakeLock? = null
@@ -81,10 +82,18 @@ class ProxyService : Service() {
         val action = intent?.action
         val afterUpdate = action == ACTION_RESTORE_AFTER_UPDATE
         val restoring = intent == null || afterUpdate
-        val reconnectSettings = if (action == ACTION_RECONNECT) AppRuntime.runningSettings() else null
+        val notificationReconnect = action == ACTION_RECONNECT && intent.hasExtra(EXTRA_NOTIFICATION_SESSION)
+        val reconnectSettings = if (action == ACTION_RECONNECT) {
+            val requested = if (notificationReconnect) intent.getStringExtra(EXTRA_NOTIFICATION_SESSION) else AppRuntime.runningSession()
+            val current = engine.get()
+            val live = restartRequested && current != null && AppRuntime.canRestart(requested) &&
+                current.snapshot().state == EngineState.RUNNING && engine.get() === current
+            AppRuntime.reconnectSettings(requested, live)
+        } else null
         // Every foreground start must be promoted promptly, even if its queued
         // request became obsolete before Android delivered it to this service.
-        if (action != ACTION_STOP) {
+        // The notification uses getService, like Stop. A stale tap cannot promote a new listener.
+        if (action != ACTION_STOP && !notificationReconnect) {
             try {
                 val message = if (AppRuntime.state.value.status == ProxyStatus.RUNNING) R.string.service_notification else R.string.ui_status_starting
                 if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification(message), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -113,6 +122,7 @@ class ProxyService : Service() {
             return START_STICKY
         }
         val run = generation.incrementAndGet()
+        clearReconnectAction()
         if (action == ACTION_STOP) {
             restartRequested = false
             AppRuntime.setStatus(ProxyStatus.STOPPING)
@@ -133,6 +143,7 @@ class ProxyService : Service() {
         }
         restartRequested = true
         AppRuntime.setStatus(ProxyStatus.STARTING)
+        if (notificationReconnect) updateNotification(R.string.ui_status_starting)
         scope.launch { operations.withLock {
             try {
                 if (run != generation.get()) return@withLock
@@ -181,8 +192,7 @@ class ProxyService : Service() {
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
                         AppRuntime.running(settings)
-                        try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification()) }
-                        catch (_: SecurityException) { /* A revoked notification permission must not stop the listener. */ }
+                        updateNotification(R.string.service_notification)
                         true
                     }
                 }
@@ -258,29 +268,52 @@ class ProxyService : Service() {
         wakePolicy.reset()
         networkWakeLock?.let { if (it.isHeld) it.release() }; networkWakeLock = null; wakeRenewedAt = 0
     }
-    private fun notification(message: Int = R.string.service_notification): Notification {
+    private fun updateNotification(message: Int) {
+        try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(message)) }
+        catch (_: SecurityException) { /* A revoked notification permission must not stop the listener. */ }
+    }
+    private fun clearReconnectAction() {
+        reconnectAction?.cancel()
+        reconnectAction = null
+    }
+    private fun notification(message: Int): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, ProxyService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val session = if (message == R.string.service_notification && restartRequested && engine.get() != null)
+            AppRuntime.runningSession() else null
+        val reconnect = session?.let {
+            // Extras do not participate in PendingIntent identity. Never update an old tap to a new session.
+            reconnectAction ?: PendingIntent.getService(this, 2, Intent(this, ProxyService::class.java)
+                .setAction(ACTION_RECONNECT).putExtra(EXTRA_NOTIFICATION_SESSION, it),
+                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE).also { action -> reconnectAction = action }
+        }
         val compact = RemoteViews(packageName, R.layout.notification_proxy).apply {
-            if (message != R.string.service_notification) setTextViewText(R.id.notification_title, getString(message))
+            // System UI may reapply the same RemoteViews after startup.
+            setTextViewText(R.id.notification_title, getString(if (message == R.string.service_notification) R.string.ui_app_title else message))
+            setViewVisibility(R.id.notification_reconnect, if (reconnect == null) android.view.View.GONE else android.view.View.VISIBLE)
+            if (reconnect != null) setOnClickPendingIntent(R.id.notification_reconnect, reconnect)
             setTextViewText(R.id.notification_stop, getString(R.string.service_stop))
             setOnClickPendingIntent(R.id.notification_stop, stop)
             setOnClickPendingIntent(R.id.notification_open, open)
         }
         val expanded = compact.clone().apply {
-            // The system supplies the standard Stop action in expanded view.
+            // Expanded notifications use the system action row with full localized labels.
+            setViewVisibility(R.id.notification_reconnect, android.view.View.GONE)
             setViewVisibility(R.id.notification_stop, android.view.View.GONE)
             setTextViewText(R.id.notification_title, getString(message))
         }
-        return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_proxy_notification)
+        val builder = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_proxy_notification)
             .setContentTitle("TG Proxy").setContentText(getString(message))
             .setContentIntent(open).setOngoing(true).setSilent(true)
             .setColor(getColor(R.color.notification_action))
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(compact).setCustomBigContentView(expanded)
-            .addAction(R.drawable.ic_proxy_notification, getString(R.string.service_stop), stop).build()
+            .addAction(R.drawable.ic_proxy_notification, getString(R.string.service_stop), stop)
+        if (reconnect != null) builder.addAction(R.drawable.ic_notification_reconnect, getString(R.string.connection_reconnect), reconnect)
+        return builder.build()
     }
     override fun onDestroy() {
+        clearReconnectAction()
         networkMonitor.stop()
         networkChanges.close()
         generation.incrementAndGet()
@@ -304,6 +337,7 @@ class ProxyService : Service() {
         const val ACTION_RESTART = "io.github.byshadow64.tgproxy.RESTART"
         internal const val EXTRA_RESTART_SESSION = "io.github.byshadow64.tgproxy.RESTART_SESSION"
         const val ACTION_RECONNECT = "io.github.byshadow64.tgproxy.RECONNECT"
+        internal const val EXTRA_NOTIFICATION_SESSION = "io.github.byshadow64.tgproxy.NOTIFICATION_SESSION"
         const val ACTION_STOP = "io.github.byshadow64.tgproxy.STOP"
         internal const val ACTION_RESTORE_AFTER_UPDATE = "io.github.byshadow64.tgproxy.RESTORE_AFTER_UPDATE"
         private const val CHANNEL = "tgproxy.connection"

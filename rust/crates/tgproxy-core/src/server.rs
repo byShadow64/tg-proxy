@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::admission::{Admission, Permit};
@@ -421,17 +421,9 @@ impl ProxyServer {
                         break Err(io::Error::other(error));
                     }
                 }
-                accepted = self.listener.accept() => {
+                accepted = accept_client(|| self.listener.accept()) => {
                     let (client, peer) = match accepted {
                         Ok(accepted) => accepted,
-                        // An interrupted accept or a peer departing during accept
-                        // does not invalidate the listening socket.
-                        Err(error) if matches!(
-                            error.kind(),
-                            io::ErrorKind::Interrupted
-                                | io::ErrorKind::ConnectionAborted
-                                | io::ErrorKind::ConnectionReset
-                        ) => continue,
                         Err(error) => break Err(error),
                     };
                     self.stats.accepted.fetch_add(1, Relaxed);
@@ -451,6 +443,41 @@ impl ProxyServer {
         drop(self.listener);
         sessions.shutdown().await;
         outcome
+    }
+}
+
+// A peer may leave before accept completes, or the OS may temporarily run out
+// of resources. Keep backoff inside select so Stop and network changes win.
+async fn accept_client<F>(mut accept: impl FnMut() -> F) -> io::Result<(TcpStream, SocketAddr)>
+where
+    F: Future<Output = io::Result<(TcpStream, SocketAddr)>>,
+{
+    let mut delay = Duration::from_millis(25);
+    let mut retries = 0;
+    loop {
+        match accept().await {
+            Ok((socket, peer)) => {
+                // Small local replies should not wait for a previous TCP ACK.
+                let _ = socket.set_nodelay(true);
+                return Ok((socket, peer));
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::InvalidInput
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::Unsupported => return Err(error),
+                io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::WouldBlock => {}
+                // Descriptor and socket buffer exhaustion have different
+                // error codes across platforms. Surface persistent failures.
+                _ if retries >= 5 => return Err(error),
+                _ => retries += 1,
+            },
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(400));
     }
 }
 
@@ -487,11 +514,19 @@ async fn session(
             return Ok(());
         }
     }
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     #[cfg(feature = "fake-tls")]
     if let Some(domain) = &config.fake_tls_domain {
-        return match timeout(
-            HANDSHAKE_TIMEOUT,
-            accept_masked(client, &config.secret, domain),
+        let mut first = [0];
+        if !matches!(
+            timeout_at(deadline, client.peek(&mut first)).await,
+            Ok(Ok(1))
+        ) {
+            return Ok(());
+        }
+        return match timeout_at(
+            deadline,
+            accept_masked(client, &config.secret, domain, first[0]),
         )
         .await
         {
@@ -503,15 +538,31 @@ async fn session(
             }
         };
     }
-    let mut init = [0; INIT_LEN];
-    if !matches!(
-        timeout(HANDSHAKE_TIMEOUT, client.read_exact(&mut init)).await,
-        Ok(Ok(_))
-    ) {
-        stats.invalid_handshakes.fetch_add(1, Relaxed);
-        return Ok(());
+    match read_client_init(&mut client, deadline).await {
+        Ok(Some(init)) => relay_client(client, init, config, dialer, stats).await,
+        Ok(None) => Ok(()),
+        Err(_) => {
+            stats.invalid_handshakes.fetch_add(1, Relaxed);
+            Ok(())
+        }
     }
-    relay_client(client, init, config, dialer, stats).await
+}
+
+// A port check can close or time out without sending any protocol bytes.
+// Once one byte arrives the whole header must fit the original deadline.
+async fn read_client_init(
+    client: &mut (impl AsyncRead + Unpin),
+    deadline: Instant,
+) -> io::Result<Option<[u8; INIT_LEN]>> {
+    let mut init = [0; INIT_LEN];
+    let received = match timeout_at(deadline, client.read(&mut init)).await {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return Ok(None),
+    };
+    if received < INIT_LEN {
+        timeout_at(deadline, client.read_exact(&mut init[received..])).await??;
+    }
+    Ok(Some(init))
 }
 
 #[cfg(feature = "fake-tls")]
@@ -519,12 +570,9 @@ async fn accept_masked(
     mut client: TcpStream,
     secret: &[u8; 16],
     redirect_domain: &str,
+    first: u8,
 ) -> io::Result<Option<(FakeTlsIo<TcpStream>, [u8; INIT_LEN])>> {
-    let mut first = [0];
-    if client.peek(&mut first).await? == 0 {
-        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-    }
-    if first[0] != 0x16 {
+    if first != 0x16 {
         let response = format!(
             "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{redirect_domain}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );

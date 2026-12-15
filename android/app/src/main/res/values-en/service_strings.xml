@@ -24,7 +24,7 @@
     <string name="event_helper_connected">Secure transport through Helper established.</string>
     <string name="event_connection_closed">Local connection closed.</string>
     <string name="event_connection_limit">Concurrent connection limit reached.</string>
-    <string name="event_invalid_handshake">Connection rejected: invalid MTProto handshake.</string>
+    <string name="event_invalid_handshake">Could not read the MTProto header.</string>
     <string name="event_unsupported_dc">This data center is not supported yet.</string>
     <string name="event_unavailable">Route unavailable. Check network and route settings.</string>
     <string name="event_pin_mismatch">Helper certificate pin mismatch. Token was not sent.</string>
@@ -37,7 +37,7 @@
     <string name="event_protocol_error">Route returned invalid protocol data.</string>
     <string name="event_timeout">Connection timed out.</string>
     <string name="event_first_reply_timeout">Route did not answer the first packet. Telegram may reconnect.</string>
-    <string name="event_client_timeout">Telegram did not complete the initial connection in time.</string>
+    <string name="event_client_timeout">The local client started connecting but did not send the full header within 15 seconds.</string>
     <string name="event_frame_timeout">Frame transfer stalled and timed out.</string>
     <string name="service_pair_address">Enter the Helper IP address. Append :port if needed.</string>
     <string name="service_pair_code">Paste the one-time TG1 code issued over SSH.</string>

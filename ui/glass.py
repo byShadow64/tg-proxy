@@ -88,12 +88,16 @@ def lens(size, radius, scale, dark, raised, primary=False, ambient=False):
     elif dark:
         light.putdata(((215, 255, 227), (102, 244, 194),
                        (46, 252, 158), (68, 255, 203) if raised else (24, 226, 190)))
+    else:
+        # A cool lower reflection keeps the rim visible against white cards.
+        light.putdata(((255, 255, 255), (224, 255, 252),
+                       (177, 210, 224), (112, 200, 201)))
     surface = light.resize(size)
     surface.putalpha(strength)
     # Keep the wash away from opaque controls as the viewport narrows.
     amount = max(0, min(1, (size[0] / scale - 710) / 58))
     if ambient and amount:
-        wash = Image.new("RGB", size, "#23edaa" if dark else "#44cdaf")
+        wash = Image.new("RGB", size, "#23edaa" if dark else "#24C5AD")
         wash.putalpha(_ambient_light().point(lambda v: v * amount).resize(size))
         surface = Image.alpha_composite(wash, surface)
     return surface

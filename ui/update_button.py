@@ -36,7 +36,7 @@ class SidebarUpdates:
         self.button = glass(ctk.CTkButton)(
             self.frame, text="", height=48, width=142, corner_radius=12,
             font=(theme.ui_font_family, 11, "bold"),
-            fg_color=theme.accent_soft, hover_color=theme.field_border,
+            fg_color=theme.accent_soft, hover_color=(theme.selected_hover[0], theme.field_border[1]),
             border_width=1, border_color=theme.glass_edge,
             text_color=theme.accent, text_color_disabled=theme.text_muted,
             image=icon_image("restart", theme, 16, color="accent"),
@@ -70,7 +70,7 @@ class SidebarUpdates:
         self.action = glass(ctk.CTkButton, primary=True)(
             self.frame, text="", height=34, width=142, corner_radius=8,
             fg_color=theme.accent, hover_color=theme.accent_hover,
-            text_color=theme.on_accent, text_color_disabled=theme.text_muted,
+            text_color=theme.on_accent, text_color_disabled=theme.on_accent_disabled,
             font=(theme.ui_font_family, 11, "bold"), command=self.open_update,
         )
         enable_ctk_button_keyboard(self.action, focus_color=theme.text_primary)

@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy
 import android.Manifest
 import android.app.ActivityManager
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import androidx.core.content.ContextCompat
@@ -50,6 +51,13 @@ class ReconnectInstrumentedTest {
                 ContextCompat.startForegroundService(it,
                     Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_RECONNECT))
             }
+            fun reconnectAction() = context.getSystemService(NotificationManager::class.java).activeNotifications
+                .firstOrNull { it.id == 1 }?.notification?.actions
+                ?.singleOrNull { it.title.toString() == context.getString(R.string.connection_reconnect) }?.actionIntent
+            fun assertCancelled(action: PendingIntent) {
+                try { action.send(); fail("A retired listener must cancel its notification action") }
+                catch (_: PendingIntent.CanceledException) { }
+            }
             fun listenerReleased(port: Int) {
                 ServerSocket().use { it.reuseAddress = true; it.bind(InetSocketAddress(loopback, port)) }
             }
@@ -82,14 +90,21 @@ class ReconnectInstrumentedTest {
                 // A saved next-launch profile must not be silently applied by Reconnect.
                 scenario.onActivity { AppRuntime.save(ProxySettingsUi(localPort = secondPort.toString())) }
                 waitUntil { !AppRuntime.state.value.isSaving && AppRuntime.state.value.settings.localPort == secondPort.toString() }
+                waitUntil { reconnectAction() != null }
+                val oldAction = checkNotNull(reconnectAction())
+                val oldRun = checkNotNull(AppRuntime.runningSession())
                 Socket(loopback, firstPort).use { pending ->
                     pending.soTimeout = 4_000
                     waitUntil { AppRuntime.state.value.metrics.activeConnections > 0 }
-                    reconnect()
+                    // Queue two taps on Main before Android can dispatch the first service command.
+                    scenario.onActivity { oldAction.send(); oldAction.send() }
                     // Waiting for the old socket to close avoids accepting the pre-command RUNNING state.
                     assertPeerClosed(pending, "Reconnect must close the previous pending handshake")
-                    waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                    waitUntil { AppRuntime.runningSession()?.let { it != oldRun } == true }
                 }
+                assertCancelled(oldAction)
+                waitUntil { reconnectAction()?.let { it != oldAction } == true }
+                val newAction = checkNotNull(reconnectAction())
                 assertEquals(firstPort, AppRuntime.state.value.runningPort)
                 // Uri equality includes the secret; never print the Uri in an assertion or receipt.
                 assertTrue("Reconnect must preserve the exact applied connection link", appliedUri == AppRuntime.telegramUri())
@@ -100,6 +115,15 @@ class ReconnectInstrumentedTest {
                 Socket(loopback, firstPort).use { pending ->
                     pending.soTimeout = 4_000
                     waitUntil { AppRuntime.state.value.metrics.activeConnections > 0 }
+                    val current = checkNotNull(AppRuntime.runningSession())
+                    // A command already queued before cancel() can arrive after the listener has changed.
+                    scenario.onActivity { activity ->
+                        activity.startService(Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RECONNECT)
+                            .putExtra(ProxyService.EXTRA_NOTIFICATION_SESSION, oldRun))
+                    }
+                    instrumentation.waitForIdleSync()
+                    Thread.sleep(300)
+                    assertTrue("An obsolete notification must not replace the current listener", current == AppRuntime.runningSession())
                     // Android receives these service commands in order. The final Stop must
                     // invalidate queued reconnect work; a following stale reconnect cannot undo it.
                     scenario.onActivity { activity ->
@@ -119,6 +143,7 @@ class ReconnectInstrumentedTest {
                     waitUntil { AppRuntime.state.value.status == ProxyStatus.STOPPED && noServiceOrNotification() }
                 }
                 assertNull(AppRuntime.telegramUri())
+                assertCancelled(newAction)
                 assertNull(AppRuntime.state.value.runningPort)
                 assertFalse(runningPrefs.contains("encrypted_v1"))
                 listenerReleased(firstPort)
@@ -126,6 +151,10 @@ class ReconnectInstrumentedTest {
 
                 // Reconnect sent to an already stopped service must remain a no-op,
                 // including cleanup of the foreground promotion required by Android.
+                scenario.onActivity { activity ->
+                    activity.startService(Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RECONNECT)
+                        .putExtra(ProxyService.EXTRA_NOTIFICATION_SESSION, oldRun))
+                }
                 reconnect()
                 instrumentation.waitForIdleSync()
                 Thread.sleep(300)

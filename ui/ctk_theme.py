@@ -82,28 +82,32 @@ FIRST_RUN_FRAME_PAD: Tuple[int, int] = (24, 20)
 class CtkTheme:
     """TG Proxy's shared light/dark palette. Pairs follow CTk appearance mode."""
 
-    bg: tuple = ("#C4E9E3", "#031B18")
-    surface: tuple = ("#E7F9F6", "#0C322E")
-    surface_alt: tuple = ("#D8F3F4", "#0B363C")
-    sidebar_bg: tuple = ("#DDF6F1", "#092D27")
-    field_bg: tuple = ("#D1EFEA", "#092B27")
-    field_border: tuple = ("#7EB4AC", "#386C64")
-    code_bg: tuple = ("#EDFAF8", "#051F1E")
-    glass_edge: tuple = ("#9DCDC5", "#28605A")
-    glass_glow: tuple = ("#CAF2E8", "#0B3930")
+    bg: tuple = ("#E0EBF0", "#031B18")
+    surface: tuple = ("#FBFEFF", "#0C322E")
+    surface_alt: tuple = ("#E4F2FB", "#0B363C")
+    sidebar_bg: tuple = ("#F2F9FC", "#092D27")
+    field_bg: tuple = ("#EEF4F8", "#092B27")
+    field_border: tuple = ("#6B8494", "#386C64")
+    field_hover: tuple = ("#CFE5EE", "#386C64")
+    secondary_hover: tuple = ("#D6EAF2", "#0B363C")
+    code_bg: tuple = ("#F5F9FC", "#051F1E")
+    glass_edge: tuple = ("#A6C3D0", "#28605A")
+    glass_glow: tuple = ("#DBF7F1", "#0B3930")
 
-    accent: tuple = ("#00644F", "#59F4AD")
-    accent_hover: tuple = ("#005140", "#86FFCC")
-    accent_soft: tuple = ("#A8F0D2", "#085539")
+    accent: tuple = ("#006A54", "#59F4AD")
+    accent_hover: tuple = ("#004E40", "#86FFCC")
+    accent_soft: tuple = ("#BCEFD9", "#085539")
+    selected_hover: tuple = ("#AAE6D0", "#0B3930")
     on_accent: tuple = ("#FFFFFF", "#022D20")
-    text_primary: tuple = ("#082325", "#F2FCF9")
-    text_secondary: tuple = ("#234745", "#CDE9E3")
-    text_muted: tuple = ("#385E5C", "#A9CCC6")
+    on_accent_disabled: tuple = ("#BCE3DC", "#A9CCC6")
+    text_primary: tuple = ("#102B3B", "#F2FCF9")
+    text_secondary: tuple = ("#304D60", "#CDE9E3")
+    text_muted: tuple = ("#486371", "#A9CCC6")
 
-    success: tuple = ("#006341", "#78FFC0")
-    warning: tuple = ("#83540B", "#FFD48A")
-    warning_bg: tuple = ("#FFF3DB", "#403326")
-    danger: tuple = ("#A62939", "#FFB0A3")
+    success: tuple = ("#006647", "#78FFC0")
+    warning: tuple = ("#815007", "#FFD48A")
+    warning_bg: tuple = ("#FFF1D8", "#403326")
+    danger: tuple = ("#A12240", "#FFB0A3")
 
     ui_font_family: str = "Sans"
     mono_font_family: str = "Monospace"
@@ -175,22 +179,22 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
             "text_color_disabled": theme.text_muted,
         },
         "CTkProgressBar": {
-            "fg_color": theme.field_border, "progress_color": theme.accent,
+            "fg_color": theme.field_hover, "progress_color": theme.accent,
             "border_color": theme.field_border,
         },
         "CTkSlider": {
-            "fg_color": theme.field_border, "progress_color": theme.accent,
+            "fg_color": theme.field_hover, "progress_color": theme.accent,
             "button_color": theme.accent, "button_hover_color": theme.accent_hover,
         },
         "CTkOptionMenu": {
             "corner_radius": 10, "fg_color": theme.surface_alt,
-            "button_color": theme.surface_alt, "button_hover_color": theme.field_border,
+            "button_color": theme.surface_alt, "button_hover_color": theme.field_hover,
             "text_color": theme.text_primary, "text_color_disabled": theme.text_muted,
         },
         "CTkComboBox": {
             "corner_radius": 10, "border_width": 1, "fg_color": theme.field_bg,
             "border_color": theme.field_border, "button_color": theme.surface_alt,
-            "button_hover_color": theme.field_border, "text_color": theme.text_primary,
+            "button_hover_color": theme.field_hover, "text_color": theme.text_primary,
             "text_color_disabled": theme.text_muted,
         },
         "CTkScrollbar": {
@@ -198,9 +202,9 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
         },
         "CTkSegmentedButton": {
             "corner_radius": 14, "border_width": 4, "fg_color": theme.field_bg,
-            "selected_color": theme.accent_soft, "selected_hover_color": theme.glass_glow,
+            "selected_color": theme.accent_soft, "selected_hover_color": theme.selected_hover,
             "unselected_color": theme.field_bg,
-            "unselected_hover_color": theme.surface_alt,
+            "unselected_hover_color": theme.secondary_hover,
             "text_color": theme.text_primary, "text_color_disabled": theme.text_muted,
         },
         "CTkTextbox": {

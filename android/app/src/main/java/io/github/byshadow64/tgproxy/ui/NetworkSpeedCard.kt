@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.TRAFFIC_HISTORY_SIZE
+import io.github.byshadow64.tgproxy.ui.theme.LightGlass
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -155,7 +156,8 @@ private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, dark: Bo
         val baseline = (size.height - 6.dp.toPx()).coerceAtLeast(0f)
         if (samples.none { it > 0L }) {
             drawLine(
-                color.copy(alpha = 0.24f), Offset(0f, baseline), Offset(size.width, baseline),
+                color.copy(alpha = if (dark) 0.24f else LightGlass.GRAPH_BASELINE_ALPHA),
+                Offset(0f, baseline), Offset(size.width, baseline),
                 strokeWidth = 1.dp.toPx(),
             )
             return@Canvas
@@ -184,13 +186,13 @@ private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, dark: Bo
             lineTo(0f, size.height)
             close()
         }
-        val glow = if (dark) color else color.copy(alpha = 0.55f)
-        drawPath(fill, Brush.verticalGradient(listOf(glow.copy(alpha = if (dark) 0.54f else 0.25f),
+        val glow = if (dark) color else color.copy(alpha = 0.32f)
+        drawPath(fill, Brush.verticalGradient(listOf(glow.copy(alpha = if (dark) 0.54f else 0.19f),
             glow.copy(alpha = 0.02f))))
         drawPath(line, glow, alpha = 0.09f, style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round))
         drawPath(line, glow, alpha = 0.20f, style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round))
         drawPath(line, if (dark) lerp(color, Color.White, 0.59f) else color,
-            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
+            style = Stroke(width = (if (dark) 1.5.dp else 1.9.dp).toPx(), cap = StrokeCap.Round))
     }
 }
 

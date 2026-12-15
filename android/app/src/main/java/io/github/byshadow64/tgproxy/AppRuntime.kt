@@ -583,6 +583,10 @@ object AppRuntime {
     internal fun runningSession(): String? = synchronized(trafficSampler) {
         if (runningSettings() != null) appliedSession else null
     }
+    /** A delayed notification must never pick up a replacement listener, even on the same port. */
+    internal fun reconnectSettings(session: String?, listenerRunning: Boolean): AppSettings? = synchronized(trafficSampler) {
+        if (listenerRunning && session != null && session == appliedSession && canStart()) runningSettings() else null
+    }
     internal fun canRestart(session: String?): Boolean = session != null && session == runningSession()
     fun telegramUri(web: Boolean = false): Uri? {
         val s = applied ?: return null

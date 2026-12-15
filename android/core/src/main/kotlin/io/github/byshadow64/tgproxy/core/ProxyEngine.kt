@@ -233,13 +233,17 @@ class ProxyEngine internal constructor(
                 if (!firstReplySeen && !firstReplyArmed) { io.expectFirstReply(); firstReplyArmed = true }
             }
             try {
-                client.tcpNoDelay = true; client.soTimeout = HANDSHAKE_TIMEOUT_MS
-                val input = client.getInputStream(); val output = client.getOutputStream()
-                val init = io.operation("client-init", HANDSHAKE_TIMEOUT_MS) { input.exactly(64) }
+                val input = try {
+                    client.tcpNoDelay = true
+                    client.getInputStream()
+                } catch (_: java.net.SocketException) { return }
+                val init = io.readClientInit(client, input) ?: return
+                if (closing || io.closed) return
                 val inspected = Obfuscated2.inspect(init, secret)
                 val handshake = inspected.handshake
                 if (handshake == null) { emit(EventCode.INVALID_HANDSHAKE, stage = EngineStage.CLIENT_HANDSHAKE, handshakeFailure = inspected.failure); return }
                 if (!TelegramRelayPolicy.supportsDc(handshake.dc)) { emit(EventCode.UNSUPPORTED_DC); return }
+                val output = client.getOutputStream()
                 client.soTimeout = 0 // A quiet direction is normal while Telegram transfers on the other one.
                 val relay = Obfuscated2.relayInit(handshake)
                 val crypto = Obfuscated2.context(handshake, secret, relay)

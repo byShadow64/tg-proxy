@@ -32,7 +32,7 @@
     <string name="ui_copy_telegram_link">Скопировать ссылку</string>
     <string name="ui_telegram_stopped_hint">Сначала запустите прокси.</string>
     <string name="ui_background_title">Работа в фоне</string>
-    <string name="ui_background_body">Прокси можно остановить из уведомления. Перед остановкой отключите его в Telegram.</string>
+    <string name="ui_background_body">В уведомлении можно переподключить или остановить прокси. Перед остановкой отключите его в Telegram.</string>
     <string name="ui_routes_title">Подключение</string>
     <string name="ui_routes_subtitle">Ваш сервер и настройки прокси.</string>
     <string name="ui_saved">Сохранено</string>

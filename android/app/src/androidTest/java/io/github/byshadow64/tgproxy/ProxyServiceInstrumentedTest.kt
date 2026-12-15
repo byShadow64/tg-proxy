@@ -76,10 +76,19 @@ class ProxyServiceInstrumentedTest {
                     assertTrue("Missing G cutout", alpha(82, 26) < 30 && alpha(76, 20) > 200)
                     val stopAction = notification.actions.single { it.title.toString() == context.getString(R.string.service_stop) }
                     assertNotNull(stopAction.actionIntent)
+                    assertEquals(stopAction, notification.actions.first())
+                    val reconnect = notification.actions.single { it.title.toString() == context.getString(R.string.connection_reconnect) }
+                    assertNotNull(reconnect.actionIntent)
+                    assertNotEquals(stopAction.actionIntent, reconnect.actionIntent)
+                    if (Build.VERSION.SDK_INT >= 31) assertTrue(reconnect.actionIntent.isImmutable)
                     assertNotNull("Collapsed notification must expose a stop control", notification.contentView)
                     assertNotNull(notification.bigContentView)
                     instrumentation.runOnMainSync {
                         val compact = notification.contentView.apply(context, null)
+                        val retry = compact.findViewById<android.widget.ImageButton>(R.id.notification_reconnect)
+                        assertEquals(android.view.View.VISIBLE, retry.visibility)
+                        assertEquals(context.getString(R.string.connection_reconnect), retry.contentDescription.toString())
+                        assertTrue(retry.hasOnClickListeners())
                         val button = compact.findViewById<android.widget.TextView>(R.id.notification_stop)
                         assertEquals(context.getString(R.string.service_stop), button.text.toString())
                         assertEquals(android.view.View.VISIBLE, button.visibility)
@@ -92,6 +101,7 @@ class ProxyServiceInstrumentedTest {
                             button.currentTextColor, stopBackground.getPixel(stopBackground.width / 2, stopBackground.height / 2)) >= 4.5)
                         stopBackground.recycle()
                         val expanded = notification.bigContentView.apply(context, null)
+                        assertEquals(android.view.View.GONE, expanded.findViewById<android.view.View>(R.id.notification_reconnect).visibility)
                         assertEquals(android.view.View.GONE, expanded.findViewById<android.widget.TextView>(R.id.notification_stop).visibility)
                         assertEquals(context.getString(R.string.service_notification), expanded.findViewById<android.widget.TextView>(R.id.notification_title).text.toString())
                         // Invoke the actual PendingIntent wired into the compact RemoteViews.

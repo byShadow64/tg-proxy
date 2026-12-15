@@ -52,7 +52,7 @@ You can start TG Proxy at login and restrict connections to a specific `Telegram
 2. Open TG Proxy and tap **Start proxy**.
 3. Tap **Open in Telegram**, choose your client and confirm the connection.
 
-You can leave the app in the background and stop the proxy from the notification. The app includes a connection log and help with background operation.
+You can leave the app in the background. Expand the TG Proxy notification to reconnect or stop the proxy. The app includes a connection log and help with background operation.
 
 [Android guide and screenshots (RU)](../../android/README.md#интерфейс)
 

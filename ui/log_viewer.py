@@ -65,7 +65,7 @@ class LogViewer:
             self._localized(glass(ctk.CTkButton)(
                 toolbar, width=92, height=36, command=on_back,
                 corner_radius=10, fg_color=theme.surface_alt,
-                hover_color=theme.field_border, text_color=theme.text_primary,
+                hover_color=theme.field_hover, text_color=theme.text_primary,
                 font=(theme.ui_font_family, 12),
             ), "logs.overview").grid(row=0, column=0, padx=(0, 14))
         self._localized(ctk.CTkLabel(
@@ -113,7 +113,7 @@ class LogViewer:
             actions, width=150, height=36, corner_radius=10,
             font=(theme.ui_font_family, 12, "bold"),
             command=self.copy_all, state="disabled",
-            fg_color=theme.surface_alt, hover_color=theme.field_border,
+            fg_color=theme.surface_alt, hover_color=theme.field_hover,
             text_color=theme.text_primary, text_color_disabled=theme.text_muted,
         ), "logs.copy_all")
         self.copy_button.grid(row=0, column=3)

@@ -20,7 +20,7 @@
     <string name="help_local_body">The link works only on this device and contains a secret key. Keep it private.</string>
     <string name="help_overview_button">Open overview</string>
     <string name="help_background_title">Running in the background</string>
-    <string name="help_background_body">The proxy keeps running when you switch apps. Its notification shows the status and lets you stop the proxy.\n\nIf Android stops the app to free memory, the proxy resumes with the same settings when the system restarts the service. Deep sleep can temporarily limit network access. After a force stop or phone restart, start the proxy manually.</string>
+    <string name="help_background_body">The proxy keeps running when you switch apps. If the connection drops, expand the TG Proxy notification and tap Reconnect. You can also stop the proxy there.\n\nIf Android stops the app to free memory, the proxy resumes with the same settings when the system restarts the service. Deep sleep can temporarily limit network access. After a force stop or phone restart, start the proxy manually.</string>
     <string name="help_notifications_button">Notification settings</string>
     <string name="help_battery_button">App and battery settings</string>
     <string name="help_device_toggle">Samsung / Xiaomi</string>

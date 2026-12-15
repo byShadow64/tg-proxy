@@ -1,8 +1,109 @@
 use super::*;
 use crate::obfuscated::fixtures::{client_init, relay_peer};
+use tokio::time::timeout;
 
 const SECRET: [u8; 16] = [0x5a; 16];
 const TEST_LIMIT: Duration = Duration::from_secs(3);
+
+#[tokio::test(start_paused = true)]
+async fn transient_accept_errors_back_off_and_keep_the_listener_available() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (client, accepted) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept(),
+    );
+    let mut replies = [
+        Err(io::ErrorKind::ConnectionReset.into()),
+        Err(io::ErrorKind::OutOfMemory.into()),
+        accepted,
+    ]
+    .into_iter();
+    let start = Instant::now();
+    let (socket, peer) = accept_client(|| std::future::ready(replies.next().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(peer, client.unwrap().local_addr().unwrap());
+    assert!(start.elapsed() >= Duration::from_millis(75));
+    assert!(socket.nodelay().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn accept_retry_is_cancellable_and_does_not_hide_permanent_errors() {
+    let mut attempts = 0;
+    let cancelled = timeout(
+        Duration::from_millis(100),
+        accept_client(|| {
+            attempts += 1;
+            std::future::ready(Err(io::ErrorKind::ConnectionAborted.into()))
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    assert_eq!(attempts, 3);
+    for (kind, expected) in [
+        (io::ErrorKind::InvalidInput, 1),
+        (io::ErrorKind::PermissionDenied, 1),
+        (io::ErrorKind::Other, 6),
+    ] {
+        attempts = 0;
+        let err = accept_client(|| {
+            attempts += 1;
+            std::future::ready(Err(kind.into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert_eq!(attempts, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn silent_probes_and_slow_partial_headers_share_one_deadline() {
+    let (mut client, mut peer) = tokio::io::duplex(INIT_LEN);
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    assert_eq!(read_client_init(&mut client, deadline).await.unwrap(), None);
+    assert!(Instant::now() >= deadline);
+
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let (result, ()) = tokio::join!(read_client_init(&mut client, deadline), async {
+        tokio::time::sleep(HANDSHAKE_TIMEOUT - Duration::from_secs(1)).await;
+        peer.write_all(&[1]).await.unwrap();
+    },);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() < deadline + Duration::from_millis(10));
+
+    let (mut client, mut peer) = tokio::io::duplex(5);
+    let (result, sent) = tokio::join!(
+        read_client_init(&mut client, Instant::now() + HANDSHAKE_TIMEOUT),
+        peer.write_all(&[7; INIT_LEN]),
+    );
+    sent.unwrap();
+    assert_eq!(result.unwrap(), Some([7; INIT_LEN]));
+}
+
+#[tokio::test]
+async fn only_partial_headers_count_as_invalid_when_a_client_closes_early() {
+    timeout(TEST_LIMIT, async {
+        let (upstream, listen, stats, stop, server) = fixture(|_, _| true).await;
+        for (len, invalid) in [(0, 0), (1, 1), (INIT_LEN - 1, 2)] {
+            let mut client = TcpStream::connect(listen).await.unwrap();
+            client.write_all(&[1; INIT_LEN][..len]).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(stats.snapshot().invalid_handshakes, invalid);
+        }
+        assert!(
+            timeout(Duration::from_millis(100), upstream.accept())
+                .await
+                .is_err()
+        );
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(stats.snapshot().active, 0);
+    })
+    .await
+    .unwrap();
+}
 
 #[cfg(feature = "websocket")]
 #[test]

@@ -30,8 +30,10 @@ class HelperForm:
         self.toggle = ctk.CTkSwitch(
             self.section, text=t("settings.use_helper"), variable=self.enabled,
             font=(theme.ui_font_family, 13), text_color=theme.text_primary,
-            fg_color=theme.field_border, progress_color=theme.accent,
-            button_color=theme.text_secondary, button_hover_color=theme.text_primary,
+            fg_color=(theme.glass_edge[0], theme.field_border[1]),
+            progress_color=("#3FCAA9", theme.accent[1]),
+            button_color=(theme.text_primary[0], theme.text_secondary[1]),
+            button_hover_color=(theme.accent_hover[0], theme.text_primary[1]),
             switch_width=42, switch_height=24, height=30,
         )
         self.toggle.pack(anchor="w")
@@ -47,7 +49,7 @@ class HelperForm:
         self.mode_menu = ctk.CTkOptionMenu(
             self.advanced, values=[t(f"helper.mode.{mode}") for mode in ("tls-pin", "legacy")],
             height=36, corner_radius=9, font=(theme.ui_font_family, 12),
-            fg_color=theme.field_bg, button_color=theme.field_border,
+            fg_color=theme.field_bg, button_color=theme.field_hover,
             button_hover_color=theme.accent_soft, text_color=theme.text_primary,
             dropdown_fg_color=theme.surface, dropdown_text_color=theme.text_primary,
             dropdown_hover_color=theme.accent_soft,
@@ -92,7 +94,7 @@ class HelperForm:
         self.ssh_setup.frame.pack(fill="x", pady=(0, 16), after=self.pairing.frame)
         self.advanced_button = glass(ctk.CTkButton)(
             self.fields, text=t("pairing.manual"), height=36, anchor="w",
-            fg_color="transparent", hover_color=theme.field_border,
+            fg_color="transparent", hover_color=theme.field_hover,
             text_color=theme.accent, font=(theme.ui_font_family, 12),
             command=self._toggle_advanced,
         )
