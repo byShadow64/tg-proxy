@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 from functools import lru_cache
 
 import httpx
@@ -20,6 +21,7 @@ from .utils import create_ssl_context
 STREAM_RECEIVE_WINDOW = 256 * 1024
 CONNECTION_RECEIVE_WINDOW = 4 * 1024 * 1024
 IO_BATCH_SIZE = 64 * 1024
+CLOSE_TIMEOUT = 2
 
 
 class _GracefulGoAway(httpx.RemoteProtocolError):
@@ -102,6 +104,8 @@ class _Connection:
         self.changed = asyncio.Event()
         self.write_lock = asyncio.Lock()
         self.settings_received = False
+        self.capacity_waiters = 0
+        self.transport_closed = False
         self.error = None
         self.h2.initiate_connection()
         self.h2.increment_flow_control_window(CONNECTION_RECEIVE_WINDOW - 65535)
@@ -120,10 +124,13 @@ class _Connection:
 
     async def drain(self):
         try:
-            async with self.write_lock:
-                if self.write_timeout is not None and self.write_timeout <= 0:
-                    raise asyncio.TimeoutError
-                async with asyncio.timeout(self.write_timeout):
+            if self.write_timeout is not None and self.write_timeout <= 0:
+                raise asyncio.TimeoutError
+            # Data has already been queued. Waiting behind another drain
+            # must not start a second write budget on the same socket.
+            async with asyncio.timeout(self.write_timeout):
+                async with self.write_lock:
+                    self.check_error()
                     await self.writer.drain()
         except asyncio.TimeoutError as exc:
             error = httpx.WriteTimeout('H2 connection write timed out')
@@ -218,13 +225,24 @@ class _Connection:
                 self.streams[stream_id] = stream
                 return stream
             remaining = None if deadline is None else deadline - loop.time()
+            self.capacity_waiters += 1
             try:
                 if remaining is not None and remaining <= 0:
                     raise asyncio.TimeoutError
                 async with asyncio.timeout(remaining):
                     await self.changed.wait()
             except asyncio.TimeoutError as exc:
-                raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
+                error = httpx.PoolTimeout('H2 stream capacity exhausted')
+                # A peer that accepted TLS but never sent initial SETTINGS
+                # cannot serve a stream. Don't keep reusing its silent socket.
+                # A shorter wait or a nonblocking probe must not retire it
+                # while another caller is still waiting for the handshake.
+                if (not self.settings_received and self.capacity_waiters == 1
+                        and remaining is not None and remaining > 0):
+                    self.fail(error)
+                raise error from exc
+            finally:
+                self.capacity_waiters -= 1
 
     async def send_body(self, request, stream):
         async for data in request.stream:
@@ -240,7 +258,14 @@ class _Connection:
                         if self.write_timeout is not None and self.write_timeout <= 0:
                             raise asyncio.TimeoutError
                         async with asyncio.timeout(self.write_timeout):
-                            await self.changed.wait()
+                            # The event also fires for unrelated streams. Only
+                            # usable credit on this upload counts as progress.
+                            while count <= 0:
+                                await self.changed.wait()
+                                self.changed.clear()
+                                self.check_error()
+                                stream.check_error()
+                                count = self.h2.local_flow_control_window(stream.stream_id)
                     except asyncio.TimeoutError as exc:
                         raise httpx.WriteTimeout('H2 upload flow control timed out') from exc
                     continue
@@ -315,14 +340,25 @@ class _Connection:
         self.changed.set()
 
     async def aclose(self):
+        if self.transport_closed:
+            return
         self.fail(httpx.ReadError('H2 connection closed'))
         self.reader_task.cancel()
-        await asyncio.gather(self.reader_task, return_exceptions=True)
         try:
-            async with asyncio.timeout(2):
+            await asyncio.gather(self.reader_task, return_exceptions=True)
+            async with asyncio.timeout(CLOSE_TIMEOUT):
                 await self.writer.wait_closed()
-        except (OSError, asyncio.TimeoutError):
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            # A TLS close can wait for the peer after StreamWriter.close().
+            # Explicitly release the socket on shutdown or reconnect.
+            with suppress(OSError, RuntimeError, AttributeError):
+                self.writer.transport.abort()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        except OSError:
             pass
+        finally:
+            self.transport_closed = True
 
 
 class H2Transport(httpx.AsyncBaseTransport):
@@ -342,12 +378,12 @@ class H2Transport(httpx.AsyncBaseTransport):
         origin = (request.url.host, request.url.port or 443)
         if request.url.scheme != 'https':
             raise httpx.UnsupportedProtocol('CF H2 transport requires a single HTTPS origin')
-        connection = await self._get_connection(origin, request)
         timeouts = request.extensions.get('timeout', {})
         trace = request.extensions.get('trace')
         timeout = timeouts.get('pool')
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
+        connection = await self._get_connection(origin, request, deadline=deadline)
         try:
             stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
         except _GracefulGoAway:
@@ -364,8 +400,13 @@ class H2Transport(httpx.AsyncBaseTransport):
                 raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
         return await connection.request(request, stream)
 
-    async def _get_connection(self, origin, request):
-        async with self.connect_lock:
+    async def _get_connection(self, origin, request, *, deadline=None):
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self.connect_lock.acquire()
+        except asyncio.TimeoutError as exc:
+            raise httpx.PoolTimeout('H2 connection busy') from exc
+        try:
             if self.closed:
                 raise httpx.ConnectError('H2 transport closed')
             if self.origin not in (None, origin):
@@ -384,8 +425,11 @@ class H2Transport(httpx.AsyncBaseTransport):
                     if connect_timeout is not None and connect_timeout <= 0:
                         raise asyncio.TimeoutError
                     async with asyncio.timeout(connect_timeout):
+                        # The TLS transport owns shutdown even if ALPN or
+                        # setup fails before a reader task takes ownership.
                         reader, writer = await asyncio.open_connection(
-                            *origin, ssl=self.ssl_context, server_hostname=origin[0])
+                            *origin, ssl=self.ssl_context, server_hostname=origin[0],
+                            ssl_shutdown_timeout=CLOSE_TIMEOUT)
                     if writer.get_extra_info('ssl_object').selected_alpn_protocol() != 'h2':
                         raise httpx.RemoteProtocolError('CF origin did not negotiate h2')
                     self.connection = _Connection(reader, writer, self.max_streams, timeouts.get('write'))
@@ -402,6 +446,8 @@ class H2Transport(httpx.AsyncBaseTransport):
                         raise httpx.ConnectError(str(exc)) from exc
                     raise
             return self.connection
+        finally:
+            self.connect_lock.release()
 
     async def aclose(self):
         self.closed = True

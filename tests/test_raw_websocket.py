@@ -536,6 +536,7 @@ class HandshakeCleanupTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         writer.close.assert_called_once()
+        writer.transport.abort.assert_called_once()
 
     async def test_failed_upgrade_closes_socket(self):
         for error in (ConnectionResetError(), asyncio.TimeoutError()):
@@ -548,6 +549,20 @@ class HandshakeCleanupTest(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(type(error)):
                         await RawWebSocket.connect('example.org', 'example.org')
                 writer.close.assert_called_once()
+                writer.transport.abort.assert_called_once()
+
+    async def test_upgrade_failure_is_not_replaced_by_socket_cleanup_error(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n')
+        writer = Mock(drain=AsyncMock())
+        writer.close.side_effect = ConnectionResetError()
+        with patch('proxy.raw_websocket.asyncio.open_connection',
+                   AsyncMock(return_value=(reader, writer))), \
+                patch('proxy.raw_websocket.set_sock_opts'):
+            with self.assertRaises(WsHandshakeError) as failed:
+                await RawWebSocket.connect('example.org', 'example.org')
+        self.assertEqual(failed.exception.status_code, 429)
+        writer.transport.abort.assert_called_once()
 
 
 def _valid_upgrade(key):

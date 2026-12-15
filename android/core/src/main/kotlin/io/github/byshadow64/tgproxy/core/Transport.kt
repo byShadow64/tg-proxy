@@ -75,7 +75,17 @@ internal class SessionIo(
         if (closed) throw EOFException()
         val deadline = Deadline(nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong()), abortSocket)
         deadlines[name] = deadline
-        try { return action() }
+        try {
+            val result = action()
+            // A native call can still return normally after the watchdog has
+            // retired this individual socket. Only the owner of the deadline
+            // can publish a successful attempt, even before abort() completes.
+            if (abortSocket != null && !deadlines.remove(name, deadline)) {
+                if (closed && !deadline.fired.get()) throw EOFException()
+                throw java.net.SocketTimeoutException()
+            }
+            return result
+        }
         catch (failure: Exception) {
             if (!closed) failure(stage(name))
             if (deadline.fired.get()) throw java.net.SocketTimeoutException()

@@ -58,6 +58,8 @@ const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const WORKER_MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_HEDGE: Duration = Duration::from_millis(150);
+// Give the next independent route a head start over a second IP on this one.
+const ADDRESS_HEDGE: Duration = Duration::from_millis(250);
 const ADDRESS_ATTEMPT: Duration = Duration::from_millis(1500);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -508,18 +510,22 @@ impl WebSocketRoute {
         if let Some(address) = destination.address {
             return TcpStream::connect(address).await;
         }
-        connect_dns(&self.resolver, &destination.domain).await
+        connect_dns(&self.resolver, &destination.domain, &self.dial_slots).await
     }
 }
 
-pub(crate) async fn connect_dns(resolver: &Resolver, domain: &str) -> io::Result<TcpStream> {
+pub(crate) async fn connect_dns(
+    resolver: &Resolver,
+    domain: &str,
+    spare_slots: &Semaphore,
+) -> io::Result<TcpStream> {
     let addresses = resolver
         .resolve(domain, |name| {
             let source = (name, 443).to_socket_addrs()?;
             Ok(preferred_addresses(source))
         })
         .await?;
-    connect_resolved(&addresses).await
+    connect_resolved(&addresses, spare_slots, TcpStream::connect).await
 }
 
 fn eligible_dns_address(ip: IpAddr) -> bool {
@@ -577,26 +583,67 @@ fn preferred_addresses(source: impl Iterator<Item = SocketAddr>) -> Vec<SocketAd
     ordered
 }
 
-async fn connect_resolved(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
-    let mut error = io::Error::new(
-        io::ErrorKind::NotFound,
-        "no usable result from upstream DNS",
-    );
-    for (index, address) in addresses.iter().enumerate() {
-        let connect = TcpStream::connect(address);
-        let result = if index + 1 == addresses.len() {
-            connect.await
-        } else {
-            timeout(ADDRESS_ATTEMPT, connect)
-                .await
-                .unwrap_or_else(|error| Err(timed_out(error)))
-        };
-        match result {
-            Ok(socket) => return Ok(socket),
-            Err(failure) => error = failure,
+async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
+    addresses: &[SocketAddr],
+    spare_slots: &Semaphore,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no usable result from upstream DNS",
+        ));
+    }
+    // The caller already owns one dial slot and the overall setup deadline.
+    // Race only TCP connects. Dropping the futures closes the losing sockets
+    // before TLS or any application bytes can be sent.
+    let attempt = |index: usize| {
+        let open = connect(addresses[index]);
+        async move {
+            if index + 1 == addresses.len() {
+                return open.await;
+            }
+            timeout(ADDRESS_ATTEMPT, open).await.map_err(timed_out)?
+        }
+    };
+    // Drop active sockets before returning the extra permit, including on cancellation.
+    let mut spare = None;
+    let mut active = FuturesUnordered::new();
+    active.push(attempt(0));
+    let mut next = 1;
+    let mut may_hedge = true;
+    let mut hedge = Instant::now() + ADDRESS_HEDGE;
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = active.next() => {
+                match result {
+                    Ok(socket) => return Ok(socket),
+                    Err(error) if active.is_empty() && next == addresses.len() => return Err(error),
+                    Err(_) => {}
+                }
+                spare.take();
+                if active.is_empty() {
+                    active.push(attempt(next));
+                    next += 1;
+                    hedge = Instant::now() + ADDRESS_HEDGE;
+                } else {
+                    hedge = Instant::now();
+                }
+                may_hedge = true;
+            }
+            _ = sleep_until(hedge), if may_hedge && next < addresses.len() => {
+                may_hedge = false;
+                // Never wait while holding our first slot. Under load we
+                // can still advance serially and leave queued routes alone.
+                if let Ok(permit) = spare_slots.try_acquire() {
+                    spare = Some(permit);
+                    active.push(attempt(next));
+                    next += 1;
+                }
+            }
         }
     }
-    Err(error)
 }
 
 fn invalid_name(_: tokio_rustls::rustls::pki_types::InvalidDnsNameError) -> io::Error {
@@ -1570,6 +1617,112 @@ mod tests {
                 "[2606:4700::1]:443".parse().unwrap()
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_last_address_can_win_before_setup_expires() {
+        let addresses: Vec<_> = (1..=MAX_DNS_ADDRESSES as u16)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        let slots = Semaphore::new(4);
+        let live = Semaphore::new(2);
+        let started = Instant::now();
+        let last = *addresses.last().unwrap();
+        let live = &live;
+        let result = timeout(
+            SETUP_TIMEOUT,
+            connect_resolved(&addresses, &slots, |addr| async move {
+                let _guard = live.try_acquire().expect("at most two active connects");
+                if addr == last {
+                    return Ok(addr);
+                }
+                pending().await
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, *addresses.last().unwrap());
+        assert!(started.elapsed() < SETUP_TIMEOUT - Duration::from_secs(2));
+        assert_eq!(slots.available_permits(), 4);
+        assert_eq!(live.available_permits(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_hedge_respects_saturation_and_releases_on_cancellation() {
+        struct SocketGuard<'a>(&'a Semaphore, &'a AtomicBool);
+        impl Drop for SocketGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.available_permits() != 0 {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        for spare in [0, 1] {
+            let slots = Semaphore::new(spare);
+            let started = AtomicUsize::new(0);
+            let released_early = AtomicBool::new(false);
+            let live = Semaphore::new(2);
+            let result = timeout(
+                ADDRESS_HEDGE * 2,
+                connect_resolved(&addresses, &slots, |_| async {
+                    let _guard = live.try_acquire().unwrap();
+                    let _socket = SocketGuard(&slots, &released_early);
+                    started.fetch_add(1, Ordering::Relaxed);
+                    pending::<io::Result<()>>().await
+                }),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(started.load(Ordering::Relaxed), 1 + spare);
+            assert!(!released_early.load(Ordering::Relaxed));
+            assert_eq!(slots.available_permits(), spare);
+            assert_eq!(live.available_permits(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_saturated_pool_advances_without_waiting_for_a_second_permit() {
+        let slots = Semaphore::new(8);
+        let addresses = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let dials = (0..8).map(|_| async {
+            let _slot = slots.acquire().await.unwrap();
+            connect_resolved(&addresses, &slots, |addr| async move {
+                if addr.port() == 1 {
+                    pending::<()>().await;
+                }
+                Ok(addr)
+            })
+            .await
+            .unwrap()
+        });
+        let before = Instant::now();
+        let winners = timeout(SETUP_TIMEOUT, futures_util::future::join_all(dials))
+            .await
+            .unwrap();
+        assert_eq!(winners, [addresses[1]; 8]);
+        assert_eq!(before.elapsed(), ADDRESS_ATTEMPT);
+        assert_eq!(slots.available_permits(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_immediate_results_do_not_wait_or_open_unneeded_sockets() {
+        let addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let slots = Semaphore::new(1);
+        let before = Instant::now();
+        let result = connect_resolved(&addresses, &slots, |addr| async move {
+            match addr.port() {
+                1 => Err(io::ErrorKind::ConnectionRefused.into()),
+                2 => Ok(addr),
+                _ => panic!("unnecessary connection"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, addresses[1]);
+        assert_eq!(before, Instant::now());
     }
 
     #[test]

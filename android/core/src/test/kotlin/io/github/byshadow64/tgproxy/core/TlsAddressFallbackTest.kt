@@ -22,6 +22,32 @@ import javax.net.ssl.SSLSocketFactory
 class TlsAddressFallbackTest {
     private fun address(last: Int) = InetAddress.getByAddress(byteArrayOf(127, 0, 0, last.toByte()))
 
+    @Test fun watchdogAbortedAddressCannotWinByReturningNormallyBeforeTheSharedDeadline() {
+        var now = 0L
+        val sockets = mutableListOf<Socket>()
+        SessionIo(nanoTime = { now }).use { io ->
+            val connected = connectResolvedAddresses(listOf(address(1), address(2)), 443, io,
+                TimeUnit.SECONDS.toNanos(4), nowNanos = { now }) {
+                object : Socket() {
+                    override fun connect(endpoint: SocketAddress, timeout: Int) {
+                        if (sockets.size == 1) {
+                            now += TimeUnit.MILLISECONDS.toNanos(timeout.toLong())
+                            io.expire(now)
+                            assertTrue(isClosed)
+                            // Simulate native connect returning success as its socket is retired.
+                        }
+                    }
+                }.also { sockets += it }
+            }
+            assertEquals(2, sockets.size)
+            assertSame(sockets.last(), connected)
+            assertFalse(connected.isClosed)
+            assertFalse(io.closed)
+            assertFalse(io.timedOut)
+        }
+        assertTrue(sockets.all { it.isClosed })
+    }
+
     @Test fun successfulTcpAtOrAfterSharedDeadlineIsClosedInsteadOfAccepted() {
         for (finishedAtMs in listOf(80L, 90L)) {
             var now = 0L

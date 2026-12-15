@@ -1,5 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <gradient android:type="radial" android:gradientRadius="40%p"
-        android:startColor="#00120F" android:centerColor="#00231C" android:endColor="#005747" />
-</shape>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- The launcher supplies the mask. Carry the reflections beyond the visible edge. -->
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="51" android:centerY="48" android:gradientRadius="52">
+                <item android:offset="0" android:color="#001712" />
+                <item android:offset="0.52" android:color="#00271D" />
+                <item android:offset="0.76" android:color="#035441" />
+                <item android:offset="1" android:color="#002D2C" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="28" android:centerY="25" android:gradientRadius="32"
+                android:startColor="#CE74FFF0" android:centerColor="#4225DCAF" android:endColor="#0000B1A2" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M0,0 H108 V108 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="radial" android:centerX="79" android:centerY="84" android:gradientRadius="32"
+                android:startColor="#E518FFD5" android:centerColor="#6802CEA1" android:endColor="#0000A883" />
+        </aapt:attr>
+    </path>
+    <!-- A shallow curved reflection keeps the glass visible even through a circular mask. -->
+    <path android:pathData="M0,0 H108 V23 C78,24 47,25 0,68 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="33" android:startY="18" android:endX="47" android:endY="40"
+                android:startColor="#7BD7FFF8" android:centerColor="#26B6FFE9" android:endColor="#0000DDC1" />
+        </aapt:attr>
+    </path>
+    <path android:strokeWidth="1.55"
+        android:pathData="M18.5,54 C18.5,22 22,18.5 54,18.5 S89.5,22 89.5,54
+            S86,89.5 54,89.5 S18.5,86 18.5,54 Z">
+        <aapt:attr name="android:strokeColor">
+            <gradient android:startX="19" android:startY="28" android:endX="89" android:endY="74">
+                <item android:offset="0" android:color="#FF9DFFF5" />
+                <item android:offset="0.19" android:color="#B61DE3BC" />
+                <item android:offset="0.36" android:color="#FFEDFFFF" />
+                <item android:offset="0.53" android:color="#7A17D7A7" />
+                <item android:offset="0.75" android:color="#8772FFE5" />
+                <item android:offset="1" android:color="#FFFFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M20,46 Q21,20 48,20 Q25,24 20,46 Z M88,62 Q87,88 60,88 Q83,84 88,62 Z"
+        android:fillColor="#B9C1FFEF" />
+    <path android:pathData="M30,29 Q39,18 59,19 Q42,21 30,29 Z M78,79 Q69,90 49,89 Q66,87 78,79 Z"
+        android:fillColor="#A6DEFFF6" />
+</vector>
