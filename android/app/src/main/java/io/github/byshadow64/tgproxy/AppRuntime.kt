@@ -168,8 +168,16 @@ object AppRuntime {
     /** Called for each new Helper socket; existing transports keep their established connection. */
     fun helperConnectionProvider(snapshot: AppSettings): HelperConnectionProvider? {
         if (!snapshot.helperEnabled || !snapshot.helperRegistryManaged) return null
-        return HelperConnectionProvider { cancelled ->
-            try { registryClient().lease(snapshot.helperHost, cancelled = cancelled).settings() }
+        return object : HelperConnectionProvider {
+            override fun settings(cancelled: () -> Boolean) = withRegistryErrors {
+                registryClient().lease(snapshot.helperHost, cancelled = cancelled).settings()
+            }
+
+            override fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean) = withRegistryErrors {
+                registryClient().refreshRejected(used, expired, cancelled)
+            }
+
+            private fun <T> withRegistryErrors(action: () -> T): T = try { action() }
             catch (e: RegistryException) {
                 // An individual Telegram socket closing is not a cancelled user enrollment.
                 if (e.code == RegistryFailureCode.CANCELLED) throw e
@@ -280,7 +288,8 @@ object AppRuntime {
             // Fixed route enums/DC/media keep this key space bounded while distinguishing cold routes.
             val key = if (e.handshakeFailure != null) "${e.code}:${e.handshakeFailure}" else if (e.routeStrategy != null || e.code == EventCode.ROUTE_CONNECTED)
                 "${e.code}:${e.dc}:${e.media}:${e.routeStrategy}:${e.relayCatalogIndex}:${e.stage}" else e.code.name
-            if (e.code !in setOf(EventCode.STARTED, EventCode.STOPPED) && now - (eventTimes[key] ?: 0L) < 1_000_000_000L) return
+            val interval = if (e.code == EventCode.HELPER_BUSY) 15_000_000_000L else 1_000_000_000L
+            if (e.code !in setOf(EventCode.STARTED, EventCode.STOPPED) && eventTimes[key]?.let { now - it < interval } == true) return
             eventTimes[key] = now
         }
         val id = when (e.code) {
@@ -300,6 +309,11 @@ object AppRuntime {
             EventCode.UPSTREAM_UNAVAILABLE -> R.string.event_unavailable
             EventCode.HELPER_PIN_MISMATCH -> R.string.event_pin_mismatch
             EventCode.HELPER_REJECTED -> R.string.event_helper_rejected
+            EventCode.HELPER_BUSY -> R.string.event_helper_busy
+            EventCode.HELPER_LEASE_EXPIRED -> R.string.event_helper_lease_expired
+            EventCode.HELPER_ROUTE_REJECTED -> R.string.event_helper_route_rejected
+            EventCode.HELPER_INVALID_SETTINGS -> R.string.event_helper_invalid_settings
+            EventCode.HELPER_DISCONNECTED -> R.string.event_helper_disconnected
             EventCode.PROTOCOL_ERROR -> R.string.event_protocol_error
             EventCode.TIMEOUT -> when (e.stage) {
                 EngineStage.FIRST_REPLY -> R.string.event_first_reply_timeout
@@ -309,7 +323,9 @@ object AppRuntime {
             }
         }
         val level = when (e.code) {
-            EventCode.HELPER_PIN_MISMATCH, EventCode.HELPER_REJECTED, EventCode.PROTOCOL_ERROR -> LogLevel.ERROR
+            EventCode.HELPER_PIN_MISMATCH, EventCode.HELPER_REJECTED, EventCode.HELPER_INVALID_SETTINGS,
+            EventCode.HELPER_ROUTE_REJECTED, EventCode.PROTOCOL_ERROR -> LogLevel.ERROR
+            EventCode.HELPER_BUSY, EventCode.HELPER_LEASE_EXPIRED, EventCode.HELPER_DISCONNECTED -> LogLevel.WARNING
             EventCode.CONNECTION_LIMIT, EventCode.INVALID_HANDSHAKE, EventCode.UNSUPPORTED_DC, EventCode.UPSTREAM_UNAVAILABLE, EventCode.TIMEOUT -> LogLevel.WARNING
             else -> LogLevel.INFO
         }

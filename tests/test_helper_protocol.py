@@ -439,6 +439,23 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
 
+    async def test_refusal_precedes_delayed_route_and_preserves_tls_close(self):
+        trust = ssl.create_default_context(cafile=str(self.cert))
+        trust.check_hostname = False
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port, ssl=trust)
+        try:
+            writer.write((64).to_bytes(4, "big") + b"b" * 64)
+            await writer.drain()
+            self.assertEqual(b"NO", await read_frame(reader, 1, max_size=2))
+            # Even a route still in flight on denial must not reset TLS.
+            writer.write((3).to_bytes(4, "big") + b"bad")
+            await writer.drain()
+            self.assertEqual(b"", await asyncio.wait_for(reader.read(1), 1))
+            self.assertFalse(self.relay_domains)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
     async def test_wrong_token_is_rejected(self):
         with self.assertRaises(PermissionError):
             await HelperConnection.connect_v2(

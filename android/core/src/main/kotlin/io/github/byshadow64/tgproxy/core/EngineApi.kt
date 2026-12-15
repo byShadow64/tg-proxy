@@ -11,7 +11,12 @@ class HelperSettings(
 }
 
 /** Fresh lease for a new Helper connection only. Implementations must observe cancellation promptly. */
-fun interface HelperConnectionProvider { fun settings(cancelled: () -> Boolean): HelperSettings }
+fun interface HelperConnectionProvider {
+    fun settings(cancelled: () -> Boolean): HelperSettings
+
+    /** A managed provider may return a different signed lease before any relay bytes have been sent. */
+    fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean): HelperSettings? = null
+}
 
 /** Local proxy owned by the foreground service. Start and stop may perform blocking I/O. */
 interface ProxyEngineController : AutoCloseable {
@@ -38,13 +43,14 @@ enum class RouteKind { DIRECT_WSS, RELAY_WSS, HELPER_TLS }
 enum class RouteStrategy { OFFICIAL_DNS, FIXED_IP, FRONTED_IP, RELAY_WSS }
 /** Parser categories only; no decrypted bytes, secret values or guessed client identity. */
 enum class HandshakeFailure { INVALID_LENGTH, SECRET_OR_PROTOCOL, ZERO_DC, RESERVED_DC }
-enum class EngineStage { CLIENT_HANDSHAKE, DNS, CONNECT, TLS, WEBSOCKET_HANDSHAKE, HELPER_AUTH, FIRST_REPLY, FRAME_PROGRESS, WRITE }
+enum class EngineStage { CLIENT_HANDSHAKE, DNS, CONNECT, TLS, WEBSOCKET_HANDSHAKE, HELPER_SETUP, HELPER_LEASE, HELPER_AUTH, FIRST_REPLY, FRAME_PROGRESS, WRITE }
 enum class EventCode {
     STARTED, STOPPED, CONNECTION_OPENED, ROUTE_CONNECTED, CONNECTION_CLOSED,
     /** One candidate failed; other routes may still connect. This is not a session failure. */
     ROUTE_ATTEMPT_FAILED,
     CONNECTION_LIMIT, INVALID_HANDSHAKE, UNSUPPORTED_DC, UPSTREAM_UNAVAILABLE,
-    HELPER_PIN_MISMATCH, HELPER_REJECTED, PROTOCOL_ERROR, TIMEOUT,
+    HELPER_PIN_MISMATCH, HELPER_REJECTED, HELPER_BUSY, HELPER_LEASE_EXPIRED,
+    HELPER_ROUTE_REJECTED, HELPER_INVALID_SETTINGS, HELPER_DISCONNECTED, PROTOCOL_ERROR, TIMEOUT,
 }
 
 /** Safe structured events: never include credentials, payloads, hostnames or exceptions. */

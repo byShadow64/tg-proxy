@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from helper_registry import RegistryService, RegistryStore
 from helper_registry_agent import RegistryTransport, refresh_configuration, write_configuration
-from helper_server import HelperServer, write_frame
+from helper_server import HelperServer, read_frame, write_frame
 from proxy.helper_conn import HelperConnection
 from proxy.registry_helper import MAX_REGISTERED_MESSAGE_SIZE, MIN_REGISTERED_MESSAGE_COST, RegistryLeaseAuthorizer
 from proxy import registry_protocol as p
@@ -211,6 +211,58 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             _, pending = await asyncio.wait(handlers, timeout=1)
             self.assertFalse(pending, "Helper did not finish closing the client")
         self.assertEqual({}, self.authorizer._counts)
+
+    async def _assert_refusal(self, token, expected, route=b"kws2.web.telegram.org"):
+        trust = ssl.create_default_context(cafile=str(self.cert))
+        trust.check_hostname = False
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port, ssl=trust)
+        try:
+            await write_frame(writer, token.encode("ascii"), 1)
+            await write_frame(writer, route, 1)
+            self.assertEqual(expected, await read_frame(reader, 1, max_size=2))
+            self.assertEqual(b"", await asyncio.wait_for(reader.read(1), 1))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_busy_only_for_verified_lease_and_route_failure_returns_its_slot(self):
+        did = p.device_id(self.device.public_key())
+        self.authorizer.max_registered_connections = 1
+        token = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000)
+        refreshed = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000)
+        connection = await HelperConnection.connect_v2("127.0.0.1", self.port, self.pin, token, "kws2.web.telegram.org")
+        try:
+            await self._assert_refusal(refreshed, b"BZ")
+            await self._assert_refusal(refreshed + "x", b"NO", b"invalid")
+            self.assertEqual({did: 1}, self.authorizer._counts)
+        finally:
+            await connection.close()
+        await self._assert_clients_released()
+        for route in (b"attacker.invalid", b"\xff", b""):
+            await self._assert_refusal(refreshed, b"RT", route)
+            await self._assert_clients_released()
+        self.assertEqual(1, self.relay_calls)
+        connection = await HelperConnection.connect_v2("127.0.0.1", self.port, self.pin, refreshed, "kws2.web.telegram.org")
+        await connection.close()
+        await self._assert_clients_released()
+        self.assertEqual(2, self.relay_calls)
+
+    async def test_expired_reply_requires_signed_bound_lease_and_fresh_config(self):
+        did = p.device_id(self.device.public_key())
+        expired = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=400)
+        await self._assert_refusal(expired, b"EX")
+        for token in (
+            expired + "x",
+            p.issue_lease(self.registry, p.b64encode(b"x" * 16), did, self.pin, now=400),
+            p.issue_lease(self.registry, self.helper_id, did, "00" * 32, now=400),
+            p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1031),
+        ):
+            await self._assert_refusal(token, b"NO")
+        self.now = 1600
+        await self._assert_refusal(expired, b"NO")
+        await self._assert_refusal(p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1600), b"NO")
+        await self._assert_clients_released()
+        self.assertEqual(0, self.relay_calls)
 
     async def test_signed_lease_auth_uses_existing_v2_and_releases_on_close(self):
         did = p.device_id(self.device.public_key())

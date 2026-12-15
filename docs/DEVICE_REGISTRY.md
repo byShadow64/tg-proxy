@@ -57,6 +57,25 @@ same key**. A denied/revoked key must not take that recovery path. Failed reques
 have bounded negative caching: normally 15 seconds, 60 for rate-limit/denial.
 No busy retry loop or silent creation of a replacement identity is allowed.
 
+## Helper TLS admission replies
+
+The client sends a credential frame and a route frame over pinned TLS.
+Only a two-byte `OK` reply allows the first MTProto frame. Older clients
+already reject any other reply. An older Helper can return `NO` for several
+conditions, including a full connection quota.
+
+| Reply | Meaning | Registered client behaviour |
+| --- | --- | --- |
+| `BZ` | Valid lease, no free slot | Wait briefly, then retry once with the same lease. |
+| `EX` | A verified, correctly bound lease has expired | Request a fresh lease and retry once if the token changed. |
+| `RT` | Authenticated client requested an unsupported route | Report the route failure. |
+| `NO` | Unspecified refusal | Android can refresh an older cached lease near expiry. Windows reports the refusal. |
+
+Clients share renewals across concurrent requests. Both attempts use the
+same setup deadline. A failed pin check never triggers credential renewal.
+The server checks the current configuration before validating a lease.
+Expired server configuration and invalid signatures do not qualify for `EX`.
+
 ## Proving and enrolling a Helper
 
 An app cannot submit an arbitrary pin and thereby establish server ownership.

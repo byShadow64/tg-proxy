@@ -59,7 +59,7 @@ class HelperLeaseProviderTest {
                 client.soTimeout = 1000; client.getOutputStream().write(clientInit(hex(config.secretHex), TransportProtocol.INTERMEDIATE, 2))
                 assertEquals(-1, client.getInputStream().read())
             }
-            await { events.any { it.code == EventCode.HELPER_REJECTED } }
+            await { events.any { it.code == EventCode.HELPER_INVALID_SETTINGS } }
             assertEquals(0L, engine.snapshot().directConnections); assertEquals(0L, engine.snapshot().relayConnections)
         }
     }

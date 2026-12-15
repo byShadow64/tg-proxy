@@ -4,8 +4,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import random
 import ssl
 import struct
+import threading
 import time
 from typing import Optional
 
@@ -17,6 +19,18 @@ HANDSHAKE_TIMEOUT = 15.0
 FRAME_TIMEOUT = 120.0
 CLOSE_TIMEOUT = 5.0
 _HEADER = struct.Struct(">I")
+
+
+class HelperBusy(PermissionError):
+    """The registered connection quota is currently full."""
+
+
+class HelperLeaseExpired(PermissionError):
+    """The pinned Helper no longer accepts this signed lease."""
+
+
+class HelperRouteUnsupported(PermissionError):
+    """The Helper does not serve the requested Telegram route."""
 
 
 def normalize_fingerprint(value: str) -> str:
@@ -45,6 +59,31 @@ class HelperConnection:
         enable_tcp_keepalive(writer)
 
     @classmethod
+    async def connect_registered(cls, host: str, domain: str) -> "HelperConnection":
+        from utils.helper_registry import discover_helper
+
+        cancelled = threading.Event()
+
+        async def connect(lease):
+            return await cls.connect_v2(host, lease.port, lease.fingerprint, lease.token, domain)
+
+        try:
+            lease = await asyncio.to_thread(discover_helper, host, cancel_event=cancelled)
+            # One retry at most, within the same handshake budget. The caller
+            # sends the first relay bytes only after this method has returned.
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                try:
+                    return await connect(lease)
+                except HelperBusy:
+                    await asyncio.sleep(random.uniform(0.15, 0.35))
+                except HelperLeaseExpired:
+                    lease = await asyncio.to_thread(discover_helper, host,
+                                                    cancel_event=cancelled, expired_lease=lease)
+                return await connect(lease)
+        finally:
+            cancelled.set()
+
+    @classmethod
     async def connect_v2(cls, host: str, port: int, fingerprint: str,
                          token: str, domain: str) -> "HelperConnection":
         expected = normalize_fingerprint(fingerprint)
@@ -69,7 +108,13 @@ class HelperConnection:
                 raise ssl.SSLError("Helper certificate fingerprint mismatch")
             await conn._write_frame(token.encode("utf-8"), HANDSHAKE_TIMEOUT)
             await conn._write_frame(domain.encode("ascii"), HANDSHAKE_TIMEOUT)
-            response = await conn._read_frame(HANDSHAKE_TIMEOUT)
+            response = await conn._read_frame(HANDSHAKE_TIMEOUT, auth_reply=True)
+            if response == b"BZ":
+                raise HelperBusy("Helper connection quota exhausted")
+            if response == b"EX":
+                raise HelperLeaseExpired("Helper lease expired")
+            if response == b"RT":
+                raise HelperRouteUnsupported("Helper route unsupported")
             if response != b"OK":
                 raise PermissionError("Helper rejected authorization or route")
             return conn
@@ -97,13 +142,17 @@ class HelperConnection:
         await asyncio.wait_for(self.writer.drain(), timeout=timeout)
 
     async def _read_frame(self, timeout: float = FRAME_TIMEOUT, *,
-                          allow_idle: bool = False) -> Optional[bytes]:
+                          allow_idle: bool = False, auth_reply: bool = False) -> Optional[bytes]:
         if allow_idle:
             first = await self.reader.readexactly(1)
             header = first + await asyncio.wait_for(self.reader.readexactly(3), timeout=timeout)
         else:
             header = await asyncio.wait_for(self.reader.readexactly(4), timeout=timeout)
         size = _HEADER.unpack(header)[0]
+        # Both the original OK/NO and the more specific replies are two
+        # bytes. Reject other sizes before buffering an untrusted body.
+        if auth_reply and size != 2:
+            raise PermissionError("Invalid Helper authorization reply")
         if size > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
         if allow_idle:

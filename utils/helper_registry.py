@@ -18,6 +18,9 @@ from proxy.registry_channel import REGISTRY_URL, REGISTRY_PUBLIC_KEY
 from utils.device_identity import DeviceIdentity
 
 
+LEASE_REFRESH_INTERVAL = 15
+
+
 class RegistryError(RuntimeError):
     pass
 
@@ -94,6 +97,7 @@ class RegistryClient:
         self._registered = False
         self._cache = {}
         self._failures = {}
+        self._refresh_after = {}
         self._lock = threading.Lock()
 
     async def _post(self, path, value):
@@ -196,8 +200,12 @@ class RegistryClient:
         except Exception:
             raise RegistryError("invalid_registry_data") from None
 
-    def lease(self, host, *, cancelled=lambda: False, force=False):
+    def lease(self, host, *, cancelled=lambda: False, force=False, expired_lease=None):
         host = str(ipaddress.ip_address(host.strip()))
+        if expired_lease is not None:
+            if expired_lease.host != host:
+                raise RegistryError("invalid_registry_data")
+            force = False
         deadline = time.monotonic() + 12
         while not self._lock.acquire(timeout=.05):
             if cancelled():
@@ -208,11 +216,20 @@ class RegistryClient:
             if cancelled():
                 raise RegistryCancelled("cancelled")
             existing = self._cache.get(host)
-            if not force and existing and existing.expires_at > time.time() + 30:
-                return existing
+            # Compare under the same lock as renewal. A delayed EX for an old
+            # token must never evict a newer signed lease obtained by a peer.
+            if expired_lease is not None and existing and existing.token == expired_lease.token:
+                self._cache.pop(host)
+                existing = None
             failure = self._failures.get(host)
             if not force and failure and time.monotonic() < failure[1]:
                 raise RegistryError(failure[0])
+            if not force and existing and existing.expires_at > time.time() + 30:
+                return existing
+            # If a Helper also rejects the fresh lease, ordinary lookups must
+            # respect the pause even after that token has been evicted.
+            if not force and time.monotonic() < self._refresh_after.get(host, 0):
+                raise RegistryError("lease_expired")
 
             async def register():
                 registered = await self._authenticate("register", "")
@@ -253,8 +270,12 @@ class RegistryClient:
 
             try:
                 value = asyncio.run(run())
+                if expired_lease is not None and value.token == expired_lease.token:
+                    raise RegistryError("lease_expired")
             except RegistryError as error:
                 if not isinstance(error, RegistryCancelled):
+                    if str(error) == "device_denied":
+                        self._cache.pop(host, None)
                     if len(self._failures) >= 8:
                         self._failures.clear()
                     delay = 60 if str(error) in {"rate_limited", "device_denied"} else 15
@@ -263,6 +284,10 @@ class RegistryClient:
             if cancelled():
                 raise RegistryCancelled("cancelled")
             self._failures.pop(host, None)
+            if expired_lease is not None:
+                if host not in self._refresh_after and len(self._refresh_after) >= 8:
+                    self._refresh_after.pop(next(iter(self._refresh_after)))
+                self._refresh_after[host] = time.monotonic() + LEASE_REFRESH_INTERVAL
             if len(self._cache) >= 8:
                 self._cache.clear()
             self._cache[host] = value
@@ -275,9 +300,10 @@ _client = None
 _client_lock = threading.Lock()
 
 
-def discover_helper(host, *, cancel_event=None, force=False):
+def discover_helper(host, *, cancel_event=None, force=False, expired_lease=None):
     global _client
     with _client_lock:
         if _client is None:
             _client = RegistryClient()
-    return _client.lease(host, cancelled=cancel_event.is_set if cancel_event is not None else lambda: False, force=force)
+    return _client.lease(host, cancelled=cancel_event.is_set if cancel_event is not None else lambda: False,
+                         force=force, expired_lease=expired_lease)

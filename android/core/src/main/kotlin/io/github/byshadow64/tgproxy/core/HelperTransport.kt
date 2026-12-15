@@ -2,7 +2,10 @@ package io.github.byshadow64.tgproxy.core
 
 import java.io.EOFException
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
@@ -42,6 +45,64 @@ internal class HelperTransport private constructor(private val socket: Socket, p
     override fun close() { io.close(); try { socket.close() } catch (_: Exception) {} }
 
     companion object {
+        private const val SETUP_TIMEOUT_MS = 8_000
+
+        /** One setup budget and at most one retry, before the engine publishes or writes the relay. */
+        fun open(configured: HelperSettings, provider: HelperConnectionProvider?, domain: String, io: SessionIo): HelperTransport =
+            io.operation("helper-setup", SETUP_TIMEOUT_MS) {
+                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SETUP_TIMEOUT_MS.toLong())
+                val owner = Thread.currentThread()
+                val cancelled = { io.closed || owner.isInterrupted }
+                fun checkReady() {
+                    if (cancelled()) throw EOFException()
+                    if (deadline - System.nanoTime() <= 0) throw SocketTimeoutException()
+                }
+                fun attempt(settings: HelperSettings): HelperTransport {
+                    checkReady()
+                    // Signed renewals may rotate the pin and port, never the configured server IP.
+                    if (settings.host != configured.host || settings.port !in 1..65535 ||
+                        settings.token.toByteArray(Charsets.UTF_8).size !in 32..512)
+                        throw HelperRejectedException(EventCode.HELPER_INVALID_SETTINGS)
+                    val connected = connect(settings, domain, io)
+                    try { checkReady() }
+                    catch (failure: Exception) { io.abort(connected.socket); throw failure }
+                    return connected
+                }
+
+                val first = if (provider == null) configured else io.operation("helper-lease", SETUP_TIMEOUT_MS) {
+                    provider.settings(cancelled)
+                }
+                try {
+                    attempt(first)
+                } catch (failure: HelperRejectedException) {
+                    if (provider == null) throw failure
+                    checkReady()
+                    val retry = when (failure.code) {
+                        EventCode.HELPER_BUSY -> {
+                            // connect() has already retired the socket. Wait for a slot with the same credentials.
+                            val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ThreadLocalRandom.current().nextLong(250, 501))
+                            if (deadline - until <= 0) throw failure
+                            while (true) {
+                                checkReady()
+                                val left = until - System.nanoTime()
+                                if (left <= 0) break
+                                TimeUnit.NANOSECONDS.sleep(minOf(left, 25_000_000L))
+                            }
+                            first
+                        }
+                        EventCode.HELPER_LEASE_EXPIRED, EventCode.HELPER_REJECTED -> {
+                            val replacement = io.operation("helper-lease", SETUP_TIMEOUT_MS) {
+                                provider.refreshRejected(first, failure.code == EventCode.HELPER_LEASE_EXPIRED, cancelled)
+                            }
+                            replacement?.takeIf { it.token != first.token } ?: throw failure
+                        }
+                        else -> throw failure
+                    }
+                    io.clearSetupFailure()
+                    attempt(retry)
+                }
+            }
+
         fun fingerprint(hex: String): ByteArray {
             val value = hex.replace(":", "").replace(" ", "").lowercase()
             require(value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' })
@@ -66,12 +127,20 @@ internal class HelperTransport private constructor(private val socket: Socket, p
             try {
                 transport.send(settings.token.toByteArray(Charsets.UTF_8))
                 transport.send(domain.toByteArray(Charsets.US_ASCII))
-                val response = io.operation("helper-auth", HANDSHAKE_TIMEOUT_MS, socket) {
+                io.operation("helper-auth", HANDSHAKE_TIMEOUT_MS, socket) {
                     socket.soTimeout = HANDSHAKE_TIMEOUT_MS
-                    try { transport.input.exactly(readLength(transport.input, 32)) }
-                    finally { socket.soTimeout = 0 }
+                    try {
+                        val response = transport.input.exactly(readLength(transport.input, 2))
+                        when (response.toString(Charsets.US_ASCII)) {
+                            "OK" -> Unit
+                            "NO" -> throw HelperRejectedException(EventCode.HELPER_REJECTED)
+                            "BZ" -> throw HelperRejectedException(EventCode.HELPER_BUSY)
+                            "EX" -> throw HelperRejectedException(EventCode.HELPER_LEASE_EXPIRED)
+                            "RT" -> throw HelperRejectedException(EventCode.HELPER_ROUTE_REJECTED)
+                            else -> throw ProtocolException()
+                        }
+                    } finally { socket.soTimeout = 0 }
                 }
-                if (!response.contentEquals(byteArrayOf(79, 75))) throw HelperRejectedException()
                 return transport
             } catch (failure: Exception) {
                 // The engine reports authentication failures before retiring the

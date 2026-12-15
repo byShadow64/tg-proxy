@@ -32,6 +32,7 @@ MAX_TOKEN_SIZE = 512
 MAX_ROUTE_SIZE = 253
 STREAM_BUFFER_LIMIT = 64 * 1024
 HANDSHAKE_TIMEOUT = 15.0
+REJECT_DRAIN_TIMEOUT = 0.5
 FRAME_TIMEOUT = 120.0
 CLOSE_TIMEOUT = 5.0
 SHUTDOWN_ABORT_TIMEOUT = 1.0
@@ -164,6 +165,18 @@ async def write_frame(writer: asyncio.StreamWriter, data: bytes,
     writer.write(HEADER.pack(len(data)))
     writer.write(data)
     await asyncio.wait_for(writer.drain(), timeout)
+
+
+async def _reject_auth(reader, writer, code: bytes) -> None:
+    # v2 clients send token and route before reading the reply. Flush first
+    # for token-only clients, then consume at most one bounded in-flight route
+    # so closing TLS with unread data cannot reset the reply.
+    await write_frame(writer, code, HANDSHAKE_TIMEOUT)
+    try:
+        await asyncio.wait_for(read_frame(reader, REJECT_DRAIN_TIMEOUT, max_size=MAX_ROUTE_SIZE),
+                               REJECT_DRAIN_TIMEOUT)
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError, ValueError):
+        pass
 
 
 class _RelayMemoryLimit(ValueError):
@@ -320,6 +333,8 @@ class HelperServer:
                     return
                 if not hmac.compare_digest(token, self._token):
                     if self._registry_authorizer is not None and token.startswith(b"TGL1."):
+                        from proxy.registry_helper import LeaseQuotaExceeded
+                        from proxy.registry_protocol import ExpiredLease
                         try:
                             registry_device = self._registry_authorizer.acquire(token)
                         except (ValueError, OSError) as exc:
@@ -329,17 +344,19 @@ class HelperServer:
                                 self._warn_rejection("lease_or_config_expired")
                             else:
                                 self._warn_rejection("registry_denied")
-                            await write_frame(writer, b"NO", HANDSHAKE_TIMEOUT)
+                            code = (b"BZ" if isinstance(exc, LeaseQuotaExceeded) else
+                                    b"EX" if isinstance(exc, ExpiredLease) else b"NO")
+                            await _reject_auth(reader, writer, code)
                             return
                     else:
-                        await write_frame(writer, b"NO", HANDSHAKE_TIMEOUT)
+                        await _reject_auth(reader, writer, b"NO")
                         return
                 supplied_domain = await asyncio.wait_for(
                     read_frame(reader, HANDSHAKE_TIMEOUT, max_size=MAX_ROUTE_SIZE),
                     HANDSHAKE_TIMEOUT)
-                domain = supplied_domain.decode("ascii", errors="strict").lower()
+                domain = supplied_domain.decode("ascii").lower() if supplied_domain.isascii() else ""
                 if domain not in self._routes:
-                    await write_frame(writer, b"NO", HANDSHAKE_TIMEOUT)
+                    await write_frame(writer, b"RT", HANDSHAKE_TIMEOUT)
                     return
             else:
                 supplied_domain = await asyncio.wait_for(

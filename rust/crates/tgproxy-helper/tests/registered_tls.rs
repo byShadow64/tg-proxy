@@ -87,11 +87,11 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
         .as_secs();
     let helper_id = [1; 16];
     let device_id = [2; 32];
-    let issue_config = |enabled, supplied_port| {
+    let issue_config = |enabled, supplied_port, issued: u64| {
         let payload = serde_json::to_vec(&std::collections::BTreeMap::from([
             ("access", serde_json::json!("registered-device-public")),
             ("enabled", serde_json::json!(enabled)),
-            ("exp", serde_json::json!(now + 120)),
+            ("exp", serde_json::json!(issued + 120)),
             (
                 "fingerprint",
                 serde_json::json!(HEXLOWER.encode(&fingerprint)),
@@ -100,7 +100,7 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
                 "helper_id",
                 serde_json::json!(BASE64URL_NOPAD.encode(&helper_id)),
             ),
-            ("iat", serde_json::json!(now)),
+            ("iat", serde_json::json!(issued)),
             ("ip", serde_json::json!("127.0.0.1")),
             ("max_device_connections", serde_json::json!(16)),
             ("port", serde_json::json!(supplied_port)),
@@ -119,7 +119,7 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
         }))
         .unwrap()
     };
-    fs::write(&config_file, issue_config(true, port)).unwrap();
+    fs::write(&config_file, issue_config(true, port, now)).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -127,27 +127,35 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
         fs::set_permissions(&trust, fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(&config_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let mut lease = Vec::new();
-    lease.push(1);
-    lease.extend_from_slice(&helper_id);
-    lease.extend_from_slice(&device_id);
-    lease.extend_from_slice(&fingerprint);
-    lease.extend_from_slice(&now.to_be_bytes());
-    lease.extend_from_slice(&(now + 120).to_be_bytes());
-    lease.extend_from_slice(&[4; 16]);
-    let signature = signer
-        .sign(
-            &random,
-            &[b"TGPROXY_REGISTRY_LEASE_V1\0".as_slice(), &lease].concat(),
+    let issue_lease = |helper: &[u8; 16], issued: u64, expires: u64| {
+        let mut lease = vec![1];
+        lease.extend_from_slice(helper);
+        lease.extend_from_slice(&device_id);
+        lease.extend_from_slice(&fingerprint);
+        lease.extend_from_slice(&issued.to_be_bytes());
+        lease.extend_from_slice(&expires.to_be_bytes());
+        lease.extend_from_slice(&[4; 16]);
+        let signature = signer
+            .sign(
+                &random,
+                &[b"TGPROXY_REGISTRY_LEASE_V1\0".as_slice(), &lease].concat(),
+            )
+            .unwrap();
+        format!(
+            "TGL1.{}.{}",
+            BASE64URL_NOPAD.encode(&lease),
+            BASE64URL_NOPAD.encode(signature.as_ref())
         )
-        .unwrap();
-    let approved = format!(
-        "TGL1.{}.{}",
-        BASE64URL_NOPAD.encode(&lease),
-        BASE64URL_NOPAD.encode(signature.as_ref())
-    );
+    };
+    let approved = issue_lease(&helper_id, now, now + 120);
+    let renewed = issue_lease(&helper_id, now, now + 240);
+    let expired = issue_lease(&helper_id, now - 120, now);
     let unapproved = format!("{approved}x");
-    let access = RegisteredAccess::open(trust, &config_file, RegisteredLimits::default()).unwrap();
+    let limits = RegisteredLimits {
+        connections: 1,
+        ..RegisteredLimits::default()
+    };
+    let access = RegisteredAccess::open(trust, &config_file, limits).unwrap();
     let acceptor = HelperTlsAcceptor::new(vec![leaf.clone()], private_key)
         .unwrap()
         .with_registered_devices(access);
@@ -161,87 +169,80 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
     .into();
 
     let routes = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&routes);
-    let server = tokio::spawn(async move {
-        let admission = Admission::default();
-        let token = Arc::new(PrivateToken::new(TOKEN).unwrap());
-        for attempt in 0..5 {
-            let (socket, _) = listener.accept().await.unwrap();
-            let calls = Arc::clone(&calls);
-            serve_configured_tls(
-                &admission,
-                socket,
-                acceptor.clone(),
-                token.clone(),
-                |_| async move {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    let (client, upstream) = duplex(4096);
-                    tokio::spawn(async move {
-                        let mut ws = accept_hdr_async(upstream, select_binary).await.unwrap();
-                        let message = ws.next().await.unwrap().unwrap();
-                        assert_eq!(message, Message::Binary(vec![1, 0, 0xff].into()));
-                        let downstream = if attempt == 1 { 70 * 1024 } else { 6 };
-                        ws.send(Message::Binary(vec![0xa0; downstream].into()))
-                            .await
-                            .unwrap();
-                        ws.close(None).await.unwrap();
-                    });
-                    Ok::<_, io::Error>(client)
-                },
-            )
-            .unwrap()
-            .await
-            .unwrap();
-        }
-    });
-
-    for (attempt, token) in [unapproved.as_str(), &approved, &approved, &approved, TOKEN]
-        .into_iter()
-        .enumerate()
-    {
-        if attempt == 2 {
-            // Same valid lease, but signed configuration is for a different port.
-            fs::write(
-                &config_file,
-                issue_config(true, port.wrapping_add(1).max(1)),
-            )
-            .unwrap();
-        }
-        if attempt == 3 {
-            // Revocation denies the registered lease without disabling private tokens.
-            fs::write(&config_file, issue_config(false, port)).unwrap();
-        }
-        let socket = TcpStream::connect(endpoint).await.unwrap();
+    let admission = Admission::default();
+    let private = Arc::new(PrivateToken::new(TOKEN).unwrap());
+    let open = async |token: &str, route: &[u8]| {
+        let (socket, accepted) = tokio::join!(TcpStream::connect(endpoint), listener.accept());
+        let calls = Arc::clone(&routes);
+        let downstream = if token == TOKEN { 6 } else { 70 * 1024 };
+        let serve = serve_configured_tls(
+            &admission,
+            accepted.unwrap().0,
+            acceptor.clone(),
+            private.clone(),
+            move |_| async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let (client, upstream) = duplex(4096);
+                tokio::spawn(async move {
+                    let mut ws = accept_hdr_async(upstream, select_binary).await.unwrap();
+                    let message = ws.next().await.unwrap().unwrap();
+                    assert_eq!(message, Message::Binary(vec![1, 0, 0xff].into()));
+                    ws.send(Message::Binary(vec![0xa0; downstream].into()))
+                        .await
+                        .unwrap();
+                    ws.close(None).await.unwrap();
+                });
+                Ok::<_, io::Error>(client)
+            },
+        )
+        .unwrap();
+        let server = tokio::spawn(serve);
         let host = ServerName::try_from("localhost").unwrap();
-        let mut client = timeout(WAIT, client_tls.connect(host, socket))
+        let mut client = timeout(WAIT, client_tls.connect(host, socket.unwrap()))
             .await
             .unwrap()
             .unwrap();
         write_frame(&mut client, token.as_bytes(), WAIT)
             .await
             .unwrap();
-        if attempt != 1 && attempt != 4 {
-            let denied = read_frame(&mut client, FramePhase::Token, WAIT)
-                .await
-                .unwrap();
-            assert!(denied == b"NO");
-            continue;
-        }
-        write_frame(&mut client, b"kws1.web.telegram.org", WAIT)
+        write_frame(&mut client, route, WAIT).await.unwrap();
+        let reply = read_frame(&mut client, FramePhase::Token, WAIT)
             .await
             .unwrap();
-        let ready = read_frame(&mut client, FramePhase::Token, WAIT)
-            .await
-            .unwrap();
+        (client, server, reply)
+    };
+    let refuse = async |token: &str, expected: &[u8]| {
+        let (mut client, server, reply) = open(token, b"invalid.route").await;
+        assert_eq!(reply, expected);
+        assert_eq!(
+            timeout(WAIT, client.read(&mut [0])).await.unwrap().unwrap(),
+            0
+        );
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    };
+
+    refuse(&expired, b"EX").await;
+    refuse(&format!("{expired}x"), b"NO").await;
+    refuse(&issue_lease(&[9; 16], now - 120, now), b"NO").await;
+    refuse(&issue_lease(&helper_id, now - 900, now), b"NO").await;
+    refuse(&issue_lease(&helper_id, now + 120, now + 180), b"NO").await;
+    refuse(&approved, b"RT").await;
+    for token in [approved.as_str(), TOKEN] {
+        let (mut client, server, ready) = open(token, b"kws1.web.telegram.org").await;
         assert_eq!(ready, b"OK");
+        if token != TOKEN {
+            // Same device and a different signed lease still share the one slot.
+            refuse(&renewed, b"BZ").await;
+            refuse(&unapproved, b"NO").await;
+        }
         write_frame(&mut client, &[1, 0, 0xff], WAIT).await.unwrap();
         let first = timeout(WAIT, read_frame(&mut client, FramePhase::Data, WAIT))
             .await
             .unwrap()
             .unwrap();
-        let expected = if attempt == 1 { 64 * 1024 } else { 6 };
+        let expected = if token == TOKEN { 6 } else { 64 * 1024 };
         assert_eq!(first, vec![0xa0; expected]);
-        if attempt == 1 {
+        if token != TOKEN {
             let remainder = timeout(WAIT, read_frame(&mut client, FramePhase::Data, WAIT))
                 .await
                 .unwrap()
@@ -256,7 +257,22 @@ async fn registered_listener_checks_signed_files_and_preserves_wire_shaping_and_
                 .unwrap(),
             0
         );
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+        if token != TOKEN {
+            // Both the completed relay and the prior RT must release the slot.
+            refuse(&renewed, b"RT").await;
+            fs::write(&config_file, issue_config(true, port, now - 120)).unwrap();
+            refuse(&approved, b"NO").await;
+            refuse(&expired, b"NO").await;
+            fs::write(
+                &config_file,
+                issue_config(true, port.wrapping_add(1).max(1), now),
+            )
+            .unwrap();
+            refuse(&approved, b"NO").await;
+            fs::write(&config_file, issue_config(false, port, now)).unwrap();
+            refuse(&approved, b"NO").await;
+        }
     }
-    timeout(WAIT, server).await.unwrap().unwrap();
     assert_eq!(routes.load(Ordering::Relaxed), 2);
 }

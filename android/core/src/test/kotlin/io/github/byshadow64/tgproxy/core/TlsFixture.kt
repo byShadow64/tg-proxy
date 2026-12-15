@@ -27,17 +27,18 @@ internal object TlsFixture {
         SSLContext.getInstance("TLS").apply { init(keys.keyManagers, null, null) }
     }
     val clientFactory get() = SSLContext.getInstance("TLS").apply { init(null, arrayOf(PinnedTrustManager(hex(pin))), null) }.socketFactory
-    fun server(body: (Socket) -> Unit) = LocalServer(serverContext.serverSocketFactory.createServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127,0,0,1))), body)
+    fun server(body: (Socket) -> Unit) = server(1, body)
+    fun server(count: Int, body: (Socket) -> Unit) = LocalServer(serverContext.serverSocketFactory.createServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127,0,0,1))), count, body)
 }
 
-internal class LocalServer(private val server: ServerSocket = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127,0,0,1))), body: (Socket) -> Unit) : AutoCloseable {
+internal class LocalServer(private val server: ServerSocket = ServerSocket(0, 1, InetAddress.getByAddress(byteArrayOf(127,0,0,1))), count: Int = 1, body: (Socket) -> Unit) : AutoCloseable {
     val port = server.localPort
     val failure = AtomicReference<Throwable?>()
     private val done = CountDownLatch(1)
     @Volatile private var accepted: Socket? = null
     init {
         Thread({
-            try { server.accept().use { socket -> accepted = socket; socket.soTimeout = 3_000; body(socket) } }
+            try { repeat(count) { server.accept().use { socket -> accepted = socket; socket.soTimeout = 3_000; body(socket) } } }
             catch (error: Throwable) { failure.set(error) }
             finally { done.countDown() }
         }, "local-fixture").apply { isDaemon = true; start() }

@@ -123,8 +123,8 @@ async fn authenticated_helper_relays_binary_messages_over_real_tls() {
 async fn invalid_token_and_invalid_route_do_not_open_an_upstream() {
     for (token, route, expected) in [
         ("bad token", None, b"NO".as_slice()),
-        (TOKEN, Some("kws1.web.telegram.org:443"), b"NO".as_slice()),
-        (TOKEN, Some("zws2.web.telegram.org"), b"NO".as_slice()),
+        (TOKEN, Some("kws1.web.telegram.org:443"), b"RT".as_slice()),
+        (TOKEN, Some("zws2.web.telegram.org"), b"RT".as_slice()),
         ("TGPAIR1", None, b"PAIR_NO".as_slice()),
     ] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

@@ -211,7 +211,11 @@ class _Connection:
 
     async def reserve(self, timeouts, *, deadline=None, trace=None):
         if trace:
-            await trace('http2.wait_for_stream.started', {})
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await trace('http2.wait_for_stream.started', {})
+            except asyncio.TimeoutError as exc:
+                raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
         loop = asyncio.get_running_loop()
         if deadline is None and (timeout := timeouts.get('pool')) is not None:
             deadline = loop.time() + timeout
@@ -229,7 +233,7 @@ class _Connection:
             try:
                 if remaining is not None and remaining <= 0:
                     raise asyncio.TimeoutError
-                async with asyncio.timeout(remaining):
+                async with asyncio.timeout_at(deadline):
                     await self.changed.wait()
             except asyncio.TimeoutError as exc:
                 error = httpx.PoolTimeout('H2 stream capacity exhausted')
@@ -395,9 +399,12 @@ class H2Transport(httpx.AsyncBaseTransport):
             try:
                 async with asyncio.timeout_at(deadline):
                     connection = await self._get_connection(origin, request)
-                    stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
             except asyncio.TimeoutError as exc:
                 raise httpx.PoolTimeout('H2 stream capacity exhausted') from exc
+            # Only reserve should time out the SETTINGS wait. A second timer
+            # at the same deadline would cancel it before it can retire a
+            # silent connection when the last waiter expires.
+            stream = await connection.reserve(timeouts, deadline=deadline, trace=trace)
         return await connection.request(request, stream)
 
     async def _get_connection(self, origin, request, *, deadline=None):

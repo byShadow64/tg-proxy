@@ -98,6 +98,7 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         self.handlers = []
         self.tasks = []
         self.server_max_streams = 64
+        self.silent_connection = None
         self.server = await asyncio.start_server(self.serve, '127.0.0.1', 0, ssl=self.server_ssl)
         port = self.server.sockets[0].getsockname()[1]
         # Protocol harness intentionally uses an ephemeral loopback endpoint.
@@ -134,9 +135,12 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         conn = SimpleNamespace(h2=H2Connection(config=H2Configuration(client_side=False)),
                                writer=writer, bodies={}, pending={})
         self.connections.append(conn)
+        # A silent peer still parses requests so the test can detect any replay.
+        silent = len(self.connections) == self.silent_connection
         conn.h2.initiate_connection()
         conn.h2.update_settings({SettingCodes.MAX_CONCURRENT_STREAMS: self.server_max_streams})
-        writer.write(conn.h2.data_to_send())
+        if not silent:
+            writer.write(conn.h2.data_to_send())
         try:
             while True:
                 data = await reader.read(65536)
@@ -153,8 +157,9 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
                     elif isinstance(event, StreamReset):
                         conn.pending.pop(event.stream_id, None)
                         await self.resets.put((event.stream_id, event.error_code))
-                self.flush(conn)
-                await writer.drain()
+                if not silent:
+                    self.flush(conn)
+                    await writer.drain()
         except (ConnectionError, ssl.SSLError):
             pass
         finally:
@@ -1260,6 +1265,30 @@ class H2WireTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_request[2], unsent_body)
         self.respond(next_request)
         self.assertEqual((await asyncio.wait_for(waiter, 1)).content, b'r' * 40)
+        self.assertTrue(self.requests.empty())
+
+    async def test_goaway_reconnect_missing_settings_retires_silent_connection(self):
+        self.server_max_streams = 1
+        self.silent_connection = 2
+        sent, (old_connection, sid, _) = await self.post()
+        waiter = await self.queue_post_before_stream(
+            b'unsent request', timeout=httpx.Timeout(2, pool=0.5))
+        old_connection.h2.close_connection(error_code=0, last_stream_id=sid)
+        self.flush(old_connection)
+
+        with self.assertRaisesRegex(httpx.RemoteProtocolError, 'GOAWAY'):
+            await asyncio.wait_for(sent, 1)
+        with self.assertRaises(httpx.PoolTimeout):
+            await asyncio.wait_for(waiter, 1.5)
+        self.assertEqual(len(self.connections), 2)
+        self.assertTrue(self.transport.connection.writer.is_closing())
+        self.assertTrue(self.requests.empty())
+
+        fresh, request = await self.post(b'fresh request')
+        self.assertEqual(len(self.connections), 3)
+        self.assertFalse(self.connections[1].bodies)
+        self.respond(request)
+        self.assertEqual(await asyncio.wait_for(fresh, 1), b'r' * 40)
         self.assertTrue(self.requests.empty())
 
     async def test_cancel_during_goaway_reconnect_sends_no_request_and_releases_lock(self):

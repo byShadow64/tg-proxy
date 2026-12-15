@@ -320,22 +320,12 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
             from .utils import ws_domains
             route_domain = ws_domains(dc, is_media)[0]
             try:
-                if helper_mode == "tls-pin":
-                    helper_port, helper_pin, helper_token = (proxy_config.helper_port,
-                        proxy_config.helper_fingerprint, proxy_config.helper_token)
-                    if proxy_config.helper_registry:
-                        import threading
-                        from utils.helper_registry import discover_helper
-                        cancelled = threading.Event()
-                        try:
-                            lease = await asyncio.to_thread(discover_helper,
-                                proxy_config.helper_host, cancel_event=cancelled)
-                            helper_port, helper_pin, helper_token = lease.port, lease.fingerprint, lease.token
-                        finally:
-                            cancelled.set()
+                if helper_mode == "tls-pin" and proxy_config.helper_registry:
+                    ws = await HelperConnection.connect_registered(proxy_config.helper_host, route_domain)
+                elif helper_mode == "tls-pin":
                     ws = await HelperConnection.connect_v2(
-                        proxy_config.helper_host, helper_port,
-                        helper_pin, helper_token,
+                        proxy_config.helper_host, proxy_config.helper_port,
+                        proxy_config.helper_fingerprint, proxy_config.helper_token,
                         route_domain,
                     )
                 else:

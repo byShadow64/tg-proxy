@@ -20,7 +20,7 @@ internal const val QUICK_ACK_BYTES = 4
 
 internal class ProtocolException : Exception()
 internal class PinMismatchException : Exception()
-internal class HelperRejectedException : Exception()
+internal class HelperRejectedException(val code: EventCode) : Exception()
 
 internal interface BinaryTransport : Closeable {
     fun send(bytes: ByteArray)
@@ -87,7 +87,8 @@ internal class SessionIo(
             return result
         }
         catch (failure: Exception) {
-            if (!closed) failure(stage(name))
+            // The outer Helper budget includes lease, DNS, TCP, TLS and authentication.
+            if (!closed && (name != "helper-setup" || failureStage == null)) failure(stage(name))
             if (deadline.fired.get()) throw java.net.SocketTimeoutException()
             throw failure
         }
@@ -99,9 +100,12 @@ internal class SessionIo(
         // A read may have completed or renewed this deadline since the scan.
         if (!closed && expired != null && deadlines.remove(expired.key, expired.value)) {
             expired.value.fired.set(true)
-            failure(stage(expired.key))
+            val current = if (expired.key == "helper-setup")
+                deadlines.keys.firstNotNullOfOrNull { stage(it) } ?: stage(expired.key)
+            else stage(expired.key)
+            failure(current)
             if (expired.value.abortSocket != null) abort(expired.value.abortSocket!!)
-            else { timeout(stage(expired.key)); close() }
+            else { timeout(current); close() }
         }
     }
     fun abort(socket: Socket) {
@@ -129,7 +133,8 @@ internal class SessionIo(
         "tls" -> EngineStage.TLS
         "ws-upgrade" -> EngineStage.WEBSOCKET_HANDSHAKE
         "helper-auth" -> EngineStage.HELPER_AUTH
-        "helper-setup" -> EngineStage.HELPER_AUTH
+        "helper-setup" -> EngineStage.HELPER_SETUP
+        "helper-lease" -> EngineStage.HELPER_LEASE
         "first-reply" -> EngineStage.FIRST_REPLY
         "ws-frame", "ws-continuation", "helper-frame" -> EngineStage.FRAME_PROGRESS
         "client-write", "helper-write", "ws-write" -> EngineStage.WRITE

@@ -92,6 +92,93 @@ class HelperRegistryClientTest {
         for (body in registry.requests) assertFalse(String(body).contains(first.token))
     }
 
+    @Test fun legacyRejectionRenewsOnlyAnAgingLeaseAndConcurrentSessionsShareIt() {
+        val server = Registry()
+        val client = server.client()
+        val first = client.lease(ip).settings()
+        assertNull(client.refreshRejected(first, expired = false) { false })
+        server.now += 479
+        assertNull(client.refreshRejected(first, expired = false) { false })
+        assertEquals(1, server.paths.count { it == "/v1/lease" })
+        server.now++
+        val start = CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val attempts = List(8) {
+                pool.submit<String> {
+                    start.await()
+                    client.refreshRejected(first, expired = false) { false }!!.token
+                }
+            }
+            start.countDown()
+            val refreshed = attempts.map { it.get(4, TimeUnit.SECONDS) }.toSet()
+            assertEquals(1, refreshed.size)
+            assertNotEquals(first.token, refreshed.single())
+            assertEquals(refreshed.single(), client.lease(ip).token)
+            assertEquals(2, server.paths.count { it == "/v1/lease" })
+            assertEquals(1, server.paths.count { it == "/v1/register" })
+            assertFalse(server.requests.any { String(it).contains(first.token) })
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun expiredReplyCanRenewFreshLeaseOncePerMinuteWithCancellation() {
+        val server = Registry()
+        var nanos = 0L
+        val client = HelperRegistryClient(server, server.signer.public.encoded, server.identity, { nanos }) { server.now }
+        val first = client.lease(ip).settings()
+        assertEquals(RegistryFailureCode.CANCELLED, assertThrows(RegistryException::class.java) {
+            client.refreshRejected(first, expired = true) { true }
+        }.code)
+        val second = client.refreshRejected(first, expired = true) { false }!!
+        assertNotEquals(first.token, second.token)
+        assertNull(client.refreshRejected(second, expired = true) { false })
+        nanos += TimeUnit.SECONDS.toNanos(59)
+        assertNull(client.refreshRejected(second, expired = true) { false })
+        nanos += TimeUnit.SECONDS.toNanos(1)
+        val third = client.refreshRejected(second, expired = true) { false }!!
+        assertNotEquals(second.token, third.token)
+        assertEquals(3, server.paths.count { it == "/v1/lease" })
+    }
+
+    @Test fun automaticRenewalCannotBypassDenialOrRetryAfter() {
+        for ((status, wire, expected) in listOf(
+            Triple(403, "denied", RegistryFailureCode.DEVICE_DENIED),
+            Triple(429, "rate_limited", RegistryFailureCode.RATE_LIMITED),
+        )) {
+            val server = Registry()
+            var blocked = false
+            val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+                if (blocked) throw RegistryHttpException(status, wire, 120)
+                server.post(path, body, cancel)
+            }, server.signer.public.encoded, server.identity) { server.now }
+            val first = client.lease(ip).settings()
+            blocked = true
+            assertEquals(expected, assertThrows(RegistryException::class.java) { client.lease(ip, forceRefresh = true) }.code)
+            blocked = false
+            val requests = server.paths.size
+            assertEquals(expected, assertThrows(RegistryException::class.java) {
+                client.refreshRejected(first, expired = true) { false }
+            }.code)
+            assertEquals(expected, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+            assertEquals(requests, server.paths.size)
+        }
+    }
+
+    @Test fun registryCannotReissueTheRejectedTokenForAutomaticRecovery() {
+        val server = Registry()
+        var reply: ByteArray? = null
+        val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+            val fresh = server.post(path, body, cancel)
+            if (path == "/v1/lease") reply ?: fresh.also { reply = it } else fresh
+        }, server.signer.public.encoded, server.identity) { server.now }
+        val first = client.lease(ip).settings()
+        assertEquals(RegistryFailureCode.REJECTED, assertThrows(RegistryException::class.java) {
+            client.refreshRejected(first, expired = true) { false }
+        }.code)
+        assertEquals(RegistryFailureCode.REJECTED, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+        assertEquals(2, server.paths.count { it == "/v1/lease" })
+    }
+
     @Test fun challengeAllowsBoundedServerClockSkewAndStillVerifiesSignedLease() {
         for (serverAhead in listOf(0L, 1L, 30L)) {
             val registry = Registry()
