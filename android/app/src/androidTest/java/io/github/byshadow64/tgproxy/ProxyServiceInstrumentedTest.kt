@@ -65,6 +65,15 @@ class ProxyServiceInstrumentedTest {
                     val notifications = context.getSystemService(NotificationManager::class.java).activeNotifications
                     val notification = notifications.single { it.packageName == context.packageName }.notification
                     assertTrue(notification.flags and android.app.Notification.FLAG_ONGOING_EVENT != 0)
+                    val icon = requireNotNull(notification.smallIcon.loadDrawable(context))
+                    val mask = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+                    icon.setBounds(0, 0, mask.width, mask.height)
+                    icon.draw(android.graphics.Canvas(mask))
+                    fun alpha(x: Int, y: Int) = android.graphics.Color.alpha(mask.getPixel(x, y))
+                    assertTrue("The small icon must have a transparent background", alpha(4, 4) == 0)
+                    assertTrue("Missing TG route", alpha(48, 48) > 200)
+                    assertTrue("Missing T cutout", alpha(21, 74) < 30 && alpha(13, 74) > 200)
+                    assertTrue("Missing G cutout", alpha(82, 26) < 30 && alpha(76, 20) > 200)
                     val stopAction = notification.actions.single { it.title.toString() == context.getString(R.string.service_stop) }
                     assertNotNull(stopAction.actionIntent)
                     assertNotNull("Collapsed notification must expose a stop control", notification.contentView)

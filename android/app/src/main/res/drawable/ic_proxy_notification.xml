@@ -1,4 +1,17 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2" android:strokeLineCap="round" android:fillColor="@android:color/transparent" android:pathData="M5,19L5,7L12,7L12,17L19,17L19,5" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M2,19a3,3 0,1 0,6 0a3,3 0,1 0,-6 0M16,5a3,3 0,1 0,6 0a3,3 0,1 0,-6 0" />
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A small alpha mask of the TG mark. Keep both letter cutouts open at status-bar sizes. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:strokeColor="@android:color/white" android:strokeWidth="2.4"
+        android:pathData="M5.25,14 V9 Q5.25,7 7.25,7 H10 Q12,7 12,9
+            V15 Q12,17 14,17 H16.75 Q18.75,17 18.75,15 V10" />
+    <path android:fillColor="@android:color/white" android:fillType="evenOdd"
+        android:pathData="M1,17.5 A4.25,4.25 0,1 1,9.5,17.5 A4.25,4.25 0,1 1,1,17.5 Z
+            M2.75,15 H7.75 V16.35 H5.95 V20.25 H4.55 V16.35 H2.75 Z" />
+    <path android:fillColor="@android:color/white" android:fillType="evenOdd"
+        android:pathData="M14.5,6.5 A4.25,4.25 0,1 1,23,6.5 A4.25,4.25 0,1 1,14.5,6.5 Z
+            M21,4.55 C19.2,2.7 15.9,3.8 15.9,6.5 C15.9,9.2 19.1,10.45 21.3,8.5
+            V6 H18.5 V7.2 H20 V7.85 C18.8,8.55 17.25,7.95 17.25,6.5
+            C17.25,5.05 18.9,4.4 20.05,5.5 Z" />
 </vector>

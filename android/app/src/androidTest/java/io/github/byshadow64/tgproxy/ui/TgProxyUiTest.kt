@@ -38,6 +38,7 @@ import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -1240,8 +1241,25 @@ class TgProxyUiTest {
         scrollTo("help_content", "app_version")
         compose.onNodeWithTag("app_version").assertIsDisplayed()
         compose.onNodeWithText(BuildConfig.VERSION_NAME, substring = true).assertIsDisplayed()
-        scrollTo("help_content", "help_connection_toggle")
-        compose.onNodeWithTag("help_connection_toggle").performClick()
+        val tag = "help_connection_toggle"
+        scrollTo("help_content", tag)
+        val question = compose.onNodeWithTag(tag)
+        val panel = compose.onNodeWithTag("${tag}_panel")
+        val bounds = question.getUnclippedBoundsInRoot()
+        assertEquals(panel.getUnclippedBoundsInRoot(), bounds)
+        assertTrue(bounds.bottom - bounds.top >= 48.dp)
+        val layout = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(text(R.string.help_logs_title, locale), useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
+        val title = layout.single()
+        assertTrue(title.lineCount > 1)
+        assertEquals(title.layoutInput.text.length, title.getLineEnd(title.lineCount - 1, visibleEnd = true))
+        question.performTouchInput { click(Offset(6.dp.toPx(), centerY)) }
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text(R.string.help_expanded, locale)))
+        assertTrue(panel.getUnclippedBoundsInRoot().bottom > question.getUnclippedBoundsInRoot().bottom)
+        question.performTouchInput { click(Offset(width - 6.dp.toPx(), centerY)) }
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text(R.string.help_collapsed, locale)))
+        question.performClick()
         scrollTo("help_content", "help_route_warnings")
         compose.onNodeWithTag("help_route_warnings").assertIsDisplayed()
         scrollTo("help_content", "help_media")

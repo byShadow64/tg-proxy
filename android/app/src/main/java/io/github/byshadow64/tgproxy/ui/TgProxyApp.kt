@@ -8,6 +8,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -92,6 +93,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -497,14 +499,18 @@ private fun HelpTopic(
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     val expansionDescription = stringResource(if (expanded) R.string.help_expanded else R.string.help_collapsed)
-    AppCard {
-        TextButton(
-            onClick = onToggle,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag)
-                .semantics { stateDescription = expansionDescription },
-            contentPadding = PaddingValues(0.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    GlassPanel(Modifier.fillMaxWidth().testTag("${tag}_panel")) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+            // The panel clips the ripple. Keep the padding inside the touch target.
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag(tag)
+                    .semantics { stateDescription = expansionDescription }
+                    .clickable(role = Role.Button, onClick = onToggle)
+                    .padding(horizontal = 17.dp, vertical = 15.dp)
+                    .heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 Glyph(icon, Modifier.size(22.dp))
                 Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold)
@@ -512,8 +518,7 @@ private fun HelpTopic(
             }
         }
         if (expanded) {
-            Spacer(Modifier.height(10.dp))
-            content()
+            Column(Modifier.padding(start = 17.dp, end = 17.dp, bottom = 15.dp), content = content)
         }
     }
 }
