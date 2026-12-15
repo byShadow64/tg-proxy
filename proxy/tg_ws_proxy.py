@@ -40,6 +40,7 @@ log = logging.getLogger('tg-mtproto-proxy')
 
 LISTENER_CHECK_INTERVAL = 5.0
 LISTENER_RESTART_DELAY = 1.0
+CLIENT_INIT_TIMEOUT = 10.0
 RELAY_INIT_TIMEOUT = 10.0
 MAX_CLIENT_CONNECTIONS = 256
 MAX_CLIENT_CONNECTIONS_PER_IP = 64
@@ -114,10 +115,16 @@ def _generate_relay_init(proto_tag: bytes, dc_idx: int) -> bytes:
 
 
 async def _read_client_init(reader, writer, secret, label, masking):
+    # Match the native listener's single budget for the client handshake.
+    # Optional headers and replies must not renew it or hold a slot forever.
+    async with asyncio.timeout(CLIENT_INIT_TIMEOUT):
+        return await _read_client_preface(reader, writer, secret, label, masking)
+
+
+async def _read_client_preface(reader, writer, secret, label, masking):
     if proxy_config.proxy_protocol:
         try:
-            pp_line = await asyncio.wait_for(
-                reader.readline(), timeout=10)
+            pp_line = await reader.readline()
         except asyncio.IncompleteReadError:
             log.debug("[%s] disconnected during PROXY header", label)
             return None
@@ -132,16 +139,14 @@ async def _read_client_init(reader, writer, secret, label, masking):
                       pp_text[:60])
 
     try:
-        first_byte = await asyncio.wait_for(
-            reader.readexactly(1), timeout=10)
+        first_byte = await reader.readexactly(1)
     except asyncio.IncompleteReadError:
         log.debug("[%s] client disconnected before handshake", label)
         return None
 
     if first_byte[0] == TLS_RECORD_HANDSHAKE and masking:
         try:
-            hdr_rest = await asyncio.wait_for(
-                reader.readexactly(4), timeout=10)
+            hdr_rest = await reader.readexactly(4)
         except asyncio.IncompleteReadError:
             log.debug("[%s] incomplete TLS record header", label)
             return None
@@ -150,8 +155,7 @@ async def _read_client_init(reader, writer, secret, label, masking):
         record_len = struct.unpack('>H', tls_header[3:5])[0]
 
         try:
-            record_body = await asyncio.wait_for(
-                reader.readexactly(record_len), timeout=10)
+            record_body = await reader.readexactly(record_len)
         except asyncio.IncompleteReadError:
             log.debug("[%s] incomplete TLS record body", label)
             return None
@@ -179,8 +183,7 @@ async def _read_client_init(reader, writer, secret, label, masking):
         tls_stream = FakeTlsStream(reader, writer)
 
         try:
-            handshake = await asyncio.wait_for(
-                tls_stream.readexactly(HANDSHAKE_LEN), timeout=10)
+            handshake = await tls_stream.readexactly(HANDSHAKE_LEN)
         except asyncio.IncompleteReadError:
             log.debug("[%s] incomplete obfs2 init inside TLS", label)
             return None
@@ -202,8 +205,7 @@ async def _read_client_init(reader, writer, secret, label, masking):
 
     else:
         try:
-            rest = await asyncio.wait_for(
-                reader.readexactly(HANDSHAKE_LEN - 1), timeout=10)
+            rest = await reader.readexactly(HANDSHAKE_LEN - 1)
         except asyncio.IncompleteReadError:
             log.debug("[%s] client disconnected before handshake", label)
             return None

@@ -20,6 +20,32 @@ log = logging.getLogger('tg-mtproto-proxy')
 RELAY_WRITE_TIMEOUT = 30.0
 
 
+def _abort_transport(writer):
+    try:
+        writer.transport.abort()
+    except Exception:
+        pass
+
+
+async def _close_failed_upgrade(writer, error, deadline):
+    # A rejected upgrade can still finish TLS cleanly. A stalled or
+    # cancelled attempt has no budget left to wait for peer shutdown.
+    try:
+        writer.close()
+        if isinstance(error, (asyncio.TimeoutError, ConnectionError)) or not isinstance(error, Exception):
+            _abort_transport(writer)
+            return
+        due = min(deadline, asyncio.get_running_loop().time() + RawWebSocket.CLOSE_TIMEOUT)
+        async with asyncio.timeout_at(due):
+            await writer.wait_closed()
+    except asyncio.CancelledError:
+        _abort_transport(writer)
+        raise
+    except Exception:
+        # Preserve the upgrade error, including the server's Retry-After.
+        _abort_transport(writer)
+
+
 def _pending_bytes(writer):
     try:
         size = writer.transport.get_write_buffer_size()
@@ -327,8 +353,8 @@ class RawWebSocket:
 
             raise WsHandshakeError(status_code, first_line, headers,
                                     location=headers.get('location'))
-        except BaseException:
-            writer.close()
+        except BaseException as error:
+            await _close_failed_upgrade(writer, error, deadline)
             raise
 
     async def send(self, data: bytes):
@@ -414,21 +440,15 @@ class RawWebSocket:
             except Exception:
                 pass
             if abort:
-                self._abort_transport()
+                _abort_transport(self.writer)
             else:
                 try:
                     await asyncio.wait_for(self.writer.wait_closed(), self.CLOSE_TIMEOUT)
                 except asyncio.CancelledError:
-                    self._abort_transport()
+                    _abort_transport(self.writer)
                     raise
                 except Exception:
-                    self._abort_transport()
-
-    def _abort_transport(self):
-        try:
-            self.writer.transport.abort()
-        except Exception:
-            pass
+                    _abort_transport(self.writer)
 
     _WS_CLOSE_REASONS = {
         1000: 'normal', 1001: 'going_away', 1002: 'protocol_error',

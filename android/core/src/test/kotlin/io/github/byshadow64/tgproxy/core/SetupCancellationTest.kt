@@ -90,6 +90,35 @@ class SetupCancellationTest {
         }
     }
 
+    @Test fun resetAfterRelayInitRetiresThePreferredRouteEvenBeforeTheFirstClientPacket() {
+        val handshake = ClientHandshake(2, false, TransportProtocol.INTERMEDIATE, ByteArray(48))
+        val sent = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val reset = object : BinaryTransport {
+            override fun send(bytes: ByteArray) { sent += bytes.size }
+            override fun receive(): ByteArray? = throw java.net.SocketException("Connection reset")
+            override fun close() {}
+        }
+        DirectRoutePlanner({ _, _ -> reset }, useRelays = false).use { planner ->
+            val preferred = planner.plan(handshake).last()
+            planner.confirm(preferred)
+            assertEquals(preferred, planner.plan(handshake).first())
+            val config = EngineConfig(freePort(), "36".repeat(16))
+            val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { h, io -> planner.connect(h, io) }
+            ProxyEngine(config, connector).use { engine ->
+                engine.start()
+                Socket("127.0.0.1", config.port).use { client ->
+                    client.soTimeout = 2_000
+                    client.getOutputStream().write(clientInit(hex(config.secretHex), handshake.protocol, handshake.dc))
+                    assertEquals(-1, client.getInputStream().read())
+                }
+                val remaining = planner.plan(handshake)
+                assertFalse(remaining.contains(preferred))
+                assertTrue(remaining.isNotEmpty())
+                assertEquals(listOf(64), sent)
+            }
+        }
+    }
+
     @Test fun clientCancellingAfterUploadDoesNotPenalizeAnUnansweredRoute() {
         val handshake = ClientHandshake(2, false, TransportProtocol.INTERMEDIATE, ByteArray(48))
         val sent = java.util.concurrent.CopyOnWriteArrayList<Int>()

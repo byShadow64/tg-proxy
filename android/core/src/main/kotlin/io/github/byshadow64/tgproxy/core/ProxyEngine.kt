@@ -316,7 +316,15 @@ class ProxyEngine internal constructor(
                 relayWritten = true
                 upstream.set(connected)
                 while (!io.closed) {
-                    val data = connected.receive()
+                    val data = try {
+                        connected.receive()
+                    } catch (failure: Exception) {
+                        // A reset can arrive immediately after the relay init, before the
+                        // client has sent enough to arm the first-reply watchdog. Treat it
+                        // like upstream EOF, but never penalize a locally cancelled session.
+                        if (!io.closed) upstreamClosedBeforeReply = true
+                        throw failure
+                    }
                     if (data == null) {
                         if (!io.closed) {
                             upstreamClosedBeforeReply = true

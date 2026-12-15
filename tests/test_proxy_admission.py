@@ -2,10 +2,42 @@
 import asyncio
 import unittest
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from proxy import tg_ws_proxy
 from proxy.config import ProxyConfig
+
+
+class ClientHandshakeTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_reads_share_one_admission_budget(self):
+        async def read(size):
+            await asyncio.sleep(.04)
+            return bytes(size)
+
+        reader = Mock(readexactly=AsyncMock(side_effect=read))
+        with patch.object(tg_ws_proxy, 'CLIENT_INIT_TIMEOUT', .06), \
+                patch.object(tg_ws_proxy, 'proxy_config', ProxyConfig()), \
+                self.assertRaises(asyncio.TimeoutError):
+            await tg_ws_proxy._read_client_init(reader, Mock(), bytes(16), 'local', '')
+
+    async def test_stalled_local_response_releases_admission_slot(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'G')
+        writer = Mock(drain=AsyncMock(side_effect=asyncio.Event().wait),
+                      wait_closed=AsyncMock())
+        writer.get_extra_info.return_value = ('127.0.0.1', 12345)
+        config = ProxyConfig(fake_tls_domain='example.invalid')
+        with patch.object(tg_ws_proxy, 'CLIENT_INIT_TIMEOUT', .03), \
+                patch.object(tg_ws_proxy, 'proxy_config', config), \
+                patch.object(tg_ws_proxy, 'set_sock_opts'), \
+                patch.object(tg_ws_proxy, 'stats', Mock(connections_total=0, connections_active=0)) as stats:
+            async with asyncio.timeout(.5) as guard:
+                await tg_ws_proxy._handle_client(reader, writer, bytes(16))
+            self.assertFalse(guard.expired())
+            self.assertEqual(stats.connections_active, 0)
+        writer.drain.assert_awaited_once()
+        writer.close.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
 
 
 class ProxyAdmissionTest(unittest.IsolatedAsyncioTestCase):
