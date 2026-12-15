@@ -12,6 +12,7 @@ ctk_path = os.path.dirname(customtkinter.__file__)
 certifi_cafile = certifi.where()
 
 _i18n_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'i18n')
+icon_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'assets', 'tg_proxy.png')
 
 appindicator_binaries = [
     (path, '.')
@@ -24,13 +25,16 @@ a = Analysis(
     [os.path.join(os.path.dirname(SPEC), os.pardir, 'linux.py')],
     pathex=[],
     binaries=appindicator_binaries,
-    datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets')]
+    datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets'),
+           (icon_path, 'ui/assets')]
           + [(os.path.join(_i18n_path, name), 'ui/i18n')
              for name in ('__init__.py', 'ru.json', 'en.json')],
     hiddenimports=[
         'httpx',
         'h2',
         'pystray._appindicator',
+        'PIL.ImageTk',
+        'PIL._imagingtk',
         'PIL._tkinter_finder',
         'customtkinter',
         'cryptography.hazmat.primitives.ciphers',
@@ -58,7 +62,6 @@ a = Analysis(
     excludes=[
         'PIL._avif',
         'PIL._webp',
-        'PIL._imagingtk',
     ],
     noarchive=False,
     cipher=block_cipher,
@@ -88,7 +91,7 @@ if _missing:
     raise RuntimeError('Incomplete Linux GI bundle: ' + ', '.join(sorted(_missing)))
 
 _PIL_EXCLUDE_PYDS = {
-    '_avif', '_webp', '_imagingtk',
+    '_avif', '_webp',
     'FpxImagePlugin', 'MicImagePlugin',
 }
 a.binaries = [
@@ -96,10 +99,6 @@ a.binaries = [
     for name, path, typ in a.binaries
     if not any(ex in name for ex in _PIL_EXCLUDE_PYDS)
 ]
-
-icon_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'icon.ico')
-if os.path.exists(icon_path):
-    a.datas += [('icon.ico', icon_path, 'DATA')]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

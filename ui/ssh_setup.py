@@ -5,6 +5,7 @@ import logging
 import queue
 from tkinter import Misc, TclError, messagebox
 
+from ui.glass import glass
 from ui.background_task import BackgroundTask
 from ui.ctk_controls import create_entry, create_label
 from ui.ctk_theme import glass_panel
@@ -58,7 +59,7 @@ class SSHSetup:
         self._stages = queue.Queue(maxsize=8)
         self._status_key, self._status_color = None, theme.text_secondary
         self.frame = glass_panel(ctk, parent, theme, tint=theme.surface_alt, radius=13)
-        self.header_button = ctk.CTkButton(
+        self.header_button = glass(ctk.CTkButton)(
             self.frame, text=t("ssh.title"), height=38, corner_radius=10,
             anchor="w", font=(theme.ui_font_family, 12, "bold"),
             fg_color="transparent", hover_color=theme.field_border, text_color=theme.accent,
@@ -126,7 +127,7 @@ class SSHSetup:
             t("registry.ssh_private_upgrade_hint"), size=10, wraplength=360, justify="left")
         self.private_upgrade_hint.pack(fill="x", pady=(5, 12))
         self._entries.append(self.private_upgrade_switch)
-        self.install_button = ctk.CTkButton(
+        self.install_button = glass(ctk.CTkButton)(
             self.details, text=t("ssh.install"), height=40, corner_radius=10,
             font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent,
             hover_color=theme.accent_hover, text_color=theme.on_accent,

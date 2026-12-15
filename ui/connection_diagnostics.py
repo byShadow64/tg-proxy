@@ -6,6 +6,7 @@ import queue
 import threading
 from tkinter import TclError
 
+from ui.glass import glass
 from ui.ctk_theme import glass_panel
 from ui.i18n import get_language, t
 from ui.icons import icon_image
@@ -83,14 +84,14 @@ class ConnectionDiagnostics:
         self.hint.grid(row=1, column=0, sticky="ew", padx=20, pady=(5, 12))
         controls = ctk.CTkFrame(self.frame, fg_color="transparent")
         controls.grid(row=2, column=0, sticky="w", padx=20)
-        self.check_button = ctk.CTkButton(
+        self.check_button = glass(ctk.CTkButton)(
             controls, text="", height=36, width=180, corner_radius=9,
             font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_soft,
             hover_color=theme.glass_glow, text_color=theme.accent,
             image=icon_image("connection", theme, 16, color="accent"), command=self.start,
         )
         self.check_button.grid(row=0, column=0, sticky="w")
-        self.cancel_button = ctk.CTkButton(
+        self.cancel_button = glass(ctk.CTkButton)(
             controls, text="", height=34, width=100, corner_radius=9,
             font=(theme.ui_font_family, 11), fg_color="transparent",
             hover_color=theme.surface_alt, text_color=theme.text_secondary, command=self.cancel,
@@ -132,13 +133,13 @@ class ConnectionDiagnostics:
         self.advice.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 8))
         actions = ctk.CTkFrame(self.frame, fg_color="transparent")
         actions.grid(row=8, column=0, sticky="w", padx=20, pady=(0, 12))
-        self.action_button = ctk.CTkButton(
+        self.action_button = glass(ctk.CTkButton)(
             actions, text="", height=32, width=160, corner_radius=8,
             font=(theme.ui_font_family, 11), fg_color="transparent",
             hover_color=theme.surface_alt, text_color=theme.accent, command=self.act,
         )
         self.action_button.grid(row=0, column=0, sticky="w")
-        self.copy_button = ctk.CTkButton(
+        self.copy_button = glass(ctk.CTkButton)(
             actions, text="", height=32, width=175, corner_radius=8,
             font=(theme.ui_font_family, 11), fg_color="transparent",
             hover_color=theme.surface_alt, text_color=theme.text_secondary,

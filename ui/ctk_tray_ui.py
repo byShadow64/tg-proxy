@@ -6,7 +6,7 @@ from tkinter import Misc, TclError
 from proxy import get_link_host
 from ui.ctk_controls import create_action_button, create_entry, create_label
 from ui.ctk_theme import (
-    FIRST_RUN_FRAME_PAD, CtkTheme, fit_ctk_label, glass_highlight, glass_panel,
+    FIRST_RUN_FRAME_PAD, CtkTheme, fit_ctk_label, glass_panel,
     main_content_frame,
 )
 from ui.ctk_tooltip import attach_ctk_tooltip
@@ -107,14 +107,11 @@ def populate_first_run_window(
 
     hero = glass_panel(ctk, content, theme, tint=theme.glass_glow, radius=21)
     hero.pack(fill="x", pady=(0, 12))
-    glass_highlight(ctk, hero, theme)
     brand = ctk.CTkFrame(hero, fg_color="transparent")
     brand.pack(fill="x", padx=16, pady=(10, 8))
-    icon_tile = glass_panel(ctk, brand, theme, tint=theme.accent_soft, radius=13)
-    icon_tile.pack(side="left", padx=(0, 10))
     ctk.CTkLabel(
-        icon_tile, text="", image=icon_image("logo", theme, 28, color="accent"), width=44, height=44,
-    ).pack()
+        brand, text="", image=icon_image("logo", theme, 48, color="accent"), width=48, height=48,
+    ).pack(side="left", padx=(0, 12))
     create_label(ctk, brand, theme, "TG Proxy", size=15, bold=True,
                  secondary=False).pack(side="left")
     heading = create_label(

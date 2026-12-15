@@ -8,6 +8,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Optional, Tuple
 
+from ui.glass import glass
+
 _tk_variable_del_guard_installed = False
 log = logging.getLogger(__name__)
 
@@ -80,29 +82,28 @@ FIRST_RUN_FRAME_PAD: Tuple[int, int] = (24, 20)
 class CtkTheme:
     """TG Proxy's shared light/dark palette. Pairs follow CTk appearance mode."""
 
-    bg: tuple = ("#EDF3F9", "#09141F")
-    surface: tuple = ("#FCFEFF", "#142432")
-    surface_alt: tuple = ("#EAF1FB", "#1C3045")
-    sidebar_bg: tuple = ("#F7FBFF", "#0E1E2C")
-    field_bg: tuple = ("#F3F8FC", "#0E1C29")
-    field_border: tuple = ("#B8CBD8", "#41596C")
-    code_bg: tuple = ("#F1F6FB", "#0A1825")
-    glass_edge: tuple = ("#CFDEE8", "#2D4556")
-    glass_highlight: tuple = ("#FFFFFF", "#426477")
-    glass_glow: tuple = ("#DCF6F1", "#10343E")
+    bg: tuple = ("#C4E9E3", "#031B18")
+    surface: tuple = ("#E7F9F6", "#0C322E")
+    surface_alt: tuple = ("#D8F3F4", "#0B363C")
+    sidebar_bg: tuple = ("#DDF6F1", "#092D27")
+    field_bg: tuple = ("#D1EFEA", "#092B27")
+    field_border: tuple = ("#7EB4AC", "#386C64")
+    code_bg: tuple = ("#EDFAF8", "#051F1E")
+    glass_edge: tuple = ("#9DCDC5", "#28605A")
+    glass_glow: tuple = ("#CAF2E8", "#0B3930")
 
-    accent: tuple = ("#006B62", "#60E9C9")
-    accent_hover: tuple = ("#00574F", "#95F8DB")
-    accent_soft: tuple = ("#C9F0E7", "#164449")
-    on_accent: tuple = ("#FFFFFF", "#072829")
-    text_primary: tuple = ("#102638", "#F1F8FE")
-    text_secondary: tuple = ("#395268", "#BED1E0")
-    text_muted: tuple = ("#50677D", "#9FB6CA")
+    accent: tuple = ("#00644F", "#59F4AD")
+    accent_hover: tuple = ("#005140", "#86FFCC")
+    accent_soft: tuple = ("#A8F0D2", "#085539")
+    on_accent: tuple = ("#FFFFFF", "#022D20")
+    text_primary: tuple = ("#082325", "#F2FCF9")
+    text_secondary: tuple = ("#234745", "#CDE9E3")
+    text_muted: tuple = ("#385E5C", "#A9CCC6")
 
-    success: tuple = ("#116950", "#6DE9B7")
+    success: tuple = ("#006341", "#78FFC0")
     warning: tuple = ("#83540B", "#FFD48A")
     warning_bg: tuple = ("#FFF3DB", "#403326")
-    danger: tuple = ("#AC3746", "#FF9A9F")
+    danger: tuple = ("#A62939", "#FFB0A3")
 
     ui_font_family: str = "Sans"
     mono_font_family: str = "Monospace"
@@ -197,7 +198,7 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
         },
         "CTkSegmentedButton": {
             "corner_radius": 14, "border_width": 4, "fg_color": theme.field_bg,
-            "selected_color": theme.glass_glow, "selected_hover_color": theme.accent_soft,
+            "selected_color": theme.accent_soft, "selected_hover_color": theme.glass_glow,
             "unselected_color": theme.field_bg,
             "unselected_hover_color": theme.surface_alt,
             "text_color": theme.text_primary, "text_color_disabled": theme.text_muted,
@@ -221,38 +222,13 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
 
 def glass_panel(
     ctk: Any, parent: Any, theme: CtkTheme, *,
-    tint: Optional[tuple] = None, radius: int = 18, **options: Any,
+    tint: Optional[tuple] = None, radius: int = 18, ambient: bool = False, **options: Any,
 ) -> Any:
     """Make an appearance-aware, framed surface on any desktop Tk backend."""
-    return ctk.CTkFrame(
+    return glass(ctk.CTkFrame, ambient=ambient)(
         parent, fg_color=theme.surface if tint is None else tint, corner_radius=radius,
         border_width=1, border_color=theme.glass_edge, **options,
     )
-
-
-def glass_highlight(ctk: Any, panel: Any, theme: CtkTheme, *, inset: int = 16) -> None:
-    """Draw a short falloff in the upper rim without compositing desktop pixels."""
-    from PIL import Image, ImageOps
-
-    ramp = Image.frombytes("L", (160, 1), bytes(
-        round(255 * max(0, 1 - abs(index / 159 - .31) / .31) ** 2)
-        for index in range(160)
-    ))
-    fill = panel.cget("fg_color")
-    image = ctk.CTkImage(
-        light_image=ImageOps.colorize(ramp, fill[0], theme.glass_highlight[0]),
-        dark_image=ImageOps.colorize(ramp, fill[1], theme.glass_highlight[1]),
-        size=(1, 2),
-    )
-    line = ctk.CTkLabel(panel, text="", image=image, width=0, height=2)
-    line.pack(fill="x", padx=inset, pady=(2, 0))
-
-    def fit(event: Any) -> None:
-        width = max(1, round(event.width / line._get_widget_scaling()))
-        if image.cget("size") != (width, 2):
-            image.configure(size=(width, 2))
-
-    tkinter.Misc.bind(line, "<Configure>", fit, add="+")
 
 
 def center_ctk_geometry(root: Any, width: int, height: int) -> None:
@@ -518,6 +494,7 @@ def enable_ctk_button_keyboard(
     def focus_changed(focused: bool) -> None:
         try:
             if button.winfo_exists():
+                button._keyboard_focus = focused
                 button.configure(
                     border_color=focus_color if focused else normal_border,
                     border_width=max(1, normal_width) if focused else normal_width,

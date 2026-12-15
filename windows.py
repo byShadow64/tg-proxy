@@ -68,7 +68,7 @@ from ui.ctk_tray_ui import (
 from ui.ctk_theme import (
     CONFIG_DIALOG_FRAME_PAD, CONFIG_DIALOG_SIZE, FIRST_RUN_SIZE,
     create_ctk_toplevel, create_hidden_ctk_toplevel, ctk_theme_for_platform, fit_ctk_label,
-    glass_highlight, glass_panel, main_content_frame,
+    glass_panel, main_content_frame,
     install_window_icon, map_ctk_toplevel, present_ctk_dialog,
 )
 from ui.window_placement import place_toplevel
@@ -215,7 +215,6 @@ def update_ctk_form(
         )
         surface = glass_panel(ctk, root, theme, tint=theme.glass_glow, radius=22)
         surface.pack(fill="both", expand=True, padx=12, pady=12)
-        glass_highlight(ctk, surface, theme)
         frame = ctk.CTkFrame(surface, fg_color="transparent")
         frame.pack(fill="both", expand=True, padx=16, pady=10)
         frame.grid_columnconfigure(0, weight=1)

@@ -1,6 +1,20 @@
 import unittest
 
 from ui.traffic_chart import TrafficHistory
+from ui.glass import lens
+
+
+class SurfaceTest(unittest.TestCase):
+    def test_reflection_avoids_corners_and_preserves_center_contrast(self):
+        for width, height, scale in ((716, 130, 1), (64, 34, 1.5), (11, 9, 2)):
+            for dark in (True, False):
+                with self.subTest(width=width, height=height, scale=scale, dark=dark):
+                    image = lens((width, height), 16, scale, dark, False)
+                    alpha = image.getchannel("A")
+                    self.assertEqual(alpha.getpixel((0, 0)), 0)
+                    self.assertGreater(alpha.getpixel((width // 2, 0)), 0)
+                    if height > 30:
+                        self.assertEqual(alpha.getpixel((width // 2, height // 2)), 0)
 
 
 class TrafficHistoryTest(unittest.TestCase):

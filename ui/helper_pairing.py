@@ -5,6 +5,7 @@ import ipaddress
 
 from tkinter import Misc, TclError
 
+from ui.glass import glass
 from ui.background_task import BackgroundTask
 from ui.ctk_controls import create_entry, create_label
 from ui.i18n import t
@@ -35,12 +36,12 @@ class HelperPairing:
             entry.pack(fill="x", pady=(0, 12))
             self._entries.append(entry)
         self.code_entry = self._entries[1] if not automatic else None
-        self.connect_button = ctk.CTkButton(
+        self.connect_button = glass(ctk.CTkButton)(
             inner, text=t("pairing.connect"), height=40, corner_radius=10,
             font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent,
             hover_color=theme.accent_hover, text_color=theme.on_accent, command=self.connect)
         self.connect_button.pack(fill="x")
-        self.cancel_button = ctk.CTkButton(
+        self.cancel_button = glass(ctk.CTkButton)(
             inner, text=t("button.cancel"), height=32, fg_color="transparent",
             hover_color=theme.field_border, text_color=theme.text_secondary, command=self.cancel)
         self.status = create_label(ctk, inner, theme, "", size=11, height=1,

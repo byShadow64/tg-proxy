@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import time
 from functools import lru_cache
-from math import pi, sin
 from typing import Callable
 
 from PIL import Image, ImageDraw
 
 from proxy import __version__
 from proxy.stats import stats
-from proxy.utils import human_bytes
+from ui.glass import glass
 from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, glass_panel
 from ui.i18n import get_language, t
 from ui.icons import icon_image
@@ -25,20 +24,18 @@ from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
-UPLOAD_ACCENT = ("#365F9F", "#9FC7FF")
+UPLOAD_ACCENT = ("#006478", "#6AEFFC")
 OVERVIEW_MAX_WIDTH = 1000
 
 
-def _rim_image(color):
-    """A clipped highlight fading into the material at both ends."""
-    width, height = 300, 28
-    alpha = Image.frombytes("L", (width, height), bytes(
-        round(240 * sin(pi * x / (width - 1)) ** 2 * (1 - y / height) ** 3)
-        for y in range(height) for x in range(width)
-    ))
-    layer = Image.new("RGBA", (width, height), color)
-    layer.putalpha(alpha)
-    return layer
+def _traffic_value(value):
+    russian = get_language() == "ru"
+    units = ("Б", "КБ", "МБ", "ГБ", "ТБ") if russian else ("B", "KB", "MB", "GB", "TB")
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            number = f"{value:.1f}".removesuffix(".0")
+            return f"{number.replace('.', ',') if russian else number} {unit}"
+        value /= 1024
 
 
 @lru_cache(maxsize=2)
@@ -90,11 +87,6 @@ class DashboardView:
         self._language = get_language()
         self._translated_widgets = []
         self.history = TrafficHistory()
-        self._specular = ctk.CTkImage(
-            light_image=_rim_image(theme.glass_highlight[0]),
-            dark_image=_rim_image(theme.glass_highlight[1]),
-            size=(150, 14),
-        )
         root.title(t("dashboard.title"))
         root.configure(fg_color=theme.bg)
         root.attributes("-topmost", False)
@@ -148,7 +140,7 @@ class DashboardView:
         main.grid_propagate(False)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
-        header = self._surface(main)
+        header = self._surface(main, ambient=True)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 13))
         header.grid_columnconfigure(0, weight=1)
         self.page_title = ctk.CTkLabel(
@@ -156,7 +148,7 @@ class DashboardView:
             text_color=theme.text_primary,
         )
         self.page_title.grid(row=0, column=0, sticky="w", padx=18, pady=(10, 11))
-        self.status = ctk.CTkLabel(
+        self.status = glass(ctk.CTkLabel)(
             header, text="", corner_radius=16, padx=12, height=34, compound="left",
             font=(theme.ui_font_family, 12, "bold"),
         )
@@ -176,11 +168,11 @@ class DashboardView:
         # embedded window when returning from Logs, even at the same width.
         self.overview._parent_canvas.bind("<Map>", self.overview._fit_frame_dimensions_to_canvas, add="+")
 
-        hero = self._surface(self.overview, color=theme.glass_glow)
+        hero = self._surface(self.overview, color=theme.glass_glow, ambient=True)
         hero.grid(row=0, column=0, sticky="ew", pady=(0, 13))
         hero.grid_columnconfigure(0, weight=1)
         intro = ctk.CTkFrame(hero, fg_color="transparent")
-        intro.grid(row=0, column=0, sticky="nsew", padx=20, pady=(17, 16))
+        intro.grid(row=0, column=0, sticky="w", padx=20, pady=(17, 16))
         intro_label = ctk.CTkFrame(intro, fg_color="transparent")
         intro_label.pack(anchor="w")
         ctk.CTkLabel(intro_label, text="", height=21, width=15,
@@ -211,7 +203,7 @@ class DashboardView:
         self.metric_details["connections"].pack(side="left", padx=(10, 0))
         connection_actions = ctk.CTkFrame(intro, fg_color="transparent")
         connection_actions.pack(anchor="w", pady=(13, 0))
-        self.telegram_button = self._localized(ctk.CTkButton(
+        self.telegram_button = self._localized(glass(ctk.CTkButton, primary=True)(
             connection_actions, height=42, corner_radius=13, font=(theme.ui_font_family, 13, "bold"),
             border_spacing=7,
             fg_color=theme.accent, hover_color=theme.accent_hover, text_color=theme.on_accent,
@@ -219,7 +211,8 @@ class DashboardView:
             compound="right", command=on_telegram,
         ), "dashboard.connect_telegram")
         self.telegram_button.pack(side="left")
-        self.stop_button = ctk.CTkButton(
+        enable_ctk_button_keyboard(self.telegram_button, focus_color=theme.text_primary)
+        self.stop_button = glass(ctk.CTkButton)(
             connection_actions, text=t("dashboard.stop_proxy"), height=42, width=154,
             corner_radius=13, font=(theme.ui_font_family, 12, "bold"),
             fg_color=theme.surface, hover_color=theme.surface_alt,
@@ -228,6 +221,8 @@ class DashboardView:
             image=icon_image("stop", theme, 15, color="danger"), command=self.stop_proxy,
         )
         self.stop_button.pack(side="left", padx=(10, 0))
+        enable_ctk_button_keyboard(self.stop_button, focus_color=theme.accent)
+
         endpoint = glass_panel(ctk, hero, theme, tint=theme.field_bg, radius=16, width=178)
         endpoint.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=12)
         endpoint.grid_columnconfigure(0, weight=1)
@@ -246,13 +241,31 @@ class DashboardView:
             text_color=theme.text_secondary,
         )
         self.endpoint_port.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 8))
-        self.copy_button = self._localized(ctk.CTkButton(
+        self.copy_button = self._localized(glass(ctk.CTkButton)(
             endpoint, width=135, height=30, corner_radius=10,
             fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
             anchor="w", image=icon_image("copy", theme, 14), font=(theme.ui_font_family, 11),
             command=on_copy or self._copy_link,
         ), "dashboard.copy_link")
+        enable_ctk_button_keyboard(self.copy_button, focus_color=theme.accent)
         self.copy_button.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
+
+        def fit_actions(_event):
+            # Use the actual viewport. The buttons themselves affect the
+            # requested size of the intro, especially during the first layout.
+            width = self.telegram_button.winfo_reqwidth() + self.stop_button.winfo_reqwidth()
+            padding = round((20 * 2 + 12 + 10) * intro._get_widget_scaling())
+            required = width + endpoint.winfo_reqwidth() + padding
+            narrow = self.overview._parent_canvas.winfo_width() < required
+            side = "top" if narrow else "left"
+            if self.stop_button.pack_info()["side"] != side:
+                self.telegram_button.pack(side=side, anchor="w")
+                self.stop_button.pack(side=side, anchor="w", padx=0 if narrow else (10, 0),
+                                      pady=(8, 0) if narrow else 0)
+
+        self.overview._parent_canvas.bind("<Configure>", fit_actions, add="+")
+        connection_actions.bind("<Configure>", fit_actions, add="+")
+        endpoint.bind("<Configure>", fit_actions, add="+")
 
         traffic = self._surface(self.overview)
         traffic.grid(row=1, column=0, sticky="ew", pady=(0, 13))
@@ -287,7 +300,7 @@ class DashboardView:
                 font=(theme.ui_font_family, 12, "bold"), text_color=color, anchor="w",
             ), caption).pack(side="left")
             self.speed_rates[key] = ctk.CTkLabel(
-                panel, text="", height=36, font=(theme.mono_font_family, 26, "bold"),
+                panel, text="", height=36, font=(theme.ui_font_family, 26, "bold"),
                 text_color=theme.text_primary, anchor="w",
             )
             self.speed_rates[key].pack(fill="x", padx=14)
@@ -318,11 +331,12 @@ class DashboardView:
             font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
         )
         self.routes.grid(row=0, column=0, sticky="ew", padx=(14, 0), pady=(9, 0))
-        self.restart_button = self._localized(ctk.CTkButton(
+        self.restart_button = self._localized(glass(ctk.CTkButton)(
             routing, width=140, height=30, corner_radius=8,
             fg_color=theme.surface_alt, hover_color=theme.glass_edge, text_color=theme.text_primary,
             image=icon_image("restart", theme, 15), font=(theme.ui_font_family, 11), command=on_restart,
         ), "dashboard.restart")
+        enable_ctk_button_keyboard(self.restart_button, focus_color=theme.accent)
         self.restart_button.grid(row=0, column=1, padx=(10, 10), pady=(9, 0))
         self.diagnostics = ctk.CTkLabel(
             routing, text="", width=1, anchor="w", justify="left", wraplength=630,
@@ -341,10 +355,7 @@ class DashboardView:
         self.refresh()
 
     def _surface(self, parent, *, color=None, **options):
-        frame = glass_panel(self.ctk, parent, self.theme, tint=color, radius=20, **options)
-        self.ctk.CTkLabel(frame, text="", width=150, height=14, image=self._specular).place(
-            x=16, y=2, anchor="nw")
-        return frame
+        return glass_panel(self.ctk, parent, self.theme, tint=color, radius=20, **options)
 
     def _localized(self, widget, key):
         self._translated_widgets.append((widget, key))
@@ -352,7 +363,7 @@ class DashboardView:
         return widget
 
     def _nav(self, parent, key, icon, callback):
-        button = self._localized(self.ctk.CTkButton(
+        button = self._localized(glass(self.ctk.CTkButton)(
             parent, height=41, corner_radius=13, anchor="w", border_spacing=12,
             image=icon_image(icon, self.theme, 19), font=(self.theme.ui_font_family, 13),
             fg_color="transparent", hover_color=self.theme.surface_alt,
@@ -366,7 +377,7 @@ class DashboardView:
         self.page_title.configure(text=t("logs.title" if self.logs_visible else "dashboard.overview"))
         for button, active in ((self.overview_button, not self.logs_visible), (self.logs_button, self.logs_visible)):
             button.configure(fg_color=self.theme.accent_soft if active else "transparent",
-                             text_color=self.theme.accent if active else self.theme.text_secondary)
+                             text_color=self.theme.text_primary if active else self.theme.text_secondary)
 
     def _fit_footer(self, event):
         width = max(200, int(event.width / self.routes._get_widget_scaling()))
@@ -480,8 +491,8 @@ class DashboardView:
             uploaded, downloaded = stats.bytes_up, stats.bytes_down
             up, down = self.history.sample(uploaded, downloaded, now)
             for key, rate, total in (("down", down, downloaded), ("up", up, uploaded)):
-                self.speed_rates[key].configure(text=t("dashboard.speed_value", value=human_bytes(rate)))
-                self.speed_totals[key].configure(text=t("dashboard.traffic_total", value=human_bytes(total)))
+                self.speed_rates[key].configure(text=t("dashboard.speed_value", value=_traffic_value(rate)))
+                self.speed_totals[key].configure(text=t("dashboard.traffic_total", value=_traffic_value(total)))
                 self.charts[key].refresh()
             self.routes.configure(text=t(
                 "dashboard.route_counts", helper=stats.connections_helper,

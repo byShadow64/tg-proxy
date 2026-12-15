@@ -5,6 +5,7 @@ import time
 from collections import deque
 from tkinter import Misc, TclError
 
+from ui.glass import glass
 from ui.ctk_theme import enable_ctk_button_keyboard, glass_panel
 from ui.i18n import get_language, t
 
@@ -61,7 +62,7 @@ class LogViewer:
             toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 18))
         toolbar.grid_columnconfigure(1, weight=1)
         if show_back:
-            self._localized(ctk.CTkButton(
+            self._localized(glass(ctk.CTkButton)(
                 toolbar, width=92, height=36, command=on_back,
                 corner_radius=10, fg_color=theme.surface_alt,
                 hover_color=theme.field_border, text_color=theme.text_primary,
@@ -100,7 +101,7 @@ class LogViewer:
             text_color=theme.accent, height=28,
         ), "logs.live").grid(row=0, column=1, padx=(0, 12), pady=1)
 
-        self.end_button = self._localized(ctk.CTkButton(
+        self.end_button = self._localized(glass(ctk.CTkButton)(
             actions, width=100, height=36, corner_radius=10,
             font=(theme.ui_font_family, 12),
             fg_color="transparent", hover_color=theme.surface_alt,
@@ -108,7 +109,7 @@ class LogViewer:
             command=lambda: self.text.see("end"),
         ), "logs.scroll_end")
         self.end_button.grid(row=0, column=2, padx=(8, 8))
-        self.copy_button = self._localized(ctk.CTkButton(
+        self.copy_button = self._localized(glass(ctk.CTkButton)(
             actions, width=150, height=36, corner_radius=10,
             font=(theme.ui_font_family, 12, "bold"),
             command=self.copy_all, state="disabled",
@@ -143,7 +144,7 @@ class LogViewer:
             placeholder_text_color=theme.text_muted, font=(theme.ui_font_family, 12),
         )
         self.search_entry.grid(row=0, column=2, sticky="ew")
-        self.clear_button = self._localized(ctk.CTkButton(
+        self.clear_button = self._localized(glass(ctk.CTkButton)(
             filters, width=82, height=36, corner_radius=9, state="disabled",
             fg_color="transparent", hover_color=theme.surface_alt,
             text_color=theme.text_secondary, text_color_disabled=theme.text_muted,
@@ -171,7 +172,7 @@ class LogViewer:
             scrollbar_button_hover_color=theme.text_muted,
             spacing1=4, spacing3=5, state="disabled",
         )
-        self.text.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+        self.text.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         self.text.bind("<Control-KeyPress>", self._keyboard, add="+")
 
         self.empty_state = ctk.CTkFrame(viewport, fg_color=theme.code_bg, corner_radius=0)

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 
 _CHART_HEIGHT = 52
@@ -96,8 +96,12 @@ class TrafficChart:
             area = Image.new("L", image.size)
             ImageDraw.Draw(area).polygon([(curve[0][0], bottom), *curve, (curve[-1][0], bottom)], fill=255)
             fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize(image.size)
-            fade = fade.point(lambda value: round(18 + value * 0.25))
+            fade = fade.point(lambda value: round(10 + value * 0.54))
             image.paste(line_color, (0, 0, image.width, image.height), ImageChops.multiply(area, fade))
+            glow = Image.new("L", image.size)
+            ImageDraw.Draw(glow).line(curve, fill=104 if mode else 60, width=4 * scale, joint="curve")
+            image.paste(line_color, (0, 0, image.width, image.height),
+                        glow.filter(ImageFilter.GaussianBlur(radius=2 * scale)))
             draw.line(curve, fill=line_color, width=2 * scale, joint="curve")
             return image
 
