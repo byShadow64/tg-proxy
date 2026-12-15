@@ -10,12 +10,15 @@ ctk_path = os.path.dirname(customtkinter.__file__)
 certifi_datas = collect_data_files('certifi')
 
 _i18n_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'i18n')
+# BUNDLE converts this same tray artwork to ICNS in its build directory.
+icon_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'ui', 'assets', 'tg_proxy.png')
 
 a = Analysis(
     [os.path.join(os.path.dirname(SPEC), os.pardir, 'macos.py')],
     pathex=[],
     binaries=[],
-    datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets')]
+    datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets'),
+           (icon_path, 'ui/assets')]
           + [(os.path.join(_i18n_path, name), 'ui/i18n')
              for name in ('__init__.py', 'ru.json', 'en.json')] + certifi_datas,
     hiddenimports=[
@@ -24,6 +27,8 @@ a = Analysis(
         'tkinter',
         'customtkinter',
         'pystray._darwin',
+        'PIL.ImageTk',
+        'PIL._imagingtk',
         'PIL._tkinter_finder',
         'objc',
         'Foundation',
@@ -55,10 +60,6 @@ a.binaries = [
     for name, path, typ in a.binaries
     if not any(ex in name for ex in _PIL_EXCLUDE_PYDS)
 ]
-
-icon_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'icon.icns')
-if not os.path.exists(icon_path):
-    icon_path = None
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

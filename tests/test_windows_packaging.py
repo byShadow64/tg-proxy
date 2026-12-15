@@ -84,6 +84,14 @@ class WindowsPackagingTest(unittest.TestCase):
         self.assertTrue(asset.is_file())
         self.assertIn((str(asset), "ui/assets"), self.analyze.call_args.kwargs["datas"])
 
+    def test_application_mark_is_bundled_for_tray_windows_and_executable(self):
+        project = Path(__file__).resolve().parents[1]
+        asset = project / "ui" / "assets" / "tg_proxy.png"
+        ico = project / "icon.ico"
+        self.assertIn((str(asset), "ui/assets"), self.analyze.call_args.kwargs["datas"])
+        self.assertEqual(self.bundle.call_args.kwargs["icon"], str(ico))
+        self.assertIn(("icon.ico", str(ico), "DATA"), self.bundle.call_args.args[4])
+
     def test_translation_resources_exclude_local_caches_and_untracked_files(self):
         translations = [Path(source) for source, target in
                         self.analyze.call_args.kwargs["datas"] if target == "ui/i18n"]

@@ -6,11 +6,13 @@ the same drawing as a PIL image for native tray/window branding.
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Tuple, Union
+from pathlib import Path
+from typing import TYPE_CHECKING, Tuple, Union
 
 from PIL import Image, ImageDraw
 
-from ui.ctk_theme import CtkTheme
+if TYPE_CHECKING:
+    from ui.ctk_theme import CtkTheme
 
 
 Color = Union[str, Tuple[str, str]]
@@ -146,6 +148,9 @@ def _draw_icon(name: str, color: str, size: int) -> Image.Image:
 def _ctk_image(name: str, light: str, dark: str, size: int):
     import customtkinter as ctk
 
+    if name == "logo":
+        image = app_icon(size * 4)
+        return ctk.CTkImage(light_image=image, dark_image=image, size=(size, size))
     return ctk.CTkImage(
         light_image=_draw_icon(name, light, size),
         dark_image=_draw_icon(name, dark, size), size=(size, size),
@@ -166,6 +171,8 @@ def icon_image(name: str, theme: CtkTheme, size: int = 20, *,
 def icon_bitmap(name: str, theme: CtkTheme, size: int = 20, *,
                 color: Color = "text_secondary", appearance: str = "light") -> Image.Image:
     """Return a fresh PIL bitmap, suitable for a native tray or window icon."""
+    if name == "logo":
+        return app_icon(size)
     colors = _color_pair(theme, color)
     rendered = _draw_icon(_ALIASES.get(name, name), colors[appearance == "dark"], size)
     return rendered.resize((size, size), Image.Resampling.LANCZOS)
@@ -175,6 +182,15 @@ def icon_bitmap(name: str, theme: CtkTheme, size: int = 20, *,
 def _app_icon(size: int) -> Image.Image:
     if size < 1:
         raise ValueError("Icon size must be positive")
+    ui = Path(__file__).resolve().parent
+    for path in (ui / "assets" / "tg_proxy.png", ui.parent / "icon.ico"):
+        try:
+            with Image.open(path) as source:
+                return source.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        except OSError:
+            continue
+
+    # Keep the tray accessible even in a source copy missing both image files.
     canvas = Image.new("RGBA", (size * 4, size * 4), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle((0, 0, size * 4 - 1, size * 4 - 1),
@@ -186,5 +202,5 @@ def _app_icon(size: int) -> Image.Image:
 
 
 def app_icon(size: int = 64) -> Image.Image:
-    """Return TG Proxy's graphite/mint route mark for tray and ICO export."""
+    """Return an independent copy of the full-color application mark."""
     return _app_icon(size).copy()

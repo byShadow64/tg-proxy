@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -7,7 +8,55 @@ from unittest import mock
 
 from tkinter import TclError
 
-from ui import ctk_theme
+from PIL import Image, ImageChops, ImageStat
+
+from ui import ctk_theme, icons
+from utils.tray_common import load_icon
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MASTER = ROOT / "ui" / "assets" / "tg_proxy.png"
+
+
+class ApplicationIconTest(unittest.TestCase):
+    def test_tray_and_both_themes_use_full_color_artwork(self):
+        with Image.open(MASTER) as source:
+            self.assertEqual(source.size, (1024, 1024))
+            self.assertEqual(source.mode, "RGBA")
+            self.assertEqual(source.getchannel("A").getextrema(), (0, 255))
+            expected = source.resize((256, 256), Image.Resampling.LANCZOS)
+        tray = load_icon()
+        self.assertEqual(tray.tobytes(), expected.tobytes())
+        tray.close()
+        for appearance in ("light", "dark"):
+            icon = icons.icon_bitmap("logo", ctk_theme.CtkTheme(), 256, appearance=appearance)
+            self.assertEqual(icon.tobytes(), expected.tobytes())
+
+    def test_windows_ico_has_shell_sizes_and_matches_the_master(self):
+        with Image.open(ROOT / "icon.ico") as ico:
+            self.assertEqual(ico.format, "ICO")
+            sizes = ico.ico.sizes()
+            for side in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+                self.assertIn((side, side), sizes)
+            for size in sizes:
+                tile = ico.ico.getimage(size)
+                self.assertEqual(tile.size, size)
+                self.assertEqual(tile.mode, "RGBA")
+            # ICO encoders use different downsampling filters.
+            diff = ImageChops.difference(ico.ico.getimage((256, 256)), load_icon())
+            self.assertLess(max(ImageStat.Stat(diff).mean), 10)
+
+    def test_macos_export_uses_the_same_master_from_an_unrelated_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "icon.icns"
+            subprocess.run(
+                [sys.executable, str(ROOT / "macos.py"), "--render-app-icon", str(output)],
+                cwd=directory, check=True, timeout=30,
+            )
+            with Image.open(output) as icon, Image.open(MASTER) as source:
+                self.assertEqual(icon.format, "ICNS")
+                self.assertEqual(icon.size, source.size)
+                self.assertEqual(icon.convert("RGBA").tobytes(), source.tobytes())
 
 
 class IconWindow:

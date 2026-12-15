@@ -1,11 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- TG Proxy Windows route mark from ui/icons.py: logo points and endpoint circles. -->
+<!-- The initials are transparent cutouts for Android's themed icons. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="32dp" android:height="32dp"
-    android:viewportWidth="24" android:viewportHeight="24">
-    <path android:pathData="M5,18 L5,7 L12,7 L12,17 L19,17 L19,6"
-        android:fillColor="@android:color/transparent" android:strokeColor="#69E4C7"
-        android:strokeWidth="2.5" android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M7.7,18 A2.7,2.7 0,1 1,2.3,18 A2.7,2.7 0,1 1,7.7,18 M21.7,6 A2.7,2.7 0,1 1,16.3,6 A2.7,2.7 0,1 1,21.7,6"
-        android:fillColor="#69E4C7" />
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="@android:color/white" android:strokeWidth="6"
+        android:pathData="M36.5,60 V46 Q36.5,41.5 41,41.5 H49.5 Q54,41.5 54,46
+            V62 Q54,66.5 58.5,66.5 H67 Q71.5,66.5 71.5,62 V48" />
+    <path android:fillColor="@android:color/white" android:fillType="evenOdd"
+        android:pathData="M27,68 A9.5,9.5 0,1 1,46,68 A9.5,9.5 0,1 1,27,68 Z
+            M32.5,62.5 H40.5 A1.4,1.4 0,0 1,40.5,65.3 H38 V72
+            A1.5,1.5 0,0 1,35,72 V65.3 H32.5 A1.4,1.4 0,0 1,32.5,62.5 Z" />
+    <path android:fillColor="@android:color/white" android:fillType="evenOdd"
+        android:pathData="M62,40 A9.5,9.5 0,1 1,81,40 A9.5,9.5 0,1 1,62,40 Z
+            M75.5,35.6 C73.2,33.5 69.8,33.7 67.5,35.8 C65.2,38 65.2,42 67.5,44.2
+            C69.9,46.6 74.4,46.4 76.4,44.3 Q77,43.8 77,43 V40.4 Q77,39.2 75.8,39.2
+            H72.2 A1.25,1.25 0,0 0,72.2,41.7 H74.4 V42.7 C72.8,43.8 70.7,43.5 69.6,42.4
+            C68.3,41.1 68.3,38.9 69.6,37.6 Q71.5,35.9 73.8,37.6 A1.32,1.32 0,0 0,75.5,35.6 Z" />
 </vector>

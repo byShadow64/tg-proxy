@@ -50,6 +50,7 @@ a = Analysis(
     binaries=_native_binaries,
     datas=[(os.path.join(ctk_path, 'assets'), 'customtkinter/assets'),
            (str(_payload_path), '.'),
+           (str(_project_root / 'ui' / 'assets' / 'tg_proxy.png'), 'ui/assets'),
            (str(_project_root / 'ui' / 'assets' / 'byshadow64.png'), 'ui/assets')]
           + [(os.path.join(_i18n_path, name), 'ui/i18n')
              for name in ('__init__.py', 'ru.json', 'en.json')]
@@ -92,10 +93,9 @@ a.binaries = [
     if not any(ex in name for ex in _PIL_EXCLUDE_PYDS)
 ]
 
-icon_path = os.path.join(os.path.dirname(SPEC), os.pardir, 'icon.ico')
+icon_path = str(_project_root / 'icon.ico')
 version_path = os.path.join(os.path.dirname(SPEC), 'version_info.txt')
-if os.path.exists(icon_path):
-    a.datas += [('icon.ico', icon_path, 'DATA')]
+a.datas += [('icon.ico', icon_path, 'DATA')]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -119,6 +119,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=icon_path if os.path.exists(icon_path) else None,
+    icon=icon_path,
     version=version_path if os.path.exists(version_path) else None,
 )
