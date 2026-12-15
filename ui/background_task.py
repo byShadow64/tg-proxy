@@ -27,7 +27,7 @@ class BackgroundTask:
     def cancel(self):
         self.cancel_event.set()
 
-    def start(self, work, complete, finish, *, cancellable=False):
+    def start(self, work, complete, finish, *, cancellable=False, on_poll=None):
         if self.running or self.closed:
             return
         self.running = True
@@ -50,6 +50,8 @@ class BackgroundTask:
                 success, result = results.get_nowait()
             except queue.Empty:
                 self.pending = self.owner.after(50, poll)
+                if on_poll is not None:
+                    on_poll()
                 return
             self.running = False
             try:

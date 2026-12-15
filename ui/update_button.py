@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from tkinter import TclError
 
 from proxy import __version__
@@ -19,6 +20,38 @@ from utils.windows_update import asset_name
 
 
 log = logging.getLogger("tg-ws-tray")
+
+
+def installer_message(status):
+    """Keep availability separate from permission to install the executable."""
+    reason = status.get("installer")
+    if reason in {"pending", "unavailable", "rejected", "error"}:
+        return t(f"updates.installer_{reason}", version=status.get("latest") or "?")
+    return ""
+
+
+def start_manual_check(task, complete, finish):
+    """The worker owns the retry even if its window closes during discovery."""
+    pending = threading.Event()
+
+    def work(cancel):
+        try:
+            retry = update_check.run_check(__version__)
+            if isinstance(retry, update_check.ManifestRetry):
+                pending.set()
+                retry.run(cancel)
+            return update_check.get_status()
+        except Exception as exc:
+            log.warning("Manual update check failed (%s)", type(exc).__name__)
+            return {"checked": True, "error": True, "has_update": False}
+
+    def show_pending():
+        if pending.is_set():
+            pending.clear()
+            complete(update_check.get_status())
+            finish()
+
+    task.start(work, complete, finish, cancellable=True, on_poll=show_pending)
 
 
 class SidebarUpdates:
@@ -88,24 +121,15 @@ class SidebarUpdates:
         self._checking = True
         self._render()
 
-        def work():
-            try:
-                update_check.run_check(__version__)
-                return update_check.get_status()
-            except Exception as exc:
-                # Keep the retry UI usable even on an unexpected worker error.
-                log.warning("Manual update check failed (%s)", type(exc).__name__)
-                return {"checked": True, "error": True, "has_update": False}
-
         def complete(result):
             self._snapshot = result
-            self._seen_state = update_check.get_status()
+            self._seen_state = update_check.get_status() if result.get("error") else result
 
         def finish():
             self._checking = False
             self._render()
 
-        self.task.start(work, complete, finish)
+        start_manual_check(self.task, complete, finish)
 
     def _render(self):
         if self.task.closed or self._closed:
@@ -116,7 +140,7 @@ class SidebarUpdates:
         self.button.configure(
             text=t("dashboard.update_progress_busy" if active else
                    "dashboard.update_checking" if self._checking else "dashboard.check_updates"),
-            state="disabled" if self._checking or active else "normal",
+            state="disabled" if self._checking or self.task.running or active else "normal",
         )
         self.action.configure(state="disabled" if self._checking or active else "normal")
         self.action.pack_forget()
@@ -125,6 +149,15 @@ class SidebarUpdates:
             self._render_progress()
             return
         self._stop_animation()
+        message = installer_message(result)
+        if message and not self._checking:
+            reason = result["installer"]
+            color = theme.danger if reason in {"rejected", "error"} else theme.text_secondary
+            self.status.configure(text=message, text_color=color)
+            if reason == "unavailable":
+                self._render_action()
+                self.action.pack(fill="x", pady=(4, 0))
+            return
         if self._progress["phase"] == "failed" and not self._checking:
             key, color = "dashboard.update_progress_failed", theme.danger
             if result.get("has_update") and result.get("latest"):
@@ -155,7 +188,7 @@ class SidebarUpdates:
         # a verified compatible EXE can only show the release page.
         name = asset_name()
         installable = (self.on_update is not None and getattr(sys, "frozen", False)
-                       and name is not None and update_check.find_asset(name) is not None)
+                       and name is not None and update_check.find_asset(name, status=self._snapshot) is not None)
         if installable:
             key = "dashboard.update_progress_retry" if retry else "dashboard.open_update"
         else:
@@ -220,6 +253,8 @@ class SidebarUpdates:
 
     def open_update(self):
         if self._checking or self.task.closed or self._closed or not self._snapshot.get("has_update"):
+            return
+        if self._snapshot.get("installer") in {"pending", "rejected", "error"}:
             return
         self._progress = update_progress.get_progress()
         if self._progress["active"]:

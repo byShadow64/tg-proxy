@@ -29,7 +29,7 @@
     <string name="event_unavailable">Route unavailable. Check network and route settings.</string>
     <string name="event_pin_mismatch">Helper certificate pin mismatch. Token was not sent.</string>
     <string name="event_helper_rejected">Helper rejected the connection without giving a reason.</string>
-    <string name="event_helper_busy">Helper is busy. No connection slots are available.</string>
+    <string name="event_helper_busy">Helper has no free connections. Try again later.</string>
     <string name="event_helper_lease_expired">The device lease for Helper has expired.</string>
     <string name="event_helper_route_rejected">Helper does not support the requested Telegram route.</string>
     <string name="event_helper_invalid_settings">Helper connection settings failed validation.</string>

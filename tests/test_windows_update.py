@@ -134,6 +134,21 @@ class ApplyUpdateTest(unittest.TestCase):
                 self.prepare.assert_not_called()
                 self.launch.assert_not_called()
 
+    def test_failed_verification_withdraws_offer_before_retry(self):
+        from utils import update_check
+
+        self.asset.update(version='99.0.0', name='TgWsProxy_windows.exe')
+        for error in (ValueError('bad signature'), update_check.DownloadIntegrityError('bad checksum')):
+            with self.subTest(error=type(error)), mock.patch.object(update_check, '_state', {
+                    'installer': 'ready', 'latest': '99.0.0', 'assets': [dict(self.asset)]}):
+                self.download.side_effect = error
+                with self.assertRaises(type(error)):
+                    windows_update.apply_update(self.asset, self.prepare)
+                self.assertEqual(update_check.get_status()['installer'], 'rejected')
+                self.assertIsNone(update_check.find_asset(self.asset['name']))
+                self.launch.assert_not_called()
+                self.prepare.assert_not_called()
+
     def test_helper_launch_failure_keeps_the_live_executable_and_cleans_staging(self):
         self.launch.side_effect = OSError('launch failed')
         with self.assertRaisesRegex(OSError, 'launch failed'):

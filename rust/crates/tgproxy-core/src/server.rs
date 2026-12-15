@@ -625,14 +625,14 @@ async fn relay_client(
     }
     #[cfg(feature = "websocket")]
     if let Some(websocket) = &config.websocket {
-        let key = config.routes.websocket_cache_key(handshake.data_center);
+        let mode = config.routes.websocket_mode(handshake.data_center);
         let groups = config
             .routes
             .websocket_groups(handshake.data_center, websocket.rotation());
         let mut buffered = Vec::new();
         for destinations in groups {
-            let opening = websocket.open(key, &destinations, &relay);
-            let selected = if key.is_some() {
+            let opening = websocket.open(mode, &destinations, &relay);
+            let selected = if mode.streaming() {
                 tokio::pin!(opening);
                 let mut scratch = vec![0; COPY_BUFFER_SIZE];
                 loop {
@@ -656,7 +656,7 @@ async fn relay_client(
                 let ciphers = handshake.ciphers(&config.secret, &relay);
                 let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
                 return websocket
-                    .relay(key, opened, &mut client, ciphers, packets, stats)
+                    .relay(opened, &mut client, ciphers, packets, stats)
                     .await;
             }
         }

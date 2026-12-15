@@ -3,10 +3,33 @@ package io.github.byshadow64.tgproxy
 import android.content.Intent
 
 import io.github.byshadow64.tgproxy.core.UpdateFailureCode
+import io.github.byshadow64.tgproxy.core.AndroidUpdateChannel
 import org.junit.Assert.*
 import org.junit.Test
 
 class UpdatePolicyTest {
+    @Test fun channelStaysLockedDuringRestoreCachedCheckAndAutomaticInstall() {
+        val active = UpdateUiState(taskActive = true)
+        for (phase in UpdatePhase.entries) assertFalse(active.copy(phase = phase).canChangeChannel)
+        for (phase in listOf(UpdatePhase.AVAILABLE, UpdatePhase.READY, UpdatePhase.ERROR))
+            assertTrue(active.copy(phase = phase, taskActive = false).canChangeChannel)
+        for (phase in listOf(UpdatePhase.INSTALLING, UpdatePhase.CONFIRM))
+            assertFalse(active.copy(phase = phase, taskActive = false).canChangeChannel)
+    }
+
+    @Test fun failedChannelSaveKeepsExistingVerifiedOfferAndExplainsTheFailure() {
+        val ready = UpdateUiState(phase = UpdatePhase.READY, stableChannel = false, version = "0.1.39-dev",
+            lastChecked = 200, total = 123, bytes = 123)
+        assertEquals(ready.copy(errorRes = R.string.update_channel_save_error), ready.channelSaveFailed())
+    }
+
+    @Test fun stableBuildIgnoresOldDevPreferenceAndDevCanOptIn() {
+        assertEquals(AndroidUpdateChannel.DEV, UpdatePolicy.channel(false, false))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(false, true))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, false))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, true))
+    }
+
     @Test fun freshLauncherActivityIsEligibleButRestoredActivityIsNot() {
         assertTrue(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = false))
         assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = true))

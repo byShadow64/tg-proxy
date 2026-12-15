@@ -1,5 +1,7 @@
 package io.github.byshadow64.tgproxy.ui
 
+import io.github.byshadow64.tgproxy.core.RouteKind
+
 /** A memory-only editor snapshot. Never log it or place it in saved instance state. */
 class ProxySettingsUi(
     val localPort: String = "1443",
@@ -52,6 +54,15 @@ data class SshSetupUiState(
 
 data class TrafficRate(val receivedBytesPerSecond: Long = 0, val sentBytesPerSecond: Long = 0)
 
+/** Only the current listener and network. Missing observations are not failures. */
+data class ConnectionQuality(
+    val waitingForReply: Boolean = false,
+    val lastReplyAgeSeconds: Long? = null,
+    val chatRoute: RouteKind? = null,
+    val mediaRoute: RouteKind? = null,
+    val firstReplyDelayed: Boolean = false,
+)
+
 data class UiMetrics(
     val activeConnections: Int = 0,
     val bytesReceived: Long = 0,
@@ -59,6 +70,7 @@ data class UiMetrics(
     val directConnections: Long = 0,
     val helperConnections: Long = 0,
     val trafficHistory: List<TrafficRate> = emptyList(),
+    val quality: ConnectionQuality = ConnectionQuality(),
 )
 
 /** Message and timestamp must be safe, localized display text from structured events. */
@@ -96,6 +108,7 @@ data class TgProxyUiState(
     val feedback: UiFeedback? = null,
     val connection: io.github.byshadow64.tgproxy.ConnectionAvailability = io.github.byshadow64.tgproxy.ConnectionAvailability.UNKNOWN,
     val hasSavedSettings: Boolean = false,
+    val helperRecoveryId: Long? = null,
     val isSaving: Boolean = false,
     val pairingStatus: PairingStatus = PairingStatus.IDLE,
     val pairingMessage: String? = null,
@@ -110,12 +123,14 @@ data class TgProxyUiState(
 data class TgProxyActions(
     val onFeedbackConsumed: (Long) -> Unit = {},
     val onCheckUpdate: () -> Unit = {},
+    val onStableChannel: (Boolean) -> Unit = {},
     val onDownloadUpdate: () -> Unit = {},
     val onInstallUpdate: () -> Unit = {},
     val onCancelUpdate: () -> Unit = {},
     val onUpdateOptions: (Boolean, Boolean) -> Unit = { _, _ -> },
     val onStart: () -> Unit = {},
     val onReconnect: () -> Unit = {},
+    val onUseSavedHelper: (Long) -> Unit = {},
     val onStop: () -> Unit = {},
     val onOpenTelegram: () -> Unit = {},
     val onCopyTelegramLink: () -> Unit = {},

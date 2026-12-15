@@ -71,9 +71,10 @@ class DashboardView:
                  running, on_telegram, on_settings, on_restart,
                  config_path, on_close, log_source=live_logs, on_copy=None, on_update=None,
                  on_stop=None, get_diagnostics_snapshot=None, on_routes=None,
-                 get_connection_config=None):
+                 get_connection_config=None, listener_ready=None):
         self.ctk, self.root, self.theme = ctk, root, theme
         self.config, self.running = config, running
+        self.listener_ready = listener_ready
         self.get_connection_config = get_connection_config or (lambda: self.config)
         self._on_telegram, self._on_restart = on_telegram, on_restart
         self._on_stop = on_stop
@@ -447,32 +448,44 @@ class DashboardView:
 
     def _update_proxy_controls(self):
         alive = self.running()
-        state = (alive, self._stopping, get_language())
+        ready = alive and not self._stopping and (self.listener_ready is None or self.listener_ready())
+        # A live worker owns the port lifecycle even while it cannot accept clients.
+        transition = ("dashboard.stopping" if self._stopping else
+                      "dashboard.listener_pending" if alive and not ready else None)
+        response = stats.last_response if ready else None
+        state = (alive, ready, self._stopping, get_language())
+        if state != self._proxy_controls_state or response != getattr(self, "_last_response", None):
+            self._last_response = response
+            title = t(transition or ("dashboard.ready" if ready else "dashboard.offline"))
+            if response:
+                stamp, route = response
+                title = t("dashboard.last_response", at=time.strftime("%H:%M:%S", time.localtime(stamp)))
+                if route:
+                    title += " · " + route
+            self.connection_title.configure(text=title, font=(self.theme.ui_font_family, 17 if response else 23, "bold"))
         if state == self._proxy_controls_state:
             return
         self._proxy_controls_state = state
-        status_color = "warning" if self._stopping else "accent" if alive else "text_secondary"
+        status_color = "warning" if transition else "accent" if ready else "text_secondary"
         self.status.configure(
-            text=t("dashboard.stopping" if self._stopping else
-                   "dashboard.running" if alive else "dashboard.stopped"),
-            image=icon_image("activity" if self._stopping else "check" if alive else "stop",
+            text=t(transition or ("dashboard.running" if ready else "dashboard.stopped")),
+            image=icon_image("activity" if transition else "check" if ready else "stop",
                              self.theme, 13, color=status_color),
-            fg_color=self.theme.warning_bg if self._stopping else
-            self.theme.accent_soft if alive else self.theme.surface_alt,
+            fg_color=self.theme.warning_bg if transition else
+            self.theme.accent_soft if ready else self.theme.surface_alt,
             text_color=getattr(self.theme, status_color),
         )
-        self.connection_title.configure(text=t("dashboard.ready" if alive else "dashboard.offline"))
         self.telegram_button.configure(
             text=t("dashboard.connect_telegram" if alive else "dashboard.start_proxy"),
             command=self._on_telegram if alive else self._on_restart,
             image=icon_image("arrow-right" if alive else "restart", self.theme, 16, color="on_accent"),
-            state="disabled" if self._stopping else "normal",
+            state="disabled" if transition else "normal",
         )
         self.stop_button.configure(
             text=t("dashboard.stopping" if self._stopping else "dashboard.stop_proxy"),
             state="normal" if alive and self._on_stop is not None and not self._stopping else "disabled",
         )
-        self.restart_button.configure(state="disabled" if self._stopping else "normal")
+        self.restart_button.configure(state="disabled" if transition else "normal")
 
     def refresh(self):
         if self.closed:
@@ -535,12 +548,13 @@ def build_dashboard(ctk, root, theme: CtkTheme, config: dict, *,
                     on_stop: Callable[[], None] = None,
                     get_diagnostics_snapshot: Callable = None,
                     on_routes: Callable[[], None] = None,
-                    get_connection_config: Callable = None) -> DashboardView:
+                    get_connection_config: Callable = None,
+                    listener_ready: Callable[[], bool] = None) -> DashboardView:
     return DashboardView(
         ctk, root, theme, config, running=running, on_telegram=on_telegram,
         on_settings=on_settings, on_restart=on_restart,
         config_path=config_path, on_close=on_close, log_source=log_source,
         on_copy=on_copy, on_update=on_update, on_stop=on_stop,
         get_diagnostics_snapshot=get_diagnostics_snapshot, on_routes=on_routes,
-        get_connection_config=get_connection_config,
+        get_connection_config=get_connection_config, listener_ready=listener_ready,
     )

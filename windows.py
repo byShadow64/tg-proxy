@@ -74,6 +74,7 @@ from ui.ctk_theme import (
 from ui.window_placement import place_toplevel
 from ui.ctk_controls import create_action_button
 from ui.i18n import t
+from ui.update_button import installer_message
 from ui.settings_dialog import SettingsDialog
 from ui.dashboard import build_dashboard
 
@@ -356,7 +357,11 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
             mutex = _acquire_win_mutex()
             if mutex is True or mutex is None and acquire_lock():
                 start_proxy(_config, _show_error)
-        msg = t("update.error", msg=exc)
+        status = get_status()
+        if status.get("installer") == "rejected" and status.get("latest") == asset.get("version"):
+            msg = installer_message(status)
+        else:
+            msg = t("update.error", msg=exc)
         if set_status:
             set_status(msg)
         elif not automatic:
@@ -393,7 +398,7 @@ def _trigger_update_flow(icon=None, item=None, *, automatic=False) -> None:
                 return
 
             update_ctk_form(
-                t("update.available", version=ver),
+                installer_message(st) or t("update.available", version=ver),
                 asset=asset,
                 notes=st.get("notes", ""),
             )
@@ -550,7 +555,7 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
                 root = create_hidden_ctk_toplevel(ctk, theme)
                 install_window_icon(root)
                 view = build_dashboard(
-                    ctk, root, theme, _config, running=proxy_running,
+                    ctk, root, theme, _config, running=proxy_running, listener_ready=proxy_listener_ready,
                     on_telegram=_on_open_in_telegram,
                     on_settings=_on_edit_config,
                     on_restart=_on_restart,

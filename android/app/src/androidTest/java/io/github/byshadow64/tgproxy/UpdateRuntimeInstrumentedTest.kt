@@ -10,6 +10,7 @@ import android.os.Bundle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.byshadow64.tgproxy.core.AndroidUpdateChannel
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.core.HttpsUpdateTransport
 import io.github.byshadow64.tgproxy.core.UpdateException
@@ -45,6 +46,22 @@ import kotlinx.coroutines.*
 @RunWith(AndroidJUnit4::class)
 class UpdateRuntimeInstrumentedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
+    private val installedChannel get() = if (BuildConfig.STABLE) AndroidUpdateChannel.STABLE else AndroidUpdateChannel.DEV
+
+    private fun channelArgument(key: String, default: AndroidUpdateChannel): AndroidUpdateChannel {
+        val requested = InstrumentationRegistry.getArguments().getString(key) ?: return default
+        return AndroidUpdateChannel.entries.single { it.id == requested }
+    }
+
+    /** A private dev fixture may opt into stable. Stable fixtures must stay on stable. */
+    private fun probeChannel(): AndroidUpdateChannel {
+        val selected = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
+            .getBoolean("stable_channel", false)
+        val channel = channelArgument("updateProbeChannel", UpdatePolicy.channel(BuildConfig.STABLE, selected))
+        require(!BuildConfig.STABLE || channel == AndroidUpdateChannel.STABLE)
+        return channel
+    }
+
     private fun waitFor(timeout: Long = 15000, predicate: () -> Boolean) {
         val deadline = System.nanoTime() + timeout * 1000000
         while (!predicate() && System.nanoTime() < deadline) Thread.sleep(50)
@@ -152,7 +169,7 @@ class UpdateRuntimeInstrumentedTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("updateExactArtifact") == "1")
         UpdateManager.initialize(context)
         val folder = context.getExternalFilesDir("update-test")!!
-        val signed = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes())
+        val signed = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes(), channel = installedChannel)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), signed.versionCode)
         var rejected = false
         try { UpdateManager.validateApk(File(folder, "app.apk"), signed) } catch (_: Exception) { rejected = true }
@@ -164,7 +181,9 @@ class UpdateRuntimeInstrumentedTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("updatePreviousArtifact") == "1")
         UpdateManager.initialize(context)
         val folder = context.getExternalFilesDir("update-test")!!
-        val previous = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes())
+        // The bridge and the first stable release both have a dev predecessor.
+        val predecessor = channelArgument("updatePreviousChannel", AndroidUpdateChannel.DEV)
+        val previous = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes(), channel = predecessor)
         assertEquals(BuildConfig.VERSION_CODE.toLong() - 1, previous.versionCode)
         assertThrows(IllegalArgumentException::class.java) {
             UpdateManager.validateApk(File(folder, "app.apk"), previous)
@@ -201,7 +220,11 @@ class UpdateRuntimeInstrumentedTest {
         )
         val prefs = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
         // Freeze only this private fixture's updater before restoration can schedule work.
-        assertTrue(prefs.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
+        val channel = probeChannel()
+        val stable = channel == AndroidUpdateChannel.STABLE
+        val options = prefs.edit().putBoolean("automatic", false).putBoolean("wifi", false)
+        if (!BuildConfig.STABLE) options.putBoolean("stable_channel", stable)
+        assertTrue(options.commit())
         val jobs = context.getSystemService(JobScheduler::class.java)
         jobs.cancel(6106); jobs.cancel(6108)
         UpdateManager.initialize(context)
@@ -213,13 +236,15 @@ class UpdateRuntimeInstrumentedTest {
         }
         assertFalse("INSTALLER_MUST_BE_IDLE", UpdateManager.state.value.phase in setOf(UpdatePhase.INSTALLING, UpdatePhase.CONFIRM))
         assertTrue("INSTALL_SESSION_MUST_BE_IDLE", prefs.getInt("session", -1) < 0)
-        val floor = prefs.getLong("highest_code", 0)
-        val floorHash = prefs.getString("highest_hash", null)
+        assertEquals(stable, UpdateManager.state.value.stableChannel)
+        fun floor(prefix: String) = prefs.getLong(prefix + "highest_code", 0) to prefs.getString(prefix + "highest_hash", null)
+        val devFloor = floor("")
+        val stableFloor = floor("stable_")
         // Invoke only our own cache cleanup while idle. It also clears in-memory manifest/SHA,
         // so an old READY state cannot supply a cached download to this run.
         UpdateManager::class.java.getDeclaredMethod("cleanupFiles").apply { isAccessible = true }.invoke(UpdateManager)
-        assertEquals(floor, prefs.getLong("highest_code", 0))
-        assertEquals(floorHash, prefs.getString("highest_hash", null))
+        assertEquals(devFloor, floor(""))
+        assertEquals(stableFloor, floor("stable_"))
         val cache = File(context.noBackupFilesDir.canonicalFile, "updates")
         assertFalse(File(cache, "verified.apk").exists())
         assertFalse(File(cache, "manifest.json").exists())
@@ -259,10 +284,13 @@ class UpdateRuntimeInstrumentedTest {
                 }
                 emitUpdateState("update-live-download-state", auto, phases)
                 assertEquals(UpdatePhase.READY, UpdateManager.state.value.phase)
+                val offer = AndroidUpdateProtocol.verify(File(cache, "manifest.json").readBytes(), channel = channel)
+                assertEquals(offer.versionCode to offer.sha256, floor(if (stable) "stable_" else ""))
+                if (stable) assertEquals(devFloor, floor("")) else assertEquals(stableFloor, floor("stable_"))
                 assertTrue("UPDATE_DOWNLOAD_PHASE_MISSING", "DOWNLOADING" in phases)
                 assertTrue("UPDATE_REAL_PROGRESS_MISSING", intermediate.get())
                 emit("update-live-ready", JSONObject().put("offeredVersion", UpdateManager.state.value.version)
-                    .put("verifiedReady", true).put("realIntermediateProgress", intermediate.get())
+                    .put("channel", channel.id).put("verifiedReady", true).put("realIntermediateProgress", intermediate.get())
                     .put("phases", phases.joinToString(",")).put("automatic", auto)
                     .put("api", Build.VERSION.SDK_INT).put("privateFixture", true).put("installedAutomatically", false))
             }
@@ -285,8 +313,9 @@ class UpdateRuntimeInstrumentedTest {
         var removed = false
         val started = System.nanoTime()
         try {
-            val transport = HttpsUpdateTransport()
-            val candidate = AndroidUpdateProtocol.verify(transport.fetchManifest())
+            val channel = probeChannel()
+            val transport = HttpsUpdateTransport(channel)
+            val candidate = AndroidUpdateProtocol.verify(transport.fetchManifest(), channel = channel)
             total = candidate.size
             stage = "download"
             transport.download(candidate, destination, progress = { bytes, size -> received = bytes; total = size })
@@ -325,7 +354,8 @@ class UpdateRuntimeInstrumentedTest {
         }
         val deadline = started + TimeUnit.SECONDS.toNanos(180)
         try {
-            val candidate = AndroidUpdateProtocol.verify(HttpsUpdateTransport().fetchManifest())
+            val channel = probeChannel()
+            val candidate = AndroidUpdateProtocol.verify(HttpsUpdateTransport(channel).fetchManifest(), channel = channel)
             total = candidate.size
             // Only the signed immutable update path on the compiled origin is used.
             val current = URL(HttpsUpdateTransport.ORIGIN + candidate.apkPath).openConnection() as HttpsURLConnection
@@ -400,10 +430,12 @@ class UpdateRuntimeInstrumentedTest {
         val negotiated = AtomicReference<CapturedTlsSession?>(null)
         val factory = CapturingSslFactory(SSLContext.getDefault().socketFactory, readFailure, buffered, aeadOnly, negotiated, readLimit, smallArray)
         // Reflection targets our own internal fixture constructor, never a hidden Android API.
+        val channel = probeChannel()
         val constructor = HttpsUpdateTransport::class.java.getDeclaredConstructor(String::class.java,
-            SSLSocketFactory::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!)
+            SSLSocketFactory::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!,
+            AndroidUpdateChannel::class.java)
         constructor.isAccessible = true
-        val transport = constructor.newInstance(HttpsUpdateTransport.ORIGIN, factory, 15_000, 180_000) as HttpsUpdateTransport
+        val transport = constructor.newInstance(HttpsUpdateTransport.ORIGIN, factory, 15_000, 180_000, channel) as HttpsUpdateTransport
         val parent = context.noBackupFilesDir.canonicalFile
         val destination = File(parent, "update-raw-probe-${java.util.UUID.randomUUID()}.apk")
         assertEquals(parent, destination.canonicalFile.parentFile)
@@ -415,7 +447,7 @@ class UpdateRuntimeInstrumentedTest {
         var removed = false
         val started = System.nanoTime()
         try {
-            val candidate = AndroidUpdateProtocol.verify(HttpsUpdateTransport().fetchManifest())
+            val candidate = AndroidUpdateProtocol.verify(HttpsUpdateTransport(channel).fetchManifest(), channel = channel)
             total = candidate.size
             transport.download(candidate, destination, progress = { received, size -> bytes = received; total = size })
             outcome = "success"

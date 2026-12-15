@@ -8,7 +8,7 @@
   <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml"><img alt="CI" src="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml"><img alt="Rust" src="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml/badge.svg?branch=main"></a>
   <a href="#windows"><img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-096e77"></a>
-  <a href="#android"><img alt="Android 8.0+ · dev" src="https://img.shields.io/badge/Android-8.0%2B%20dev-08836b"></a>
+  <a href="#android"><img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-08836b"></a>
   <a href="../../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-47616c"></a>
 </p>
 
@@ -48,7 +48,7 @@ You can start TG Proxy at login and restrict connections to a specific `Telegram
 
 ### Android
 
-1. On Android 8.0 or later, install the APK from the **TG Proxy Android** release. This is a development build.
+1. On Android 8.0 or later, install the APK from a **TG Proxy Android** release. For everyday use, choose a version without the `-dev` suffix.
 2. Open TG Proxy and tap **Start proxy**.
 3. Tap **Open in Telegram**, choose your client and confirm the connection.
 

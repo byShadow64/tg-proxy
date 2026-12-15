@@ -427,7 +427,7 @@ async def _run_cf_relay(reader, writer, ws, relay_init, label, ctx,
     stats.connections_cfproxy += 1
     await bridge_ws_reencrypt(reader, writer, ws, label, ctx,
                                dc=dc, is_media=is_media,
-                               splitter=splitter)
+                               splitter=splitter, route="Cloudflare")
     return True
 
 
@@ -509,7 +509,7 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
 async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                                ctx: CryptoCtx,
                                dc=None, is_media=False,
-                               splitter: Optional[MsgSplitter] = None):
+                               splitter: Optional[MsgSplitter] = None, route="WebSocket"):
     """
     Bidirectional TCP(client) <-> WS(telegram) with re-encryption.
     client ciphertext → decrypt(clt_key) → encrypt(tg_key) → WS
@@ -593,6 +593,7 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                 data = ctx.clt_enc.update(plain)
                 writer.write(data)
                 await drain_relay(writer)
+                stats.received(n, route)
                 if activity is not None:
                     activity.delivered(n)
         except asyncio.CancelledError:
@@ -659,6 +660,8 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     data = ctx.clt_enc.update(plain)
                 dst_w.write(data)
                 await drain_relay(dst_w)
+                if not is_up:
+                    stats.received(n, "TCP")
         except asyncio.CancelledError:
             pass
         except Exception as e:

@@ -16,6 +16,21 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+/** A shortcut can only change the mode of the exact profile already in use. */
+internal fun TgProxyUiState.savedHelperRecovery(applied: AppSettings?, saved: AppSettings?): ProxySettingsUi? {
+    if (applied == null || saved == null || status != ProxyStatus.RUNNING || !hasSavedSettings || isSaving ||
+        pairingStatus == PairingStatus.CONNECTING || metrics.quality.lastReplyAgeSeconds != null ||
+        settings.helperEnabled || !settings.helperRegistryManaged || settings.helperToken.isNotEmpty() ||
+        applied.secretHex != saved.secretHex || saved.ui() != settings ||
+        applied.ui() != settings || runningPort != applied.port) return null
+    val enabled = settings.copy(helperEnabled = true)
+    return enabled.takeIf { SettingsValidation.parse(enabled, applied).settings != null }
+}
+
+internal fun EngineEvent.failedUpstream() = code == EventCode.UPSTREAM_UNAVAILABLE ||
+    (code == EventCode.TIMEOUT && stage in setOf(EngineStage.DNS, EngineStage.CONNECT, EngineStage.TLS,
+        EngineStage.WEBSOCKET_HANDSHAKE, EngineStage.FIRST_REPLY))
+
 /** Process-local state. It never persists logs, an active session or plaintext credentials. */
 object AppRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -230,8 +245,10 @@ object AppRuntime {
             it.copy(
                 status = status,
                 statusMessage = message,
+                helperRecoveryId = null,
                 runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null,
-                metrics = if (status == ProxyStatus.RUNNING) it.metrics else it.metrics.copy(trafficHistory = emptyList()),
+                metrics = if (status == ProxyStatus.RUNNING) it.metrics else it.metrics.copy(
+                    trafficHistory = emptyList(), quality = ConnectionQuality()),
             )
         }
     }
@@ -247,7 +264,8 @@ object AppRuntime {
         appliedSession = java.util.UUID.randomUUID().toString()
         trafficSampler.reset()
         mutable.update {
-            it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics())
+            it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics(),
+                helperRecoveryId = null)
         }
     }
     fun stopped() = synchronized(trafficSampler) {
@@ -255,15 +273,22 @@ object AppRuntime {
         appliedSession = null
         trafficSampler.reset()
         mutable.update {
-            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null,
-                metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList()))
+            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null,
+                metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList(), quality = ConnectionQuality()))
         }
     }
-    fun metrics(s: EngineStats) = synchronized(trafficSampler) {
+    fun metrics(s: EngineStats, quality: ConnectionQuality = ConnectionQuality(), newNetwork: Boolean = false) = synchronized(trafficSampler) {
+        if (newNetwork) trafficSampler.reset()
         val history = trafficSampler.sample(s.bytesDown, s.bytesUp)
         mutable.update {
-            it.copy(metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
-                s.directConnections + s.relayConnections, s.helperConnections, history))
+            val recovery = when {
+                newNetwork || quality.lastReplyAgeSeconds != null -> null
+                it.helperRecoveryId != null -> it.helperRecoveryId
+                quality.firstReplyDelayed && it.savedHelperRecovery(applied, saved) != null -> ids.incrementAndGet()
+                else -> null
+            }
+            it.copy(helperRecoveryId = recovery, metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
+                s.directConnections + s.relayConnections, s.helperConnections, history, quality))
         }
     }
     fun failure(code: EngineFailureCode?) {
@@ -282,13 +307,20 @@ object AppRuntime {
         mutable.update { it.copy(journal = (it.journal.takeLast(199) + entry)) }
     }
     fun event(e: EngineEvent) {
+        // A failed candidate can still lose to a working route. Only terminal upstream
+        // failures qualify, and never a malformed local handshake or an idle listener.
+        if (e.failedUpstream()) mutable.update {
+            if (it.helperRecoveryId == null && it.savedHelperRecovery(applied, saved) != null)
+                it.copy(helperRecoveryId = ids.incrementAndGet()) else it
+        }
         // Prevent a local client flood from producing unbounded UI update work.
         synchronized(eventTimes) {
             val now = System.nanoTime()
             // Fixed route enums/DC/media keep this key space bounded while distinguishing cold routes.
             val key = if (e.handshakeFailure != null) "${e.code}:${e.handshakeFailure}" else if (e.routeStrategy != null || e.code == EventCode.ROUTE_CONNECTED)
                 "${e.code}:${e.dc}:${e.media}:${e.routeStrategy}:${e.relayCatalogIndex}:${e.stage}" else e.code.name
-            val interval = if (e.code == EventCode.HELPER_BUSY) 15_000_000_000L else 1_000_000_000L
+            val interval = if (e.code == EventCode.HELPER_BUSY || e.code == EventCode.HELPER_BUSY_RETRY)
+                15_000_000_000L else 1_000_000_000L
             if (e.code !in setOf(EventCode.STARTED, EventCode.STOPPED) && eventTimes[key]?.let { now - it < interval } == true) return
             eventTimes[key] = now
         }
@@ -303,13 +335,20 @@ object AppRuntime {
             }
             EventCode.CONNECTION_CLOSED -> R.string.event_connection_closed
             EventCode.CONNECTION_LIMIT -> R.string.event_connection_limit
-            EventCode.INVALID_HANDSHAKE -> R.string.event_invalid_handshake
+            EventCode.INVALID_HANDSHAKE -> if (e.handshakeFailure == null) R.string.connection_check_link else R.string.event_invalid_handshake
             EventCode.UNSUPPORTED_DC -> R.string.event_unsupported_dc
-            EventCode.ROUTE_ATTEMPT_FAILED -> R.string.event_route_attempt_failed
+            EventCode.ROUTE_ATTEMPT_FAILED -> when (e.stage) {
+                EngineStage.DNS -> R.string.connection_fallback_dns
+                EngineStage.CONNECT -> R.string.connection_fallback_connect
+                EngineStage.TLS -> R.string.connection_fallback_tls
+                EngineStage.WEBSOCKET_HANDSHAKE -> R.string.connection_fallback_wss
+                else -> R.string.event_route_attempt_failed
+            }
             EventCode.UPSTREAM_UNAVAILABLE -> R.string.event_unavailable
             EventCode.HELPER_PIN_MISMATCH -> R.string.event_pin_mismatch
             EventCode.HELPER_REJECTED -> R.string.event_helper_rejected
             EventCode.HELPER_BUSY -> R.string.event_helper_busy
+            EventCode.HELPER_BUSY_RETRY -> R.string.connection_helper_retry
             EventCode.HELPER_LEASE_EXPIRED -> R.string.event_helper_lease_expired
             EventCode.HELPER_ROUTE_REJECTED -> R.string.event_helper_route_rejected
             EventCode.HELPER_INVALID_SETTINGS -> R.string.event_helper_invalid_settings
@@ -335,11 +374,21 @@ object AppRuntime {
             HandshakeFailure.ZERO_DC -> R.string.event_handshake_zero_dc
             HandshakeFailure.RESERVED_DC -> R.string.event_handshake_reserved_dc
         }) } ?: ""
+        // The native aggregate event has no DC or traffic class. Do not label it as chat.
+        val trafficClass = if (e.dc == null) "" else text(if (e.media) R.string.connection_media else R.string.connection_chats) + " · "
         val routeDetail = e.routeStrategy?.let {
-            " · $it · media=${e.media}" + (e.relayCatalogIndex?.let { index -> " · relay=$index" } ?: "")
+            " · $it" + (e.relayCatalogIndex?.let { index -> " · relay=$index" } ?: "")
         } ?: ""
-        append(level, text(id) + handshakeDetail + (e.dc?.let { " · DC $it" } ?: "") + routeDetail + (e.stage?.let { " · $it" } ?: ""))
+        append(level, trafficClass + text(id) + handshakeDetail + (e.dc?.let { " · DC $it" } ?: "") + routeDetail + (e.stage?.let { " · $it" } ?: ""))
     }
+    @Synchronized internal fun useSavedHelper(offer: Long, onSaved: (String) -> Unit) {
+        val current = mutable.value
+        if (offer != current.helperRecoveryId || !canStart()) return
+        val session = runningSession() ?: return
+        val enabled = current.savedHelperRecovery(applied, saved) ?: return
+        save(enabled) { onSaved(session) }
+    }
+
     @Synchronized fun save(ui: ProxySettingsUi, onRestart: (() -> Unit)? = null) {
         if (!canStart()) return
         mutable.update { it.copy(isSaving = true) }
@@ -362,7 +411,8 @@ object AppRuntime {
                     }
                     store.save(validation.settings)
                     saved = validation.settings
-                    mutable.update { it.copy(settings = validation.settings.ui(), validationErrors = emptyMap(), hasSavedSettings = true) }
+                    mutable.update { it.copy(settings = validation.settings.ui(), validationErrors = emptyMap(),
+                        hasSavedSettings = true, helperRecoveryId = null) }
                     showMessage(if (onRestart == null && mutable.value.status == ProxyStatus.RUNNING)
                         R.string.service_saved_restart else R.string.service_saved)
                     append(LogLevel.INFO, text(R.string.service_saved))

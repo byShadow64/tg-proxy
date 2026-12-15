@@ -972,6 +972,7 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
                 channel.delivering_since = None
             channel.down += len(body)
             stats.bytes_down += len(body)
+            stats.received(len(body), "HTTP/2")
             channel.last_progress = time.monotonic()
             channel._wake_receiver()
 

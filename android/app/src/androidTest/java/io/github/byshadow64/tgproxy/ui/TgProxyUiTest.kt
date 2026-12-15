@@ -62,6 +62,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.BuildConfig
+import io.github.byshadow64.tgproxy.ConnectionAvailability
+import io.github.byshadow64.tgproxy.core.RouteKind
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,6 +115,7 @@ class TgProxyUiTest {
 
         compose.onNodeWithText(text(R.string.ui_status_running)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.ui_status_running_body)).assertExists()
+        compose.onNodeWithTag("telegram_reply").assertTextContains(text(R.string.connection_waiting))
         compose.onNodeWithText(text(R.string.ui_status_stopped)).assertDoesNotExist()
         captureReview("overview-dark", "Overview with fake RUNNING state; no real service", theme = "dark")
         compose.onNodeWithTag("proxy_action").performClick()
@@ -125,6 +128,66 @@ class TgProxyUiTest {
             assertEquals(1, opens)
             assertEquals(1, copies)
         }
+    }
+
+    @Test
+    fun replyAgeSurvivesIdleButDoesNotCarryOverToAnotherNetwork() {
+        var state by mutableStateOf(TgProxyUiState(status = ProxyStatus.RUNNING, runningPort = 1443))
+        compose.setContent { TgProxyApp(state, TgProxyActions()) }
+        fun quality(value: ConnectionQuality) = compose.runOnIdle {
+            state = state.copy(metrics = UiMetrics(quality = value))
+        }
+        quality(ConnectionQuality(waitingForReply = true))
+        compose.onNodeWithTag("telegram_reply").assertTextContains(text(R.string.connection_awaiting_reply))
+        quality(ConnectionQuality(lastReplyAgeSeconds = 0))
+        compose.onNodeWithTag("telegram_reply").assertTextContains(text(R.string.connection_reply_now))
+        quality(ConnectionQuality(lastReplyAgeSeconds = 4_000))
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.onNodeWithTag("telegram_reply").assertTextContains(context.getString(R.string.connection_reply_hours, 1))
+        compose.runOnIdle { state = state.copy(connection = ConnectionAvailability.OFFLINE) }
+        compose.onNodeWithTag("telegram_reply").assertDoesNotExist()
+        compose.onNodeWithText(text(R.string.connection_offline_body)).assertIsDisplayed()
+        compose.runOnIdle { state = state.copy(connection = ConnectionAvailability.AVAILABLE, metrics = UiMetrics()) }
+        compose.onNodeWithTag("telegram_reply").assertTextContains(text(R.string.connection_waiting))
+    }
+
+    @Test
+    fun savedHelperRequiresExplicitTapAndDisappearsOfflineOrAfterReply() {
+        val profile = ProxySettingsUi(helperHost = "192.0.2.10", helperCertificateSha256 = "ab".repeat(32),
+            helperRegistryManaged = true)
+        val running = TgProxyUiState(status = ProxyStatus.RUNNING, runningPort = 1443,
+            settings = profile, hasSavedSettings = true)
+        var state by mutableStateOf(running)
+        val taps = mutableListOf<Long>()
+        compose.setContent { TgProxyApp(state, TgProxyActions(onUseSavedHelper = { taps.add(it) })) }
+        compose.onNodeWithTag("use_saved_helper").assertDoesNotExist()
+        compose.runOnIdle { state = running.copy(helperRecoveryId = 29L) }
+        scrollTo("overview_content", "use_saved_helper")
+        compose.runOnIdle { assertTrue(taps.isEmpty()) }
+        compose.onNodeWithTag("use_saved_helper").assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(29L), taps)
+            state = state.copy(connection = ConnectionAvailability.OFFLINE)
+        }
+        compose.onNodeWithTag("use_saved_helper").assertDoesNotExist()
+        compose.runOnIdle {
+            state = running.copy(helperRecoveryId = 29L, metrics = UiMetrics(quality = ConnectionQuality(lastReplyAgeSeconds = 1)))
+        }
+        compose.onNodeWithTag("use_saved_helper").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf(29L), taps) }
+    }
+
+    @Test
+    fun journalShowsKnownReplyRoutesOnly() {
+        val quality = ConnectionQuality(lastReplyAgeSeconds = 10, chatRoute = RouteKind.DIRECT_WSS, mediaRoute = RouteKind.RELAY_WSS)
+        var state by mutableStateOf(TgProxyUiState(status = ProxyStatus.RUNNING, metrics = UiMetrics(quality = quality)))
+        compose.setContent { TgProxyApp(state, TgProxyActions()) }
+        compose.onNodeWithTag("nav_2").performClick().assertIsSelected()
+        compose.onNodeWithTag("chat_route").assertTextContains(text(R.string.connection_route_direct), substring = true)
+        compose.onNodeWithTag("media_route").assertTextContains(text(R.string.connection_route_relay), substring = true)
+        compose.runOnIdle { state = state.copy(metrics = UiMetrics()) }
+        compose.onNodeWithTag("chat_route").assertDoesNotExist()
+        compose.onNodeWithTag("media_route").assertDoesNotExist()
     }
 
     @Test
@@ -935,8 +998,12 @@ class TgProxyUiTest {
         assertEquals(40f, (bounds.bottom - bounds.top).value, 0.5f)
         compose.onNodeWithText(text(R.string.ui_app_title, localeTag)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.ui_byline, localeTag)).assertIsDisplayed()
-        compose.onNodeWithTag("dev_disclaimer").assertIsDisplayed()
-        compose.onNodeWithText(text(R.string.ui_dev_disclaimer, localeTag)).assertIsDisplayed()
+        if (BuildConfig.STABLE) {
+            compose.onNodeWithTag("dev_disclaimer").assertDoesNotExist()
+        } else {
+            compose.onNodeWithTag("dev_disclaimer").assertIsDisplayed()
+            compose.onNodeWithText(text(R.string.ui_dev_disclaimer, localeTag)).assertIsDisplayed()
+        }
         compose.onNodeWithText(text(R.string.ui_overview, localeTag)).assertIsDisplayed()
 
         // The owner's artwork has blue/white detail; the green launcher mark is a separate asset.
@@ -1506,14 +1573,19 @@ class TgProxyUiTest {
         compose.onNodeWithTag(targetTag).performScrollTo()
         // The IME can resize the lazy list and replace its semantics nodes during scrolling.
         compose.waitForIdle()
-        // A lazy list draws below the floating rail. A physical click must land above it.
+        // Keep the entire target above the floating rail, including the bottom of a switch.
+        // Large panels can exceed the viewport, so only center those.
         val bounds = compose.onNodeWithTag(targetTag).getUnclippedBoundsInRoot()
         val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
-        val overlap = (bounds.top + bounds.bottom) / 2 - safeBottom
+        val viewport = container.getUnclippedBoundsInRoot()
+        val edge = if (bounds.bottom - bounds.top <= safeBottom - viewport.top) bounds.bottom
+            else (bounds.top + bounds.bottom) / 2
+        val overlap = edge - safeBottom
         if (overlap > 0.dp) {
             container.performSemanticsAction(SemanticsActions.ScrollBy) { action ->
                 action(0f, with(compose.density) { overlap.toPx() })
             }
+            compose.waitForIdle()
         }
     }
 

@@ -49,7 +49,7 @@ enum class EventCode {
     /** One candidate failed; other routes may still connect. This is not a session failure. */
     ROUTE_ATTEMPT_FAILED,
     CONNECTION_LIMIT, INVALID_HANDSHAKE, UNSUPPORTED_DC, UPSTREAM_UNAVAILABLE,
-    HELPER_PIN_MISMATCH, HELPER_REJECTED, HELPER_BUSY, HELPER_LEASE_EXPIRED,
+    HELPER_PIN_MISMATCH, HELPER_REJECTED, HELPER_BUSY, HELPER_BUSY_RETRY, HELPER_LEASE_EXPIRED,
     HELPER_ROUTE_REJECTED, HELPER_INVALID_SETTINGS, HELPER_DISCONNECTED, PROTOCOL_ERROR, TIMEOUT,
 }
 
@@ -76,7 +76,11 @@ data class EngineStats(
     val directConnections: Long = 0,
     val helperConnections: Long = 0,
     val relayConnections: Long = 0,
+    /** Kotlin can distinguish payload replies by route. Native counters are aggregate only. */
+    val replies: RouteReplies? = null,
 )
+
+data class RouteReplies(val bytes: Long, val chat: RouteKind?, val media: RouteKind?)
 
 /** Public failures have fixed messages so UI can display a code without leaking input. */
 enum class EngineFailureCode { INVALID_CONFIGURATION, PORT_UNAVAILABLE, ALREADY_RUNNING, RUST_UNSUPPORTED_HELPER, RUST_UNAVAILABLE }

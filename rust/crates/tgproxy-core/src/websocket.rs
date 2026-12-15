@@ -64,6 +64,7 @@ const ADDRESS_ATTEMPT: Duration = Duration::from_millis(1500);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ROUTE_ATTEMPTS: usize = 4;
+const MAX_DIALS: usize = 8;
 const MAX_DNS_ADDRESSES: usize = 8;
 const INITIAL_RESPONSE_BUDGET: Duration = Duration::from_secs(20);
 const QUICK_ACK_BYTES: usize = 4;
@@ -75,6 +76,28 @@ pub(crate) enum WebSocketKind {
     Direct,
     Relay,
     Worker,
+}
+
+// Keep the choice of framing independent of media feedback. Desktop uses
+// Tungstenite even for measured transfers and never acquires Android probes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WebSocketMode {
+    Desktop,
+    DesktopMedia(DataCenter),
+    Android(DataCenter),
+}
+
+impl WebSocketMode {
+    pub(crate) fn streaming(self) -> bool {
+        matches!(self, Self::Android(_))
+    }
+
+    fn key(self) -> Option<DataCenter> {
+        match self {
+            Self::Desktop => None,
+            Self::DesktopMedia(key) | Self::Android(key) => Some(key),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -125,6 +148,7 @@ type Socket = WebSocketStream<Wire>;
 
 pub(crate) struct OpenWebSocket {
     socket: Socket,
+    mode: WebSocketMode,
     destination: Destination,
     generation: u64,
     setup_elapsed: Duration,
@@ -166,6 +190,7 @@ pub(crate) struct WebSocketRoute {
     tls: Arc<ClientConfig>,
     verifier: Arc<WebPkiServerVerifier>,
     dial_slots: Semaphore,
+    media_slots: Semaphore,
     resolver: Resolver,
     state: Mutex<RouteState>,
     rotation: AtomicUsize,
@@ -220,7 +245,8 @@ impl WebSocketRoute {
         Self {
             tls: Arc::new(tls),
             verifier,
-            dial_slots: Semaphore::new(8),
+            dial_slots: Semaphore::new(MAX_DIALS),
+            media_slots: Semaphore::new(MAX_DIALS - 1),
             resolver: Resolver::new(),
             state: Mutex::default(),
             rotation: AtomicUsize::default(),
@@ -232,14 +258,15 @@ impl WebSocketRoute {
     /// replaying the init on a different route.
     pub(crate) async fn open(
         &self,
-        key: Option<DataCenter>,
+        mode: WebSocketMode,
         destinations: &[Destination],
         relay_init: &[u8; INIT_LEN],
     ) -> io::Result<Option<OpenWebSocket>> {
         let started_at = Instant::now();
         let deadline = started_at + SETUP_TIMEOUT;
         let generation = self.generation();
-        let Some((target, mut socket)) = self.race(key, destinations, deadline, generation).await
+        let key = mode.key();
+        let Some((target, mut socket)) = self.race(mode, destinations, deadline, generation).await
         else {
             return Ok(None);
         };
@@ -260,6 +287,7 @@ impl WebSocketRoute {
         }
         Ok(Some(OpenWebSocket {
             socket,
+            mode,
             destination: target.clone(),
             generation,
             setup_elapsed: started_at.elapsed(),
@@ -270,9 +298,10 @@ impl WebSocketRoute {
 
     fn candidates<'a>(
         &self,
-        key: Option<DataCenter>,
+        mode: WebSocketMode,
         destinations: &'a [Destination],
     ) -> Vec<&'a Destination> {
+        let key = mode.key();
         let mut state = self.state.lock().expect("WebSocket route state");
         let now = Instant::now();
         state
@@ -285,7 +314,7 @@ impl WebSocketRoute {
         let health = state.health.entry(key).or_default();
         health.cooldowns.retain(|_, cooldown| now < *cooldown);
         if key.is_some_and(|dc| dc.media) {
-            health.media.order(&mut healthy, now);
+            health.media.order(&mut healthy, now, mode.streaming());
         } else if let Some(preferred) = &health.preferred
             && let Some(index) = healthy.iter().position(|target| *target == preferred)
         {
@@ -336,7 +365,6 @@ impl WebSocketRoute {
 
     pub(crate) async fn relay(
         &self,
-        key: Option<DataCenter>,
         opened: OpenWebSocket,
         client: &mut (impl AsyncRead + AsyncWrite + Unpin),
         ciphers: [Cipher; 4],
@@ -345,15 +373,17 @@ impl WebSocketRoute {
     ) -> io::Result<()> {
         let OpenWebSocket {
             socket,
+            mode,
             destination,
             generation,
             setup_elapsed,
             buffered,
             ..
         } = opened;
-        let feedback = key.map(|key| RouteFeedback {
+        let feedback = mode.key().map(|key| RouteFeedback {
             route: self,
             key,
+            streaming: mode.streaming(),
             destination: &destination,
             generation,
             first_reply_window: INITIAL_RESPONSE_BUDGET.saturating_sub(setup_elapsed),
@@ -363,13 +393,14 @@ impl WebSocketRoute {
 
     async fn race<'a>(
         &self,
-        key: Option<DataCenter>,
+        mode: WebSocketMode,
         destinations: &'a [Destination],
         deadline: Instant,
         generation: u64,
     ) -> Option<(&'a Destination, Socket)> {
+        let key = mode.key();
         let attempts: Vec<_> = self
-            .candidates(key, destinations)
+            .candidates(mode, destinations)
             .into_iter()
             .map(|target| (target, Arc::new(AtomicBool::new(false))))
             .collect();
@@ -380,7 +411,7 @@ impl WebSocketRoute {
         loop {
             if active.is_empty() {
                 let (target, connecting) = attempts.get(next)?;
-                active.push(self.attempt(target, Arc::clone(connecting), key));
+                active.push(self.attempt(target, Arc::clone(connecting), mode));
                 next += 1;
                 hedge = Instant::now() + CONNECT_HEDGE;
             }
@@ -407,7 +438,7 @@ impl WebSocketRoute {
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
                     let (target, connecting) = &attempts[next];
-                    active.push(self.attempt(target, Arc::clone(connecting), key));
+                    active.push(self.attempt(target, Arc::clone(connecting), mode));
                     next += 1;
                     hedge = Instant::now() + CONNECT_HEDGE;
                 }
@@ -419,8 +450,16 @@ impl WebSocketRoute {
         &self,
         target: &'a Destination,
         connecting: Arc<AtomicBool>,
-        key: Option<DataCenter>,
+        mode: WebSocketMode,
     ) -> Option<(&'a Destination, io::Result<Socket>)> {
+        let key = mode.key();
+        // Wait on the media quota first. Queuing on the shared semaphore
+        // would otherwise let media take the last permit ahead of a chat.
+        let media_slots = key.is_some_and(|dc| dc.media).then_some(&self.media_slots);
+        let _media = match media_slots {
+            Some(slots) => Some(slots.acquire().await.expect("media setup pool")),
+            None => None,
+        };
         let _slot = self.dial_slots.acquire().await.expect("route setup pool");
         // Another session may have received a 429 while this candidate was
         // waiting for its hedge or its slot. A skipped dial adds no penalty.
@@ -433,13 +472,18 @@ impl WebSocketRoute {
             return None;
         }
         connecting.store(true, Ordering::Relaxed);
-        let result = self.connect(target, key.is_some()).await;
+        let result = self.connect(target, mode.streaming(), media_slots).await;
         connecting.store(false, Ordering::Relaxed);
         Some((target, result))
     }
 
-    async fn connect(&self, destination: &Destination, streaming: bool) -> io::Result<Socket> {
-        let peer = self.connect_address(destination).await?;
+    async fn connect(
+        &self,
+        destination: &Destination,
+        streaming: bool,
+        media_slots: Option<&Semaphore>,
+    ) -> io::Result<Socket> {
+        let peer = self.connect_address(destination, media_slots).await?;
         peer.set_nodelay(true)?;
         if destination.kind == WebSocketKind::Direct {
             // Some Telegram API endpoints close the socket on a client Ping.
@@ -506,11 +550,21 @@ impl WebSocketRoute {
         Ok(socket)
     }
 
-    async fn connect_address(&self, destination: &Destination) -> io::Result<TcpStream> {
+    async fn connect_address(
+        &self,
+        destination: &Destination,
+        media_slots: Option<&Semaphore>,
+    ) -> io::Result<TcpStream> {
         if let Some(address) = destination.address {
             return TcpStream::connect(address).await;
         }
-        connect_dns(&self.resolver, &destination.domain, &self.dial_slots).await
+        connect_dns(
+            &self.resolver,
+            &destination.domain,
+            &self.dial_slots,
+            media_slots,
+        )
+        .await
     }
 }
 
@@ -518,6 +572,7 @@ pub(crate) async fn connect_dns(
     resolver: &Resolver,
     domain: &str,
     spare_slots: &Semaphore,
+    media_slots: Option<&Semaphore>,
 ) -> io::Result<TcpStream> {
     let addresses = resolver
         .resolve(domain, |name| {
@@ -525,7 +580,7 @@ pub(crate) async fn connect_dns(
             Ok(preferred_addresses(source))
         })
         .await?;
-    connect_resolved(&addresses, spare_slots, TcpStream::connect).await
+    connect_resolved(&addresses, spare_slots, media_slots, TcpStream::connect).await
 }
 
 fn eligible_dns_address(ip: IpAddr) -> bool {
@@ -586,6 +641,7 @@ fn preferred_addresses(source: impl Iterator<Item = SocketAddr>) -> Vec<SocketAd
 async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
     addresses: &[SocketAddr],
     spare_slots: &Semaphore,
+    media_slots: Option<&Semaphore>,
     connect: impl Fn(SocketAddr) -> F,
 ) -> io::Result<T> {
     if addresses.is_empty() {
@@ -636,8 +692,10 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
                 may_hedge = false;
                 // Never wait while holding our first slot. Under load we
                 // can still advance serially and leave queued routes alone.
-                if let Ok(permit) = spare_slots.try_acquire() {
-                    spare = Some(permit);
+                if let Ok(media) = media_slots.map(Semaphore::try_acquire).transpose()
+                    && let Ok(permit) = spare_slots.try_acquire()
+                {
+                    spare = Some((permit, media));
                     active.push(attempt(next));
                     next += 1;
                 }
@@ -699,6 +757,7 @@ impl ServerCertVerifier for OriginVerifier {
 struct RouteFeedback<'a> {
     route: &'a WebSocketRoute,
     key: DataCenter,
+    streaming: bool,
     destination: &'a Destination,
     generation: u64,
     first_reply_window: Duration,
@@ -707,7 +766,9 @@ struct RouteFeedback<'a> {
 impl RouteFeedback<'_> {
     fn observe_media(&self, sample: media::Observation, now: Instant) {
         let mut state = self.route.state.lock().expect("WebSocket route state");
-        if state.generation == self.generation {
+        if state.generation == self.generation
+            && state.allows(Some(self.key), self.destination, now)
+        {
             state
                 .health
                 .entry(Some(self.key))
@@ -899,10 +960,11 @@ async fn transfer(
     buffered: Vec<Vec<u8>>,
 ) -> io::Result<()> {
     let (mut client_source, mut client_destination) = tokio::io::split(client);
-    let android = feedback.is_some();
-    let probe_peer = feedback
-        .as_ref()
-        .is_some_and(|route| route.destination.kind != WebSocketKind::Direct);
+    let android = feedback.as_ref().is_some_and(|route| route.streaming);
+    let probe_peer = android
+        && feedback
+            .as_ref()
+            .is_some_and(|route| route.destination.kind != WebSocketKind::Direct);
     let first_reply_window = feedback
         .as_ref()
         .map_or(INITIAL_RESPONSE_BUDGET, |route| route.first_reply_window);
@@ -943,6 +1005,7 @@ async fn transfer(
         let uplink = async {
             let mut buffer = vec![0; COPY_BUFFER_SIZE];
             let mut buffered = buffered.into_iter();
+            let mut time_first_request = feedback.is_some();
             loop {
                 let bytes = if let Some(chunk) = buffered.next() {
                     buffer[..chunk.len()].copy_from_slice(&chunk);
@@ -965,7 +1028,8 @@ async fn transfer(
                 client_read.apply_keystream(payload);
                 for mut packet in packets.push(payload) {
                     relay_write.apply_keystream(&mut packet);
-                    if android && packets.started_forwarding() {
+                    if time_first_request && packets.started_forwarding() {
+                        time_first_request = false;
                         send_request(write_binary(packet), &reply, first_reply_window).await
                     } else {
                         write_binary(packet).await
@@ -977,7 +1041,7 @@ async fn transfer(
         let downlink = async {
             let media_feedback = feedback.as_ref().filter(|feedback| feedback.key.media);
             let mut media_transfer = media::MediaTransfer::default();
-            let mut first_media_request = None;
+            let mut measuring = false;
             let mut input = if android {
                 vec![0; COPY_BUFFER_SIZE]
             } else {
@@ -988,7 +1052,7 @@ async fn transfer(
                     .next(&mut input)
                     .await
                     .map_err(TransferError::Upstream)?;
-                let received_at = android.then(Instant::now);
+                let received_at = feedback.as_ref().map(|_| Instant::now());
                 if probe_peer && let Some(received_at) = received_at {
                     inbound.send_replace(received_at);
                 }
@@ -999,8 +1063,9 @@ async fn transfer(
                         DownlinkData::Writable(data),
                         message_received > QUICK_ACK_BYTES,
                     ),
-                    Receive::Buffered(Message::Binary(data)) => (
-                        match data.try_into_mut() {
+                    Receive::Buffered(Message::Binary(data)) => {
+                        let substantive = data.len() > QUICK_ACK_BYTES;
+                        let data = match data.try_into_mut() {
                             Ok(data) => {
                                 owned = data;
                                 DownlinkData::Writable(&mut owned)
@@ -1009,9 +1074,9 @@ async fn transfer(
                                 shared = data;
                                 DownlinkData::Shared(&shared)
                             }
-                        },
-                        false,
-                    ),
+                        };
+                        (data, substantive)
+                    }
                     // Android handles control frames here. On desktop
                     // Tungstenite handles Ping internally.
                     Receive::Ping(data) => {
@@ -1043,14 +1108,18 @@ async fn transfer(
                     DownlinkData::Shared(bytes) => bytes.len(),
                 };
                 let first_reply = *reply.borrow();
-                if size != 0
+                if android
+                    && size != 0
                     && matches!(first_reply, FirstReply::WaitingForReply(deadline) if Instant::now() >= deadline)
                 {
                     return Err(TransferError::Upstream(io::ErrorKind::TimedOut.into()));
                 }
+                let mut first_response = None;
                 if let Some(feedback) = &feedback
                     && size != 0
                     && substantive_reply
+                    && first_reply != FirstReply::Confirmed
+                    && (android || matches!(first_reply, FirstReply::WaitingForReply(_)))
                     && reply.send_if_modified(|phase| {
                         if *phase == FirstReply::Confirmed {
                             false
@@ -1060,28 +1129,21 @@ async fn transfer(
                         }
                     })
                 {
-                    feedback
-                        .route
-                        .confirm(feedback.key, feedback.destination, feedback.generation);
+                    if android {
+                        feedback.route.confirm(
+                            feedback.key,
+                            feedback.destination,
+                            feedback.generation,
+                        );
+                    }
                     if media_feedback.is_some()
                         && let FirstReply::WaitingForReply(deadline) = first_reply
                     {
-                        first_media_request = Some(deadline - first_reply_window);
+                        first_response = received_at
+                            .and_then(|at| at.checked_duration_since(deadline - first_reply_window))
+                            .filter(|elapsed| *elapsed < first_reply_window);
                     }
                 }
-                // A short binary message may only acknowledge MTProto transport.
-                // Count progress across fragments of one message while forwarding all bytes.
-                let mut first_response = if size != 0 && substantive_reply {
-                    first_media_request
-                        .take()
-                        .zip(received_at)
-                        .and_then(|(sent_at, received_at)| {
-                            received_at.checked_duration_since(sent_at)
-                        })
-                        .filter(|elapsed| *elapsed < first_reply_window)
-                } else {
-                    None
-                };
                 // Shared desktop frames retain their original bytes. Allocate
                 // scratch only for this message and reuse it across its writes.
                 let mut scratch = Vec::new();
@@ -1106,12 +1168,17 @@ async fn transfer(
                     if let Some(feedback) = media_feedback {
                         let delivered_at = Instant::now();
                         if let Some(elapsed) = first_response.take() {
+                            measuring = true;
                             feedback.observe_media(
                                 media::Observation::FirstResponse(elapsed),
                                 delivered_at,
                             );
                         }
-                        if let Some(sample) = media_transfer.delivered(payload.len(), delivered_at)
+                        // Quick acknowledgements and unsolicited frames do not
+                        // start the goodput window for a later media response.
+                        if measuring
+                            && let Some(sample) =
+                                media_transfer.delivered(payload.len(), delivered_at)
                         {
                             feedback.observe_media(sample, delivered_at);
                         }
@@ -1145,7 +1212,8 @@ async fn transfer(
         Err(TransferError::Client(error)) => (Err(error), false),
         Err(TransferError::Upstream(error)) => (Err(error), true),
     };
-    if let Some(feedback) = feedback
+    if android
+        && let Some(feedback) = feedback
         && upstream_ended
         && *reply.borrow() != FirstReply::Confirmed
     {
@@ -1158,7 +1226,9 @@ async fn transfer(
         stats.record_upstream_failure();
     }
     if let Some(mut socket) = socket {
-        let _ = timeout(CLOSE_TIMEOUT, socket.close(None)).await;
+        // A peer Close already queued its acknowledgement in Tungstenite.
+        // Drive that handshake instead of trying to send a second Close.
+        let _ = timeout(CLOSE_TIMEOUT, SinkExt::close(&mut socket)).await;
     }
     result
 }
@@ -1428,7 +1498,7 @@ mod tests {
             let transport = WebSocketRoute::with_roots(roots);
             let init = [0x5a; INIT_LEN];
             let session = transport
-                .open(None, &[destination], &init)
+                .open(WebSocketMode::Desktop, &[destination], &init)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1448,7 +1518,7 @@ mod tests {
             let transport = WebSocketRoute::with_roots(roots);
             assert!(
                 transport
-                    .open(None, &[destination], &[0x5a; INIT_LEN])
+                    .open(WebSocketMode::Desktop, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -1467,7 +1537,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(None, &[destination], &[0x5a; INIT_LEN])
+                    .open(WebSocketMode::Desktop, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -1487,7 +1557,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(None, &[destination], &[0x5a; INIT_LEN])
+                    .open(WebSocketMode::Desktop, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_some()
@@ -1501,7 +1571,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(None, &[destination], &[0x5a; INIT_LEN])
+                    .open(WebSocketMode::Desktop, &[destination], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_none()
@@ -1542,7 +1612,7 @@ mod tests {
             let route = WebSocketRoute::with_roots(roots);
             assert!(
                 route
-                    .open(None, &[slow, ready], &[0x5a; INIT_LEN])
+                    .open(WebSocketMode::Desktop, &[slow, ready], &[0x5a; INIT_LEN])
                     .await
                     .unwrap()
                     .is_some()
@@ -1577,7 +1647,7 @@ mod tests {
             let _retained = dialer.dial_slots.acquire_many(7).await.unwrap();
             let (outcome, ()) = tokio::join!(
                 dialer.race(
-                    None,
+                    WebSocketMode::Desktop,
                     &routes,
                     Instant::now() + Duration::from_millis(650),
                     dialer.generation(),
@@ -1592,7 +1662,10 @@ mod tests {
                 }
             );
             assert!(outcome.is_none());
-            assert_eq!(dialer.candidates(None, &routes), vec![&routes[1]]);
+            assert_eq!(
+                dialer.candidates(WebSocketMode::Desktop, &routes),
+                vec![&routes[1]]
+            );
         })
         .await
         .unwrap();
@@ -1631,7 +1704,7 @@ mod tests {
         let live = &live;
         let result = timeout(
             SETUP_TIMEOUT,
-            connect_resolved(&addresses, &slots, |addr| async move {
+            connect_resolved(&addresses, &slots, None, |addr| async move {
                 let _guard = live.try_acquire().expect("at most two active connects");
                 if addr == last {
                     return Ok(addr);
@@ -1667,7 +1740,7 @@ mod tests {
             let live = Semaphore::new(2);
             let result = timeout(
                 ADDRESS_HEDGE * 2,
-                connect_resolved(&addresses, &slots, |_| async {
+                connect_resolved(&addresses, &slots, None, |_| async {
                     let _guard = live.try_acquire().unwrap();
                     let _socket = SocketGuard(&slots, &released_early);
                     started.fetch_add(1, Ordering::Relaxed);
@@ -1684,12 +1757,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn media_dns_hedge_requires_both_quotas_and_releases_them_on_cancel() {
+        let addresses = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        for (global, media, expected) in [(1, 0, 1), (0, 1, 1), (1, 1, 2)] {
+            let slots = Semaphore::new(global);
+            let media_slots = Semaphore::new(media);
+            let started = AtomicUsize::new(0);
+            let result = timeout(
+                ADDRESS_HEDGE * 2,
+                connect_resolved(&addresses, &slots, Some(&media_slots), |_| async {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    pending::<io::Result<()>>().await
+                }),
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(started.load(Ordering::Relaxed), expected);
+            assert_eq!(slots.available_permits(), global);
+            assert_eq!(media_slots.available_permits(), media);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dns_saturated_pool_advances_without_waiting_for_a_second_permit() {
         let slots = Semaphore::new(8);
         let addresses = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         let dials = (0..8).map(|_| async {
             let _slot = slots.acquire().await.unwrap();
-            connect_resolved(&addresses, &slots, |addr| async move {
+            connect_resolved(&addresses, &slots, None, |addr| async move {
                 if addr.port() == 1 {
                     pending::<()>().await;
                 }
@@ -1712,7 +1807,7 @@ mod tests {
         let addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
         let slots = Semaphore::new(1);
         let before = Instant::now();
-        let result = connect_resolved(&addresses, &slots, |addr| async move {
+        let result = connect_resolved(&addresses, &slots, None, |addr| async move {
             match addr.port() {
                 1 => Err(io::ErrorKind::ConnectionRefused.into()),
                 2 => Ok(addr),

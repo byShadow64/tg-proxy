@@ -128,7 +128,11 @@ mod control {
                            "invalid_handshakes":stats.invalid_handshakes,
                            "upstream_failures":stats.upstream_failures,
                            "bytes_up":stats.bytes_up,"bytes_down":stats.bytes_down,
-                           "tcp_connections":stats.tcp_connections})
+                           "tcp_connections":stats.tcp_connections,
+                           "websocket_connections":stats.websocket_connections,
+                           "relay_connections":stats.relay_connections,
+                           "worker_connections":stats.worker_connections,
+                           "helper_connections":stats.helper_connections})
                 }
             };
             emit(output, answer).map_err(|_| "output_failed")?;

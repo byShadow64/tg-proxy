@@ -99,6 +99,45 @@ class NetworkRecoveryTest {
         }
     }
 
+    @Test fun onlyDeliveredPayloadCountsForEachTrafficClassAndCurrentNetwork() {
+        val port = freePort()
+        val secret = "53".repeat(16)
+        val length = AtomicInteger(4)
+        val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { _, io ->
+            object : BinaryTransport {
+                var delivered = false
+                override fun send(bytes: ByteArray) {}
+                override fun receive() = if (delivered) null else ByteArray(length.get()).also { delivered = true }
+                override fun close() { io.close() }
+            }
+        }
+        ProxyEngine(EngineConfig(port, secret), connector).use { engine ->
+            engine.start()
+            fun exchange(dc: Int) {
+                Socket("127.0.0.1", port).use { client ->
+                    client.soTimeout = 2_000
+                    client.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, dc))
+                    assertEquals(length.get(), client.getInputStream().exactly(length.get()).size)
+                    await { engine.snapshot().activeConnections == 0 }
+                }
+            }
+            exchange(2)
+            assertEquals(4L, engine.snapshot().bytesDown)
+            assertEquals(RouteReplies(0, null, null), engine.snapshot().replies)
+            length.set(32)
+            exchange(2)
+            assertEquals(RouteReplies(32, RouteKind.DIRECT_WSS, null), engine.snapshot().replies)
+            exchange(-2)
+            engine.refreshRoutes()
+            assertEquals(RouteReplies(64, RouteKind.DIRECT_WSS, RouteKind.DIRECT_WSS), engine.snapshot().replies)
+            engine.networkChanged()
+            assertEquals(RouteReplies(0, null, null), engine.snapshot().replies)
+            assertEquals(68L, engine.snapshot().bytesDown)
+            exchange(-2)
+            assertEquals(RouteReplies(32, null, RouteKind.DIRECT_WSS), engine.snapshot().replies)
+        }
+    }
+
     @Test fun changedNetworkClosesStalledSessionsButKeepsListenerPortSecretAndLifecycle() {
         val port = freePort()
         val secret = "53".repeat(16)

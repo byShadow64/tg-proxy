@@ -29,7 +29,7 @@
     <string name="event_unavailable">Маршрут недоступен. Проверьте сеть и параметры маршрута.</string>
     <string name="event_pin_mismatch">Сертификат Helper не совпал с отпечатком. Токен не передан.</string>
     <string name="event_helper_rejected">Helper отклонил подключение без указания причины.</string>
-    <string name="event_helper_busy">Helper временно занят. Нет свободных подключений.</string>
+    <string name="event_helper_busy">У Helper нет свободных подключений. Попробуйте позже.</string>
     <string name="event_helper_lease_expired">Срок действия допуска устройства к Helper истёк.</string>
     <string name="event_helper_route_rejected">Helper не поддерживает запрошенный маршрут Telegram.</string>
     <string name="event_helper_invalid_settings">Параметры подключения к Helper не прошли проверку.</string>

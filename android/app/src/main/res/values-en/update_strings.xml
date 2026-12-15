@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
   <string name="update_title">Updates</string>
+  <string name="update_stable">Switch to the stable channel</string>
+  <string name="update_channel_save_error">Could not save your selection. The update channel is unchanged.</string>
+  <string name="update_stable_hint">After installing a stable version, you’ll receive only stable updates. Your settings will be kept.</string>
   <string name="update_intro">We check for updates once when the app starts.</string>
   <string name="update_checking">Checking for updates…</string>
   <string name="update_current">Your version is up to date.</string>

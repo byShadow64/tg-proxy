@@ -92,7 +92,7 @@ if _NATIVE_MODE:
                 self.pump()
             self.app.update_idletasks()
 
-        def view(self, state, *, on_stop=_OMITTED):
+        def view(self, state, *, on_stop=_OMITTED, listener_ready=None):
             root = self.ctk.CTkToplevel(self.app)
             root.withdraw()
             restart = mock.Mock(side_effect=lambda: state.update(alive=True))
@@ -101,7 +101,7 @@ if _NATIVE_MODE:
             view = build_dashboard(
                 self.ctk, root, self.theme,
                 {"host": "127.0.0.1", "port": 1443, "helper_enabled": False},
-                running=lambda: state["alive"], on_telegram=telegram,
+                running=lambda: state["alive"], listener_ready=listener_ready, on_telegram=telegram,
                 on_settings=lambda: None, on_restart=restart,
                 on_close=closed, config_path="synthetic-config.json",
                 log_source=LiveLogHandler(), **options,
@@ -217,6 +217,40 @@ if _NATIVE_MODE:
             telegram.assert_not_called()
             self.until(lambda: view.stop_button.cget("state") == "normal")
             self.assertEqual(view.telegram_button.cget("text"), t("dashboard.connect_telegram"))
+
+        def test_live_worker_waits_for_listener_before_connecting_or_showing_replies(self):
+            from proxy.stats import stats
+
+            state = {"alive": True, "bound": False}
+            with mock.patch.object(stats, "last_response", None):
+                view, restart, telegram, _ = self.view(
+                    state, on_stop=mock.Mock(), listener_ready=lambda: state["bound"])
+                self.assertEqual(view.status.cget("text"), t("dashboard.listener_pending"))
+                self.assertEqual(view.connection_title.cget("text"), t("dashboard.listener_pending"))
+                self.assertEqual(view.stop_button.cget("state"), "normal")
+                self.assertEqual(view.telegram_button.cget("state"), "disabled")
+                view.telegram_button.invoke()
+                view.restart_button.invoke()
+                telegram.assert_not_called()
+                restart.assert_not_called()
+                state["bound"] = True
+                view.refresh()
+                self.assertEqual(view.connection_title.cget("text"), t("dashboard.ready"))
+                self.assertEqual(view.telegram_button.cget("state"), "normal")
+                stats.received(4, "Helper")
+                view.refresh()
+                self.assertEqual(view.connection_title.cget("text"), t("dashboard.ready"))
+                stats.received(48, "Helper")
+                view.refresh()
+                self.assertIn("Helper", view.connection_title.cget("text"))
+                state["bound"] = False
+                view.refresh()
+                self.assertEqual(view.connection_title.cget("text"), t("dashboard.listener_pending"))
+                state["alive"] = False
+                view.refresh()
+                self.assertEqual(view.connection_title.cget("text"), t("dashboard.offline"))
+                self.assertEqual(view.telegram_button.cget("state"), "normal")
+                self.assertEqual(view.stop_button.cget("state"), "disabled")
 
         def test_stopped_or_missing_stop_callback_keeps_stop_disabled(self):
             callback = mock.Mock()

@@ -25,13 +25,17 @@ async fn media_and_short_replies_keep_exact_bytes_and_counts_in_both_modes() {
     let media_key = DataCenter { media: true, ..KEY };
     let media_byte = |message: usize, offset: usize| (message + offset % 251) as u8;
 
-    for key in [None, Some(media_key)] {
+    for mode in [
+        WebSocketMode::Desktop,
+        WebSocketMode::DesktopMedia(media_key),
+        WebSocketMode::Android(media_key),
+    ] {
         timeout(Duration::from_secs(5), async {
             let (destination, roots, accepted) =
                 serve_test_socket(false, "kws2.web.telegram.org").await;
             let route = WebSocketRoute::with_roots(roots);
             let opened = route
-                .open(key, &[destination], &[0x5a; INIT_LEN])
+                .open(mode, &[destination], &[0x5a; INIT_LEN])
                 .await
                 .unwrap()
                 .unwrap();
@@ -44,7 +48,6 @@ async fn media_and_short_replies_keep_exact_bytes_and_counts_in_both_modes() {
             let stats = ProxyStats::default();
             let client_cipher = || Cipher::new(&[8; 32].into(), &[9; 16].into());
             let relay_stream = route.relay(
-                key,
                 opened,
                 &mut relay,
                 [cipher(), cipher(), cipher(), client_cipher()],
@@ -104,7 +107,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
         ];
         let route = WebSocketRoute::with_roots(roots);
         let opened = route
-            .open(Some(KEY), &[active], &[0x5a; INIT_LEN])
+            .open(WebSocketMode::Android(KEY), &[active], &[0x5a; INIT_LEN])
             .await
             .unwrap()
             .unwrap();
@@ -116,7 +119,6 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
         let (mut client, mut relay) = tokio::io::duplex(128);
         let stats = ProxyStats::default();
         let transfer = route.relay(
-            Some(KEY),
             opened,
             &mut relay,
             [cipher(), cipher(), cipher(), cipher()],
@@ -134,7 +136,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
                 .await
                 .unwrap();
             assert_eq!(
-                route.candidates(Some(KEY), &routes),
+                route.candidates(WebSocketMode::Android(KEY), &routes),
                 vec![&routes[0], &routes[1]]
             );
 
@@ -151,7 +153,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             client.read_exact(&mut ack).await.unwrap();
             assert_eq!(ack, [9; 4]);
             assert_eq!(
-                route.candidates(Some(KEY), &routes),
+                route.candidates(WebSocketMode::Android(KEY), &routes),
                 vec![&routes[0], &routes[1]]
             );
 
@@ -165,7 +167,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             upstream.get_mut().flush().await.unwrap();
             assert_eq!(client.read_u8().await.unwrap(), 42);
             assert_eq!(
-                route.candidates(Some(KEY), &routes),
+                route.candidates(WebSocketMode::Android(KEY), &routes),
                 vec![&routes[0], &routes[1]]
             );
             upstream.get_mut().write_all(&[43; 125]).await.unwrap();
@@ -174,7 +176,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             client.read_exact(&mut remainder).await.unwrap();
             assert_eq!(remainder, [43; 125]);
             assert_eq!(
-                route.candidates(Some(KEY), &routes),
+                route.candidates(WebSocketMode::Android(KEY), &routes),
                 vec![&routes[1], &routes[0]]
             );
             upstream.close(None).await.unwrap();
@@ -192,12 +194,17 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
 
 #[tokio::test]
 async fn stalled_media_client_releases_the_websocket_in_both_modes() {
-    for key in [None, Some(DataCenter { media: true, ..KEY })] {
+    let media = DataCenter { media: true, ..KEY };
+    for mode in [
+        WebSocketMode::Desktop,
+        WebSocketMode::DesktopMedia(media),
+        WebSocketMode::Android(media),
+    ] {
         let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
         let route = WebSocketRoute::with_roots(roots);
         let routes = [active];
         let opened = route
-            .open(key, &routes, &[0x5a; INIT_LEN])
+            .open(mode, &routes, &[0x5a; INIT_LEN])
             .await
             .unwrap()
             .unwrap();
@@ -209,7 +216,6 @@ async fn stalled_media_client_releases_the_websocket_in_both_modes() {
         let (mut client, mut relay) = tokio::io::duplex(1);
         let stats = ProxyStats::default();
         let transfer = route.relay(
-            key,
             opened,
             &mut relay,
             [cipher(), cipher(), cipher(), cipher()],
@@ -238,7 +244,7 @@ async fn stalled_media_client_releases_the_websocket_in_both_modes() {
         .unwrap_err();
         tokio::time::resume();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(route.candidates(key, &routes), vec![&routes[0]]);
+        assert_eq!(route.candidates(mode, &routes), vec![&routes[0]]);
         assert_eq!(stats.snapshot().upstream_failures, 0);
     }
 }
@@ -250,7 +256,7 @@ async fn client_eof_after_request_preserves_route_and_failure_counter() {
         let route = WebSocketRoute::with_roots(roots);
         let routes = [active];
         let opened = route
-            .open(Some(KEY), &routes, &[0x5a; INIT_LEN])
+            .open(WebSocketMode::Android(KEY), &routes, &[0x5a; INIT_LEN])
             .await
             .unwrap()
             .unwrap();
@@ -262,7 +268,6 @@ async fn client_eof_after_request_preserves_route_and_failure_counter() {
         let (mut client, mut relay) = tokio::io::duplex(128);
         let stats = ProxyStats::default();
         let transfer = route.relay(
-            Some(KEY),
             opened,
             &mut relay,
             [cipher(), cipher(), cipher(), cipher()],
@@ -277,7 +282,10 @@ async fn client_eof_after_request_preserves_route_and_failure_counter() {
         };
         let (result, ()) = tokio::join!(transfer, peer);
         result.unwrap();
-        assert_eq!(route.candidates(Some(KEY), &routes), vec![&routes[0]]);
+        assert_eq!(
+            route.candidates(WebSocketMode::Android(KEY), &routes),
+            vec![&routes[0]]
+        );
         assert_eq!(stats.snapshot().upstream_failures, 0);
     })
     .await
@@ -298,7 +306,7 @@ async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
         let route = WebSocketRoute::with_roots(roots);
         let routes = [active, fallback];
         let opened = route
-            .open(Some(KEY), &routes, &[0x5a; INIT_LEN])
+            .open(WebSocketMode::Android(KEY), &routes, &[0x5a; INIT_LEN])
             .await
             .unwrap()
             .unwrap();
@@ -310,7 +318,6 @@ async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
         let (mut client, mut relay) = tokio::io::duplex(128);
         let stats = ProxyStats::default();
         let transfer = route.relay(
-            Some(KEY),
             opened,
             &mut relay,
             [cipher(), cipher(), cipher(), cipher()],
@@ -325,7 +332,10 @@ async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
         };
         let (result, ()) = tokio::join!(transfer, peer);
         result.unwrap();
-        assert_eq!(route.candidates(Some(KEY), &routes), vec![&routes[1]]);
+        assert_eq!(
+            route.candidates(WebSocketMode::Android(KEY), &routes),
+            vec![&routes[1]]
+        );
         assert_eq!(stats.snapshot().upstream_failures, 1);
         assert!(
             timeout(Duration::from_millis(100), unused.accept())
@@ -339,85 +349,95 @@ async fn closed_upstream_cools_down_for_the_next_client_without_replaying() {
 
 #[tokio::test]
 async fn media_route_learns_from_a_forwarded_response_after_its_first_request() {
-    timeout(Duration::from_secs(5), async {
-        let key = DataCenter { media: true, ..KEY };
-        let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
-        let previously_measured = Destination::dns(
-            "kws2.example.org".into(),
-            "/apiws".into(),
-            WebSocketKind::Relay,
-        );
-        let route = WebSocketRoute::with_roots(roots);
-        let routes = [previously_measured, active.clone()];
-        RouteFeedback {
-            route: &route,
-            key,
-            destination: &routes[0],
-            generation: route.generation(),
-            first_reply_window: INITIAL_RESPONSE_BUDGET,
-        }
-        .observe_media(
-            media::Observation::FirstResponse(Duration::from_secs(2)),
-            Instant::now(),
-        );
-        let opened = route
-            .open(Some(key), &[active], &[0x5a; INIT_LEN])
-            .await
-            .unwrap()
-            .unwrap();
-        let mut upstream = accepted.await.unwrap().unwrap();
-        assert_eq!(
-            upstream.next().await.unwrap().unwrap().into_data(),
-            [0x5a; INIT_LEN].as_slice()
-        );
-        let (mut client, mut relay) = tokio::io::duplex(128);
-        let stats = ProxyStats::default();
-        let transfer = route.relay(
-            Some(key),
-            opened,
-            &mut relay,
-            [cipher(), cipher(), cipher(), cipher()],
-            Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
-            &stats,
-        );
-        let peer = async {
-            let request = encrypted_packet();
-            client.write_all(&request).await.unwrap();
-            assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            upstream
-                .send(Message::Binary(vec![4; 4].into()))
+    let key = DataCenter { media: true, ..KEY };
+    for mode in [
+        WebSocketMode::DesktopMedia(key),
+        WebSocketMode::Android(key),
+    ] {
+        timeout(Duration::from_secs(5), async {
+            let (active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+            let previously_measured = Destination::dns(
+                "kws2.example.org".into(),
+                "/apiws".into(),
+                WebSocketKind::Relay,
+            );
+            let route = WebSocketRoute::with_roots(roots);
+            let routes = [previously_measured, active.clone()];
+            RouteFeedback {
+                streaming: mode.streaming(),
+                route: &route,
+                key,
+                destination: &routes[0],
+                generation: route.generation(),
+                first_reply_window: INITIAL_RESPONSE_BUDGET,
+            }
+            .observe_media(
+                media::Observation::FirstResponse(Duration::from_secs(2)),
+                Instant::now(),
+            );
+            let opened = route
+                .open(mode, &[active], &[0x5a; INIT_LEN])
                 .await
+                .unwrap()
                 .unwrap();
-            let mut short = [0; 4];
-            client.read_exact(&mut short).await.unwrap();
-            assert_eq!(short, [4; 4]);
+            let mut upstream = accepted.await.unwrap().unwrap();
             assert_eq!(
-                route.candidates(Some(key), &routes),
+                upstream.next().await.unwrap().unwrap().into_data(),
+                [0x5a; INIT_LEN].as_slice()
+            );
+            let (mut client, mut relay) = tokio::io::duplex(128);
+            let stats = ProxyStats::default();
+            let transfer = route.relay(
+                opened,
+                &mut relay,
+                [cipher(), cipher(), cipher(), cipher()],
+                Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+                &stats,
+            );
+            let peer = async {
+                let request = encrypted_packet();
+                client.write_all(&request).await.unwrap();
+                assert_eq!(upstream.next().await.unwrap().unwrap().into_data(), request);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                upstream
+                    .send(Message::Binary(vec![4; 4].into()))
+                    .await
+                    .unwrap();
+                let mut short = [0; 4];
+                client.read_exact(&mut short).await.unwrap();
+                assert_eq!(short, [4; 4]);
+                assert_eq!(
+                    route.candidates(mode, &routes),
+                    vec![&routes[0], &routes[1]]
+                );
+
+                upstream
+                    .send(Message::Binary(vec![5; 64].into()))
+                    .await
+                    .unwrap();
+                let mut body = [0; 64];
+                client.read_exact(&mut body).await.unwrap();
+                assert_eq!(body, [5; 64]);
+                upstream.close(None).await.unwrap();
+                assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
+            };
+            let (result, ()) = tokio::join!(transfer, peer);
+            result.unwrap();
+            assert_eq!(
+                route.candidates(mode, &routes),
+                vec![&routes[1], &routes[0]]
+            );
+            assert_eq!(stats.snapshot().bytes_up, 8);
+            assert_eq!(stats.snapshot().bytes_down, 68);
+            route.network_changed();
+            assert_eq!(
+                route.candidates(mode, &routes),
                 vec![&routes[0], &routes[1]]
             );
-
-            upstream
-                .send(Message::Binary(vec![5; 64].into()))
-                .await
-                .unwrap();
-            let mut body = [0; 64];
-            client.read_exact(&mut body).await.unwrap();
-            assert_eq!(body, [5; 64]);
-            upstream.close(None).await.unwrap();
-            assert!(matches!(upstream.next().await, Some(Ok(Message::Close(_)))));
-        };
-        let (result, ()) = tokio::join!(transfer, peer);
-        result.unwrap();
-        assert_eq!(
-            route.candidates(Some(key), &routes),
-            vec![&routes[1], &routes[0]]
-        );
-        assert_eq!(stats.snapshot().bytes_up, 8);
-        assert_eq!(stats.snapshot().bytes_down, 68);
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -548,14 +568,19 @@ async fn first_reply_starts_on_payload_and_confirmation_cancels_the_timeout() {
 }
 
 #[tokio::test]
-async fn direct_uses_tcp_keepalive_and_only_relays_send_idle_pings() {
-    for kind in [WebSocketKind::Direct, WebSocketKind::Relay] {
+async fn direct_uses_tcp_keepalive_and_only_android_relays_send_idle_pings() {
+    let media = DataCenter { media: true, ..KEY };
+    for (mode, kind) in [
+        (WebSocketMode::Android(KEY), WebSocketKind::Direct),
+        (WebSocketMode::Android(KEY), WebSocketKind::Relay),
+        (WebSocketMode::DesktopMedia(media), WebSocketKind::Relay),
+    ] {
         let (mut destination, roots, accepted) =
             serve_test_socket(false, "kws2.web.telegram.org").await;
         destination.kind = kind;
         let route = WebSocketRoute::with_roots(roots);
         let opened = route
-            .open(Some(KEY), &[destination], &[0x5a; INIT_LEN])
+            .open(mode, &[destination], &[0x5a; INIT_LEN])
             .await
             .unwrap()
             .unwrap();
@@ -571,7 +596,6 @@ async fn direct_uses_tcp_keepalive_and_only_relays_send_idle_pings() {
         let (mut client, mut relay) = tokio::io::duplex(128);
         let stats = ProxyStats::default();
         let transfer = route.relay(
-            Some(KEY),
             opened,
             &mut relay,
             [cipher(), cipher(), cipher(), cipher()],
@@ -579,6 +603,18 @@ async fn direct_uses_tcp_keepalive_and_only_relays_send_idle_pings() {
             &stats,
         );
         tokio::pin!(transfer);
+        if !mode.streaming() {
+            // Passive desktop measurements do not impose the Android
+            // initial-response deadline on a slow working session.
+            let request = encrypted_packet();
+            client.write_all(&request).await.unwrap();
+            tokio::select! {
+                result = &mut transfer => panic!("relay ended before request: {result:?}"),
+                message = timeout(Duration::from_secs(3), upstream.next()) => {
+                    assert_eq!(message.unwrap().unwrap().unwrap().into_data(), request);
+                }
+            }
+        }
         tokio::time::pause();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(transfer.as_mut().poll(&mut cx).is_pending());
@@ -587,7 +623,7 @@ async fn direct_uses_tcp_keepalive_and_only_relays_send_idle_pings() {
         tokio::time::resume();
         timeout(Duration::from_secs(5), async {
             let peer = async {
-                if kind == WebSocketKind::Relay {
+                if mode.streaming() && kind == WebSocketKind::Relay {
                     assert!(matches!(upstream.next().await, Some(Ok(Message::Ping(_)))));
                 }
                 upstream.send(Message::Ping(vec![7].into())).await.unwrap();
@@ -657,21 +693,24 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
     let generation = planner.generation();
     planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
-        planner.candidates(Some(KEY), &routes),
+        planner.candidates(WebSocketMode::Android(KEY), &routes),
         vec![&routes[1], &routes[0]]
     );
     for key in [media, other] {
         assert_eq!(
-            planner.candidates(Some(key), &routes),
+            planner.candidates(WebSocketMode::Android(key), &routes),
             vec![&routes[0], &routes[1]]
         );
     }
 
     planner.cool_down(Some(KEY), &routes[1], generation, false);
-    assert_eq!(planner.candidates(Some(KEY), &routes), vec![&routes[0]]);
+    assert_eq!(
+        planner.candidates(WebSocketMode::Android(KEY), &routes),
+        vec![&routes[0]]
+    );
     advance(COOLDOWN).await;
     assert_eq!(
-        planner.candidates(Some(KEY), &routes),
+        planner.candidates(WebSocketMode::Android(KEY), &routes),
         vec![&routes[0], &routes[1]]
     );
     planner.confirm(KEY, &routes[1], generation);
@@ -681,7 +720,7 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
     planner.cool_down(Some(KEY), &routes[0], generation, false);
     planner.confirm(KEY, &routes[1], generation);
     assert_eq!(
-        planner.candidates(Some(KEY), &routes),
+        planner.candidates(WebSocketMode::Android(KEY), &routes),
         vec![&routes[0], &routes[1]]
     );
 }
@@ -698,7 +737,7 @@ async fn queued_relay_rechecks_host_limit_without_extending_it() {
     );
     relay.kind = WebSocketKind::Relay;
     let routes = [relay];
-    let media = Some(DataCenter { media: true, ..KEY });
+    let media = WebSocketMode::Android(DataCenter { media: true, ..KEY });
     let held = route.dial_slots.acquire_many(8).await.unwrap();
     let race = route.race(
         media,
@@ -723,6 +762,63 @@ async fn queued_relay_rechecks_host_limit_without_extending_it() {
 }
 
 #[tokio::test]
+async fn stalled_media_dials_leave_a_chat_slot_and_cancellation_returns_capacity() {
+    let media = DataCenter { media: true, ..KEY };
+    for (chat_mode, media_mode) in [
+        (WebSocketMode::Desktop, WebSocketMode::DesktopMedia(media)),
+        (WebSocketMode::Android(KEY), WebSocketMode::Android(media)),
+    ] {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Destination::fixed(
+            "kws2.web.telegram.org",
+            "/apiws",
+            stalled.local_addr().unwrap(),
+            None,
+        );
+        let (ready, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let route = WebSocketRoute::with_roots(roots);
+        let connecting: Vec<_> = (0..MAX_DIALS)
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let mut backlog =
+            Box::pin(futures_util::future::join_all(connecting.iter().map(
+                |started| route.attempt(&target, Arc::clone(started), media_mode),
+            )));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(backlog.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            connecting
+                .iter()
+                .filter(|started| started.load(Ordering::Relaxed))
+                .count(),
+            MAX_DIALS - 1
+        );
+        assert_eq!(route.media_slots.available_permits(), 0);
+        assert_eq!(route.dial_slots.available_permits(), 1);
+        // A real authenticated chat setup must finish while all media dials
+        // are still pending. No existing session has to be interrupted.
+        timeout(Duration::from_secs(3), async {
+            let _chat = route
+                .open(chat_mode, &[ready], &[0x5a; INIT_LEN])
+                .await
+                .unwrap()
+                .unwrap();
+            let mut upstream = accepted.await.unwrap().unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap().into_data(),
+                [0x5a; INIT_LEN].as_slice()
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(route.dial_slots.available_permits(), 1);
+        drop(backlog);
+        assert_eq!(route.dial_slots.available_permits(), MAX_DIALS);
+        assert_eq!(route.media_slots.available_permits(), MAX_DIALS - 1);
+    }
+}
+
+#[tokio::test]
 async fn same_network_refresh_invalidates_dns_but_keeps_host_limit() {
     let route = WebSocketRoute::telegram();
     let host = "kws2.example.org";
@@ -736,7 +832,11 @@ async fn same_network_refresh_invalidates_dns_but_keeps_host_limit() {
         .unwrap();
     route.cool_down(Some(KEY), &relay, route.generation(), true);
     route.reset();
-    assert!(route.candidates(Some(KEY), &[relay]).is_empty());
+    assert!(
+        route
+            .candidates(WebSocketMode::Android(KEY), &[relay])
+            .is_empty()
+    );
     let current = route
         .resolver
         .resolve(host, move |_| Ok(vec![new]))
@@ -776,10 +876,13 @@ async fn relay_rate_limit_is_shared_by_hostname_and_expires() {
     planner.cool_down(Some(KEY), &routes[0], generation, limited);
     // An older successful session must not clear the host's HTTP limit.
     planner.confirm(media, &routes[0], generation);
-    assert_eq!(planner.candidates(Some(media), &routes), vec![&routes[1]]);
+    assert_eq!(
+        planner.candidates(WebSocketMode::Android(media), &routes),
+        vec![&routes[1]]
+    );
     advance(COOLDOWN).await;
     assert_eq!(
-        planner.candidates(Some(media), &routes),
+        planner.candidates(WebSocketMode::Android(media), &routes),
         vec![&routes[0], &routes[1]]
     );
 
@@ -787,7 +890,7 @@ async fn relay_rate_limit_is_shared_by_hostname_and_expires() {
     planner.network_changed();
     planner.cool_down(Some(KEY), &routes[0], generation, true);
     assert_eq!(
-        planner.candidates(Some(media), &routes),
+        planner.candidates(WebSocketMode::Android(media), &routes),
         vec![&routes[0], &routes[1]]
     );
 }
@@ -814,6 +917,7 @@ async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
     let key = DataCenter { media: true, ..KEY };
     let route = WebSocketRoute::telegram();
     let feedback = RouteFeedback {
+        streaming: true,
         route: &route,
         key,
         destination: &routes[1],
@@ -829,7 +933,7 @@ async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
 
     measure();
     assert_eq!(
-        route.candidates(Some(key), &routes),
+        route.candidates(WebSocketMode::Android(key), &routes),
         vec![&routes[1], &routes[0]]
     );
     for other in [
@@ -838,28 +942,35 @@ async fn media_feedback_respects_group_scope_cooldown_and_network_generation() {
         DataCenter { test: true, ..key },
     ] {
         assert_eq!(
-            route.candidates(Some(other), &routes),
+            route.candidates(WebSocketMode::Android(other), &routes),
             vec![&routes[0], &routes[1]]
         );
     }
-    assert_eq!(route.candidates(Some(key), &worker), vec![&worker[0]]);
+    assert_eq!(
+        route.candidates(WebSocketMode::Android(key), &worker),
+        vec![&worker[0]]
+    );
 
     route.cool_down(Some(key), &routes[1], feedback.generation, false);
-    assert_eq!(route.candidates(Some(key), &routes), vec![&routes[0]]);
+    measure(); // A transfer from before this cooldown cannot repopulate its samples.
+    assert_eq!(
+        route.candidates(WebSocketMode::Android(key), &routes),
+        vec![&routes[0]]
+    );
     advance(COOLDOWN).await;
     assert_eq!(
-        route.candidates(Some(key), &routes),
+        route.candidates(WebSocketMode::Android(key), &routes),
         vec![&routes[0], &routes[1]]
     );
     measure();
     assert_eq!(
-        route.candidates(Some(key), &routes),
+        route.candidates(WebSocketMode::Android(key), &routes),
         vec![&routes[1], &routes[0]]
     );
     route.network_changed();
     measure();
     assert_eq!(
-        route.candidates(Some(key), &routes),
+        route.candidates(WebSocketMode::Android(key), &routes),
         vec![&routes[0], &routes[1]]
     );
 }

@@ -20,6 +20,14 @@ class Upgrade021InstrumentedTest {
     private data class Baseline(val id: String, val code: Long, val name: String, val nextName: String, val sha256: String)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("upgradeStablePhase") -> Baseline(
+            "upgradeStable", 41L, "0.1.39-dev", "1.0.0",
+            requireNotNull(args.getString("expectedDevApkSha256")).also { require(it.matches(Regex("[0-9a-f]{64}"))) },
+        )
+        args.containsKey("upgrade039Phase") -> Baseline(
+            "upgrade039", 40L, "0.1.38-dev", "0.1.39-dev",
+            "707f799804eeeeaa3bb5cfc83543214221b557c378e03d0c6d8566f9181cf565",
+        )
         args.containsKey("upgrade032Phase") -> Baseline(
             "upgrade032", 23L, "0.1.21-dev", "0.1.22-dev",
             "04d4567b34a60000d6a753f551251b699c72a6e3a560dbead5ab45a6d7b9bd26",
@@ -120,6 +128,7 @@ class Upgrade021InstrumentedTest {
             Thread.sleep(500)
             assertNotNull("UPGRADE_PROFILE_REQUIRED", SecureSettingsStore(context).load())
             val baseline = snapshot(context).put("originalApkSha256", release.sha256)
+                .put("devFloor", updates.getLong("highest_code", 0))
             File(context.filesDir, "$testId-baseline.json").writeText(baseline.toString())
             emit("$testId-baseline", baseline)
         }
@@ -138,6 +147,15 @@ class Upgrade021InstrumentedTest {
         assertEquals("UPGRADE_REQUIRES_ORIGINAL_BASELINE", release.sha256, baseline.getString("originalApkSha256"))
         assertFalse("UPGRADE_AUTO_CHECK_MUST_STAY_DISABLED_DURING_TESTS", context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE).getBoolean("automatic", true))
         ActivityScenario.launch(MainActivity::class.java).use {
+            if (testId == "upgradeStable" || testId == "upgrade039") {
+                val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+                while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
+                assertTrue(UpdateManager.isInitializedReady)
+                assertEquals(testId == "upgradeStable", UpdateManager.state.value.stableChannel)
+                val updates = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
+                assertEquals(testId == "upgradeStable", updates.getBoolean("stable_channel", false))
+                assertEquals(baseline.optLong("devFloor", 0), updates.getLong("highest_code", 0))
+            }
             val now = snapshot(context)
             for (field in listOf("ciphertextSha256", "settingsSha256", "secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
                 assertEquals("UPGRADE_CHANGED_$field", baseline.get(field), now.get(field))

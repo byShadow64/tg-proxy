@@ -2,4 +2,25 @@
 <resources>
     <string name="connection_offline_body">Нет подключения к сети. Включите Wi-Fi или мобильный интернет. Прокси можно оставить запущенным.</string>
     <string name="connection_reconnect">Переподключить</string>
+    <string name="connection_waiting">Ожидание Telegram</string>
+    <string name="connection_awaiting_reply">Ожидание ответа сервера</string>
+    <string name="connection_reply_now">Последний ответ · только что</string>
+    <string name="connection_reply_seconds">Последний ответ · %1$d с назад</string>
+    <string name="connection_reply_minutes">Последний ответ · %1$d мин назад</string>
+    <string name="connection_reply_hours">Последний ответ · %1$d ч назад</string>
+    <string name="connection_reply_days">Последний ответ · %1$d дн. назад</string>
+    <string name="connection_check_link">Не удалось распознать подключение. Если Telegram не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
+    <string name="connection_helper_retry">Helper занят. Повторяем подключение.</string>
+    <string name="connection_use_saved_helper">Подключить сохранённый Helper</string>
+    <string name="connection_helper_recovery_body">Прямой маршрут пока не ответил. Вы можете включить Helper и перезапустить прокси. Ссылка Telegram останется прежней.</string>
+    <string name="connection_fallback_dns">Не удалось определить адрес сервера. Пробуем другой маршрут.</string>
+    <string name="connection_fallback_connect">Не удалось подключиться к серверу. Пробуем другой маршрут.</string>
+    <string name="connection_fallback_tls">Не удалось установить защищённое соединение. Пробуем другой маршрут.</string>
+    <string name="connection_fallback_wss">Сервер не подтвердил подключение WebSocket. Пробуем другой маршрут.</string>
+    <string name="connection_chats">Чаты</string>
+    <string name="connection_media">Медиа</string>
+    <string name="connection_last_routes">Маршруты последних ответов</string>
+    <string name="connection_route_direct">Напрямую через WSS</string>
+    <string name="connection_route_relay">Через ретранслятор WSS</string>
+    <string name="connection_route_helper">Через Helper</string>
 </resources>

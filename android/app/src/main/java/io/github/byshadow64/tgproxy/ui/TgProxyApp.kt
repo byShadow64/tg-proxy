@@ -110,6 +110,7 @@ import androidx.compose.ui.unit.sp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
+import io.github.byshadow64.tgproxy.core.RouteKind
 import io.github.byshadow64.tgproxy.ConnectionAvailability
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import io.github.byshadow64.tgproxy.ui.theme.LightGlass
@@ -266,7 +267,8 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
                     // Focused fields have to clear the rail even though the page draws behind it.
                     CompositionLocalProvider(LocalBringIntoViewSpec provides bringAboveRail) {
                         when (page) {
-                            0 -> Overview(state, actions, { selectTab(1) }, pagePadding)
+                            0 -> Overview(state, actions, { selectTab(1) }, pagePadding,
+                                editorUnchanged = draft == state.settings && helperIp == state.settings.helperHost)
                             1 -> Routes(
                                 state = state,
                                 draft = draft,
@@ -593,18 +595,21 @@ private fun AppHeader() {
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
-            Text(
-                stringResource(R.string.ui_dev_disclaimer),
-                modifier = Modifier.testTag("dev_disclaimer"),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (!BuildConfig.STABLE) {
+                Text(
+                    stringResource(R.string.ui_dev_disclaimer),
+                    modifier = Modifier.testTag("dev_disclaimer"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit, contentPadding: PaddingValues) {
+private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit,
+                     contentPadding: PaddingValues, editorUnchanged: Boolean) {
     val running = state.status == ProxyStatus.RUNNING
     val waitingForSsh = state.sshSetup.phase in setOf(SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY)
     val busy = state.status == ProxyStatus.STARTING || state.status == ProxyStatus.STOPPING ||
@@ -664,6 +669,21 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
             }
         }
         state.statusMessage?.let { message -> item { Notice(message, state.status == ProxyStatus.ERROR) } }
+        val recovery = state.helperRecoveryId
+        if (recovery != null && running && !busy && !waitingForSsh && editorUnchanged &&
+            state.connection != ConnectionAvailability.OFFLINE && state.metrics.quality.lastReplyAgeSeconds == null &&
+            state.settings.helperRegistryManaged && !state.settings.helperEnabled) {
+            item(key = "saved_helper_recovery") {
+                AppCard {
+                    BodyText(stringResource(R.string.connection_helper_recovery_body))
+                    Spacer(Modifier.height(10.dp))
+                    GlassButton(onClick = { actions.onUseSavedHelper(recovery) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("use_saved_helper")) {
+                        Text(stringResource(R.string.connection_use_saved_helper))
+                    }
+                }
+            }
+        }
         item { TelegramConnectionCard(running, !busy && !waitingForSsh, actions) }
         item {
             Column(Modifier.testTag("session_metrics"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -757,6 +777,19 @@ private fun Modifier.routeArtwork(accent: Color): Modifier = drawWithCache {
 }
 
 @Composable
+private fun replyStatus(quality: ConnectionQuality): String {
+    val age = quality.lastReplyAgeSeconds ?: return stringResource(
+        if (quality.waitingForReply) R.string.connection_awaiting_reply else R.string.connection_waiting)
+    return when {
+        age < 5 -> stringResource(R.string.connection_reply_now)
+        age < 60 -> stringResource(R.string.connection_reply_seconds, age)
+        age < 3_600 -> stringResource(R.string.connection_reply_minutes, age / 60)
+        age < 86_400 -> stringResource(R.string.connection_reply_hours, age / 3_600)
+        else -> stringResource(R.string.connection_reply_days, age / 86_400)
+    }
+}
+
+@Composable
 private fun StatusHero(state: TgProxyUiState) {
     val colors = MaterialTheme.colorScheme
     val statusColor = when (state.status) {
@@ -782,8 +815,7 @@ private fun StatusHero(state: TgProxyUiState) {
                 },
             )
             .routeArtwork(if (state.status == ProxyStatus.ERROR) colors.error else colors.primary)
-            .padding(horizontal = 18.dp, vertical = 14.dp)
-            .semantics { liveRegion = LiveRegionMode.Polite },
+            .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
@@ -797,10 +829,15 @@ private fun StatusHero(state: TgProxyUiState) {
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.4).sp,
                 color = colors.onSurface,
-                modifier = Modifier.semantics { heading() },
+                modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
             )
         }
         Text(stringResource(titles.second), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        if (state.status == ProxyStatus.RUNNING && state.connection != ConnectionAvailability.OFFLINE) {
+            // Keep the changing elapsed time outside the live region used for service transitions.
+            Text(replyStatus(state.metrics.quality), style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium, color = colors.onSurface, modifier = Modifier.testTag("telegram_reply"))
+        }
         val port = if (state.status == ProxyStatus.RUNNING) state.runningPort?.toString() else state.settings.localPort
         if (port != null) Text(
             stringResource(R.string.ui_endpoint, port),
@@ -1039,6 +1076,13 @@ private fun SettingsField(
     )
 }
 
+@Composable
+private fun replyRoute(route: RouteKind) = stringResource(when (route) {
+    RouteKind.DIRECT_WSS -> R.string.connection_route_direct
+    RouteKind.RELAY_WSS -> R.string.connection_route_relay
+    RouteKind.HELPER_TLS -> R.string.connection_route_helper
+})
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Journal(state: TgProxyUiState, actions: TgProxyActions, contentPadding: PaddingValues) {
@@ -1055,6 +1099,18 @@ private fun Journal(state: TgProxyUiState, actions: TgProxyActions, contentPaddi
     ) {
         item {
             ScreenTitle(stringResource(R.string.ui_journal_title), stringResource(R.string.ui_journal_subtitle))
+            val quality = state.metrics.quality
+            if (state.status == ProxyStatus.RUNNING && state.connection != ConnectionAvailability.OFFLINE &&
+                (quality.chatRoute != null || quality.mediaRoute != null)) {
+                Spacer(Modifier.height(12.dp))
+                Text(stringResource(R.string.connection_last_routes), style = MaterialTheme.typography.titleSmall)
+                quality.chatRoute?.let {
+                    BodyText(stringResource(R.string.connection_chats) + " · " + replyRoute(it), Modifier.testTag("chat_route"))
+                }
+                quality.mediaRoute?.let {
+                    BodyText(stringResource(R.string.connection_media) + " · " + replyRoute(it), Modifier.testTag("media_route"))
+                }
+            }
             Spacer(Modifier.height(14.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 labels.forEachIndexed { index, label ->

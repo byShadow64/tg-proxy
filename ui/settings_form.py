@@ -10,7 +10,8 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from proxy import __version__, coerce_domain_list
 from proxy.project import REPOSITORY_URL
 from proxy.balancer import balancer
-from utils.update_check import RELEASES_PAGE_URL, get_status, run_check
+from utils.update_check import RELEASES_PAGE_URL, get_status
+from ui.update_button import installer_message, start_manual_check
 from ui.glass import glass
 from ui.helper_form import HelperForm, validate_helper_values
 from ui.background_task import BackgroundTask
@@ -695,9 +696,9 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
             return
         check_button.configure(state="disabled")
         status_label.configure(text=t("updates.status_checking"))
-        check_task.start(
-            lambda: run_check(__version__), lambda _: refresh(),
-            lambda: check_button.configure(state="normal"),
+        start_manual_check(
+            check_task, refresh,
+            lambda: check_button.configure(state="disabled" if check_task.running else "normal"),
         )
 
     check_button = glass(ctk.CTkButton)(
@@ -726,8 +727,9 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         command=on_update_click,
     )
 
-    def refresh():
-        st = get_status()
+    def refresh(st=None):
+        if st is None:
+            st = get_status()
         if st.get("error"):
             status = t("updates.status_error")
         elif not st.get("checked"):
@@ -735,7 +737,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         elif st.get("github_result") == "no_public_release" and not st.get("latest"):
             status = t("dashboard.update_no_release")
         elif st.get("has_update") and st.get("latest"):
-            status = t("updates.status_available", latest=st["latest"], current=__version__)
+            status = installer_message(st) or t("updates.status_available", latest=st["latest"], current=__version__)
         elif st.get("ahead_of_release") and st.get("latest"):
             status = t("updates.status_ahead", current=__version__, latest=st["latest"])
         else:
@@ -746,7 +748,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         status_label.configure(text=status)
         rel_url = (st.get("html_url") or "").strip() or RELEASES_PAGE_URL
         release_button.configure(command=lambda: open_release_page(rel_url, parent=frame.winfo_toplevel()))
-        can_update = bool(st.get("has_update") and on_update_click is not None)
+        can_update = bool(st.get("has_update") and not installer_message(st) and on_update_click is not None)
         upd_btn_row.grid_columnconfigure(1, weight=int(can_update))
         release_button.grid_configure(padx=(0, 5) if can_update else 0)
         if can_update:

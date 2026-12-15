@@ -27,10 +27,19 @@ class AndroidUpdateManifest internal constructor(
     fun encoded(): ByteArray = envelope.copyOf()
 }
 
+enum class AndroidUpdateChannel(val id: String) {
+    DEV("dev"), STABLE("stable");
+
+    val directory get() = "/android-$id"
+    private val versionPattern = Regex("""[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}""" +
+        if (id == "dev") """-dev(?:\.[0-9]{1,3})?""" else "")
+
+    fun accepts(name: String) = versionPattern.matches(name)
+}
+
 /** A separate signature domain prevents a Windows release/approval from becoming an Android update. */
 object AndroidUpdateProtocol {
     const val PACKAGE_NAME = "io.github.byshadow64.tgproxy"
-    const val CHANNEL = "dev"
     const val KEY_ID = "tgproxy-2026-01"
     const val ORIGINAL_SIGNER_SHA256 = "266924f2558b9a81571376f37d21c59310028d810fd6f1e0b2c4e064a0fc71c0"
     const val MAX_METADATA_BYTES = 16 * 1024
@@ -39,11 +48,13 @@ object AndroidUpdateProtocol {
     private const val TRUSTED_KEY = "/JUuGMEQXZSPxtFaxPZO0W6js51c+ocOXq1WL9Qe1z8="
     private val fields = setOf("v", "package_name", "channel", "version_code", "version_name", "min_sdk", "apk_path", "size", "sha256", "signer_sha256", "notes_ru", "notes_en", "published_at")
 
-    fun verify(bytes: ByteArray, nowSeconds: Long = System.currentTimeMillis() / 1000): AndroidUpdateManifest =
-        verifyWithKey(bytes, nowSeconds, Base64.getDecoder().decode(TRUSTED_KEY))
+    fun verify(bytes: ByteArray, nowSeconds: Long = System.currentTimeMillis() / 1000,
+               channel: AndroidUpdateChannel = AndroidUpdateChannel.DEV): AndroidUpdateManifest =
+        verifyWithKey(bytes, nowSeconds, Base64.getDecoder().decode(TRUSTED_KEY), channel)
 
     /** Internal key injection belongs to tests; the shipped application has one compiled trust anchor. */
-    internal fun verifyWithKey(bytes: ByteArray, nowSeconds: Long, rawKey: ByteArray): AndroidUpdateManifest {
+    internal fun verifyWithKey(bytes: ByteArray, nowSeconds: Long, rawKey: ByteArray,
+                               channel: AndroidUpdateChannel = AndroidUpdateChannel.DEV): AndroidUpdateManifest {
         try {
             require(bytes.size in 1..MAX_METADATA_BYTES && nowSeconds > 0)
             val outer = RegistryJson.parse(bytes)
@@ -55,16 +66,16 @@ object AndroidUpdateProtocol {
             if (!verifySignature(rawKey, DOMAIN + payload, signature)) throw UpdateException(UpdateFailureCode.SIGNATURE)
             val data = RegistryJson.parse(payload)
             require(data.keys == fields && RegistryJson.canonical(data).contentEquals(payload))
-            require(data["v"] == 1L && data["package_name"] == PACKAGE_NAME && data["channel"] == CHANNEL)
+            require(data["v"] == 1L && data["package_name"] == PACKAGE_NAME && data["channel"] == channel.id)
             val version = number(data, "version_code", 1L..Int.MAX_VALUE.toLong())
             val name = string(data, "version_name", 40)
-            require(name.matches(Regex("[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}-dev(?:\\.[0-9]{1,3})?")))
+            require(channel.accepts(name))
             val minSdk = number(data, "min_sdk", 26L..100L).toInt()
             val size = number(data, "size", 1L..MAX_APK_BYTES)
             val hash = string(data, "sha256", 64).also { require(it.matches(Regex("[0-9a-f]{64}"))) }
             val signer = string(data, "signer_sha256", 64).also { require(it == ORIGINAL_SIGNER_SHA256) }
             val path = string(data, "apk_path", 140)
-            require(path == "/android-dev/releases/$version/$hash.apk")
+            require(path == "${channel.directory}/releases/$version/$hash.apk")
             val published = number(data, "published_at", 1L..Long.MAX_VALUE)
             require(published <= nowSeconds || published - nowSeconds <= 24 * 60 * 60)
             return AndroidUpdateManifest(version, name, minSdk, path, size, hash, signer,

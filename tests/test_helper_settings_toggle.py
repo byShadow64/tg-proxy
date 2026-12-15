@@ -77,8 +77,10 @@ if _NATIVE_MODE:
             self.theme = ctk_theme_for_platform()
             self.stack = ExitStack()
             self.addCleanup(self.stack.close)
-            self.network = []
-            for name in ("run_check", "run_cfproxy_multi_test", "run_cfproxy_auto_test",
+            self.network = [self.stack.enter_context(mock.patch(
+                "utils.update_check.run_check", side_effect=AssertionError("Real network is forbidden"),
+            ))]
+            for name in ("run_cfproxy_multi_test", "run_cfproxy_auto_test",
                          "run_cfworker_multi_test"):
                 self.network.append(self.stack.enter_context(mock.patch.object(
                     settings_form, name, side_effect=AssertionError("Real network is forbidden"),

@@ -1,5 +1,7 @@
 """Executable authorization is a publisher signature, including install-time refresh."""
 import hashlib
+import io
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -67,6 +69,16 @@ class WindowsAuthorizationTest(unittest.TestCase):
         self.assertEqual(actual["version"], self.asset["version"])
         self.assertEqual(actual["digest"], self.asset["digest"])
         self.assertEqual(download.call_count, 2)
+
+    def test_bad_executable_hash_is_not_hidden_by_a_mirror_download(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(update_check, "fetch_backup_release", return_value=self.release()) as fetch, \
+                patch.object(update_check, "_open_response", return_value=io.BytesIO(b"corrupt")) as response:
+            with self.assertRaises(update_check.DownloadIntegrityError):
+                update_check.download_release_asset(self.asset, Path(directory), require_signed=True)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+            fetch.assert_called_once()
+            response.assert_called_once()
 
     def test_pending_github_install_cannot_switch_to_other_version_or_hash(self):
         for changed in (self.release(version="1.15.6"), self.release(digest="sha256:" + "b" * 64)):

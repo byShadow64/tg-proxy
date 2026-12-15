@@ -111,8 +111,23 @@ class ProxyEngine internal constructor(
         port = if (run == null) 0 else config.port,
         activeConnections = active.get(), totalConnections = total.get(), bytesUp = up.get(), bytesDown = down.get(),
         directConnections = direct.get(), helperConnections = helper.get(),
-        relayConnections = relays.get(),
+        relayConnections = relays.get(), replies = run?.replies?.snapshot(),
     )
+
+    // Each admitted session keeps its own network's counters even during a late write.
+    // No listener callbacks, timers or extra allocations on the transfer path.
+    private class Replies {
+        private val bytes = AtomicLong()
+        @Volatile private var chat: RouteKind? = null
+        @Volatile private var media: RouteKind? = null
+
+        fun delivered(isMedia: Boolean, route: RouteKind, count: Int) {
+            if (isMedia) media = route else chat = route
+            bytes.addAndGet(count.toLong())
+        }
+
+        fun snapshot() = RouteReplies(bytes.get(), chat, media)
+    }
 
     private fun emit(code: EventCode, handshake: ClientHandshake? = null, route: RouteKind? = null, stage: EngineStage? = null, selected: DirectRoute? = null, handshakeFailure: HandshakeFailure? = null) {
         val strategy = selected?.let { RouteStrategy.valueOf(it.strategy.name) }
@@ -123,6 +138,7 @@ class ProxyEngine internal constructor(
     }
 
     private inner class Run(val server: ServerSocket, val secret: ByteArray) : AutoCloseable {
+        @Volatile var replies = Replies()
         val slots = Semaphore(config.maxConnections)
         val directRoutes = DirectRoutePlanner(onAttemptFailure = { failed, stage ->
             emit(EventCode.ROUTE_ATTEMPT_FAILED, stage = stage, selected = failed)
@@ -143,6 +159,7 @@ class ProxyEngine internal constructor(
             val obsolete = synchronized(this) {
                 if (closing) return
                 refreshRoutes(replaced = true)
+                replies = Replies()
                 sessions.toList()
             }
             // Sessions accepted after the snapshot use the new caches and stay alive.
@@ -193,15 +210,16 @@ class ProxyEngine internal constructor(
                 }
                 val io = SessionIo()
                 io.track(client)
-                synchronized(this) {
+                val networkReplies = synchronized(this) {
                     if (closing) { io.close(); slots.release(); return }
                     sessions.add(io); active.incrementAndGet()
                     if (watchdogTask == null) {
                         watchdogTask = watchdog.scheduleAtFixedRate(::checkSessions, 100, 100, TimeUnit.MILLISECONDS)
                     }
+                    replies
                 }
                 emit(EventCode.CONNECTION_OPENED)
-                try { workers.execute { session(client, io) } }
+                try { workers.execute { session(client, io, networkReplies) } }
                 catch (_: RejectedExecutionException) {
                     if (!closing) emit(EventCode.CONNECTION_LIMIT)
                     finish(io)
@@ -221,7 +239,7 @@ class ProxyEngine internal constructor(
             emit(EventCode.CONNECTION_CLOSED)
         }
 
-        private fun session(client: Socket, io: SessionIo) {
+        private fun session(client: Socket, io: SessionIo, networkReplies: Replies) {
             var transport: BinaryTransport? = null
             val replyGate = Any()
             var firstReplySeen = false
@@ -293,7 +311,9 @@ class ProxyEngine internal constructor(
                     finally { pending.clear(); splitter.close(); io.close() }
                 }
                 val connected = if (config.helper != null)
-                    HelperTransport.open(config.helper, helperConnectionProvider, domains(handshake).first(), io)
+                    HelperTransport.open(config.helper, helperConnectionProvider, domains(handshake).first(), io) {
+                        emit(EventCode.HELPER_BUSY_RETRY, handshake, RouteKind.HELPER_TLS, EngineStage.HELPER_AUTH)
+                    }
                 else connectorOverride?.invoke(handshake, io) ?: directRoutes.connect(handshake, io)
                 transport = connected
                 val route = synchronized(this) {
@@ -334,7 +354,8 @@ class ProxyEngine internal constructor(
                         }
                         break
                     }
-                    if (data.isNotEmpty() && connected.substantiveReply(data)) synchronized(replyGate) {
+                    val substantive = data.isNotEmpty() && connected.substantiveReply(data)
+                    if (substantive) synchronized(replyGate) {
                         if (!firstReplySeen) {
                             firstReplySeen = true; io.receivedFirstReply()
                             (connected as? RoutedTransport)?.confirmedResponse()
@@ -343,6 +364,7 @@ class ProxyEngine internal constructor(
                     val encrypted = crypto.clientEncrypt.update(crypto.telegramDecrypt.update(data))
                     io.operation("client-write", WRITE_TIMEOUT_MS) { output.write(encrypted); output.flush() }
                     down.addAndGet(data.size.toLong())
+                    if (substantive) networkReplies.delivered(handshake.media, route, data.size)
                 }
             } catch (failure: Exception) { reportFailure(failure, io) }
             finally {
