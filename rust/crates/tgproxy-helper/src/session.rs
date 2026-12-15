@@ -27,10 +27,13 @@ use crate::{
     frame::{CHUNK_LIMIT, DATA_FRAME_LIMIT, REGISTERED_FRAME_LIMIT, TOKEN_LIMIT, read_relay_data},
     pairing_server::PairingEndpoint,
     quota::{MIN_MESSAGE_COST, RegisteredConnection, quota_denied},
-    read_frame, write_frame,
+    read_frame,
+    registered::LeaseRejection,
+    write_frame,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const REJECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(120);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_FRAME_ALLOWANCE: usize = 3;
@@ -173,6 +176,22 @@ where
     })
 }
 
+async fn reject_auth<T: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut T,
+    reason: LeaseRejection,
+) -> io::Result<()> {
+    let reply = match reason {
+        LeaseRejection::Busy => b"BZ",
+        LeaseRejection::Expired => b"EX",
+        LeaseRejection::Denied => b"NO",
+    };
+    write_frame(stream, reply, HANDSHAKE_TIMEOUT).await?;
+    // Flush before waiting for a possible pipelined route. Closing the socket
+    // with an unread TLS record can otherwise reset the reply.
+    let _ = read_frame(stream, FramePhase::Route, REJECT_DRAIN_TIMEOUT).await;
+    Ok(())
+}
+
 async fn authenticate_and_relay<C, F, S, T>(
     stream: &mut T,
     token: &Arc<PrivateToken>,
@@ -199,15 +218,17 @@ where
         if let Some((access, fingerprint, port)) = registered
             && supplied.starts_with(b"TGL1.")
         {
-            *lease = access.admit(supplied, fingerprint, port).await;
-        }
-        if lease.is_none() {
-            return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
+            match access.admit(supplied, fingerprint, port).await {
+                Ok(connection) => *lease = Some(connection),
+                Err(reason) => return reject_auth(stream, reason).await,
+            }
+        } else {
+            return reject_auth(stream, LeaseRejection::Denied).await;
         }
     }
     let supplied = read_frame(stream, FramePhase::Route, HANDSHAKE_TIMEOUT).await?;
     let Some(route) = Route::parse(&supplied, HelperProtocol::TlsV2) else {
-        return write_frame(stream, b"NO", HANDSHAKE_TIMEOUT).await;
+        return write_frame(stream, b"RT", HANDSHAKE_TIMEOUT).await;
     };
     relay_to_upstream(stream, route, lease.as_ref(), true, admission, connect).await
 }

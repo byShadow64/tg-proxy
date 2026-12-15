@@ -313,8 +313,10 @@ fn verify_times(issued_at: u64, expires_at: u64, now: u64) -> Result<(), Registr
     if expires_at <= issued_at
         || expires_at - issued_at > MAX_LEASE_TTL
         || issued_at > now.saturating_add(MAX_CLOCK_AHEAD)
-        || expires_at <= now
     {
+        return Err(RegistryError::InvalidData);
+    }
+    if expires_at <= now {
         return Err(RegistryError::Expired);
     }
     Ok(())
@@ -388,7 +390,7 @@ mod tests {
         binding.device_id = None;
         assert_eq!(
             key.verify_lease(&fixture.lease, &binding, fixture.now - MAX_CLOCK_AHEAD - 1),
-            Err(RegistryError::Expired)
+            Err(RegistryError::InvalidData)
         );
         assert_eq!(
             key.verify_lease(&fixture.lease, &binding, fixture.now + MAX_LEASE_TTL),

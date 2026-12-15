@@ -11,7 +11,7 @@ use tokio_rustls::rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
 use zeroize::Zeroizing;
 
 use crate::{
-    LeaseBinding, RegisteredLimits, RegistryKey,
+    LeaseBinding, RegisteredLimits, RegistryError, RegistryKey,
     pairing_store::{require_private, validate_directories},
     quota::{RegisteredBudget, RegisteredConnection, quota_denied},
 };
@@ -20,6 +20,19 @@ const KEY_LIMIT: u64 = 1024;
 const ENVELOPE_LIMIT: u64 = 8192;
 const AUTH_WORKERS: usize = 32;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub(crate) enum LeaseRejection {
+    Denied,
+    Busy,
+    Expired,
+}
+
+impl From<io::Error> for LeaseRejection {
+    fn from(_: io::Error) -> Self {
+        Self::Denied
+    }
+}
 
 /// Signed lease authorization using the existing registry agent's file.
 /// The trusted signing key is read from the owner-provisioned PEM at startup.
@@ -53,14 +66,19 @@ impl RegisteredAccess {
         token: Zeroizing<Vec<u8>>,
         fingerprint: [u8; 32],
         port: u16,
-    ) -> Option<RegisteredConnection> {
-        let worker = Arc::clone(&self.workers).try_acquire_owned().ok()?;
+    ) -> Result<RegisteredConnection, LeaseRejection> {
+        let worker = Arc::clone(&self.workers)
+            .try_acquire_owned()
+            .map_err(|_| LeaseRejection::Denied)?;
         let access = Arc::clone(self);
         let task = tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            access.authorize(&token, fingerprint, port).ok()
+            access.authorize(&token, fingerprint, port)
         });
-        timeout(AUTH_TIMEOUT, task).await.ok()?.ok()?
+        timeout(AUTH_TIMEOUT, task)
+            .await
+            .map_err(|_| LeaseRejection::Denied)?
+            .map_err(|_| LeaseRejection::Denied)?
     }
 
     fn authorize(
@@ -68,7 +86,7 @@ impl RegisteredAccess {
         token: &[u8],
         fingerprint: [u8; 32],
         port: u16,
-    ) -> io::Result<RegisteredConnection> {
+    ) -> Result<RegisteredConnection, LeaseRejection> {
         let parent = self.config_path.parent().ok_or_else(quota_denied)?;
         require_private(&fs::symlink_metadata(parent)?, true)?;
         let file = protected_read(&self.config_path, ENVELOPE_LIMIT, |metadata| {
@@ -76,16 +94,16 @@ impl RegisteredAccess {
         })?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| quota_denied())?
+            .map_err(|_| LeaseRejection::Denied)?
             .as_secs();
         let config = self
             .key
             .verify_helper_config(&file, &fingerprint, port, now)
-            .map_err(|_| quota_denied())?;
+            .map_err(|_| LeaseRejection::Denied)?;
         if !config.enabled {
-            return Err(quota_denied());
+            return Err(LeaseRejection::Denied);
         }
-        let token = std::str::from_utf8(token).map_err(|_| quota_denied())?;
+        let token = std::str::from_utf8(token).map_err(|_| LeaseRejection::Denied)?;
         let binding = LeaseBinding {
             helper_id: config.helper_id,
             fingerprint,
@@ -94,7 +112,10 @@ impl RegisteredAccess {
         let claims = self
             .key
             .verify_lease(token, &binding, now)
-            .map_err(|_| quota_denied())?;
+            .map_err(|error| match error {
+                RegistryError::Expired => LeaseRejection::Expired,
+                _ => LeaseRejection::Denied,
+            })?;
         self.budget
             .acquire(claims.device_id, config.max_device_connections)
     }

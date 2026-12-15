@@ -7,7 +7,7 @@ use std::{
 
 use tokio::time::{Instant, sleep};
 
-use crate::frame::REGISTERED_FRAME_LIMIT;
+use crate::{frame::REGISTERED_FRAME_LIMIT, registered::LeaseRejection};
 
 const MAX_DEVICES: usize = 256;
 pub(crate) const MIN_MESSAGE_COST: usize = 4 * 1024;
@@ -65,8 +65,8 @@ impl RegisteredBudget {
         self: &Arc<Self>,
         device: [u8; 32],
         signed_per_device: u8,
-    ) -> io::Result<RegisteredConnection> {
-        let mut state = self.state.lock().map_err(|_| quota_denied())?;
+    ) -> Result<RegisteredConnection, LeaseRejection> {
+        let mut state = self.state.lock().map_err(|_| LeaseRejection::Denied)?;
         let now = Instant::now();
         state
             .devices
@@ -77,7 +77,7 @@ impl RegisteredBudget {
             || count >= per_device
             || !state.devices.contains_key(&device) && state.devices.len() >= MAX_DEVICES
         {
-            return Err(quota_denied());
+            return Err(LeaseRejection::Busy);
         }
         let entry = state.devices.entry(device).or_insert_with(|| DeviceBudget {
             active: 0,

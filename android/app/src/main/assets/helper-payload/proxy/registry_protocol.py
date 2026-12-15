@@ -39,6 +39,10 @@ class RegistryError(ValueError):
     """A fixed safe error code; never echo request bytes or credentials."""
 
 
+class ExpiredLease(RegistryError):
+    """A signed and correctly bound lease whose validity interval has ended."""
+
+
 def b64encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
@@ -179,11 +183,13 @@ def verify_envelope(envelope: dict, public_key, *, context: bytes = DESCRIPTOR_C
     return result
 
 
-def _times(iat, exp, now: float | None) -> None:
+def _times(iat, exp, now: float | None, *, expired_error=RegistryError) -> None:
     now = time.time() if now is None else now
     if (type(iat) is not int or type(exp) is not int or iat < 0 or not iat < exp <= iat + LEASE_TTL
-            or iat > now + 30 or exp <= now):
+            or iat > now + 30):
         raise RegistryError("expired")
+    if exp <= now:
+        raise expired_error("expired")
 
 
 def verify_descriptor(envelope: dict, public_key, expected_ip: str, *, now: float | None = None) -> dict:
@@ -236,7 +242,7 @@ def verify_lease(token: str, public_key, *, helper_id: str | None = None, finger
             or (fingerprint is not None and claims.fingerprint != fingerprint)
             or (device is not None and claims.device_id != device)):
         raise RegistryError("invalid_lease")
-    _times(iat, exp, now)
+    _times(iat, exp, now, expired_error=ExpiredLease)
     return claims
 
 

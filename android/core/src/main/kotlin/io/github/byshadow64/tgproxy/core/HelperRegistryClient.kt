@@ -152,6 +152,7 @@ class HelperRegistryClient(
     private val lock = ReentrantLock()
     private var registered = false
     private var cached: RegisteredHelperLease? = null
+    private var nextRecoveryNanos: Long? = null
     private val networkEpoch = AtomicLong()
     private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long) {
         fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 && when (code) {
@@ -169,9 +170,42 @@ class HelperRegistryClient(
 
     fun lease(input: String, forceRefresh: Boolean = false, cancelled: () -> Boolean = { false }): RegisteredHelperLease {
         val target = numericIp(input)
+        return withLeaseLock(cancelled) { leaseLocked(target, forceRefresh, cancelled) }
+    }
+
+    /**
+     * Only the rejected bearer can invalidate the cache. Concurrent sessions that used it
+     * share one renewal. A legacy NO may also mean quota or route, so only try it near expiry.
+     */
+    fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean): HelperSettings? {
+        val target = numericIp(used.host)
+        return withLeaseLock(cancelled) {
+            val current = cached?.takeIf { it.ip == target } ?: return@withLeaseLock null
+            val now = clockSeconds()
+            if (current.token != used.token) {
+                return@withLeaseLock current.takeIf { it.expiresAt - now >= 30 && now >= it.issuedAt - 30 }?.settings()
+            }
+            if (!expired && (now - current.issuedAt < 60 || current.expiresAt - now > 120)) return@withLeaseLock null
+            val nanos = monotonicNanos()
+            if (nextRecoveryNanos?.let { it - nanos > 0 } == true) return@withLeaseLock null
+            nextRecoveryNanos = nanos + TimeUnit.SECONDS.toNanos(60)
+            cached = null
+            // Never use forceRefresh here. A denial, Retry-After or service outage still applies.
+            leaseLocked(target, false, cancelled, used.token).settings()
+        }
+    }
+
+    private fun <T> withLeaseLock(cancelled: () -> Boolean, action: () -> T): T {
         try {
             while (!lock.tryLock(50, TimeUnit.MILLISECONDS)) checkCancelled(cancelled)
         } catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw RegistryException(RegistryFailureCode.CANCELLED) }
+        try {
+            checkCancelled(cancelled)
+            return action()
+        } finally { lock.unlock() }
+    }
+
+    private fun leaseLocked(target: String, forceRefresh: Boolean, cancelled: () -> Boolean, rejectedToken: String? = null): RegisteredHelperLease {
         val epoch = networkEpoch.get()
         var negativeHit = false
         try {
@@ -196,6 +230,7 @@ class HelperRegistryClient(
             }
             val result = verifyLease(response, target)
             checkCancelled(cancelled)
+            if (result.token == rejectedToken) throw RegistryException(RegistryFailureCode.REJECTED)
             cached = result
             negatives.remove(target); serviceNegative = null
             return result
@@ -206,7 +241,6 @@ class HelperRegistryClient(
         catch (_: Exception) {
             val failure = RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY); rememberFailure(target, failure, epoch); throw failure
         }
-        finally { lock.unlock() }
     }
 
     private fun rememberFailure(target: String, failure: RegistryException, epoch: Long) {

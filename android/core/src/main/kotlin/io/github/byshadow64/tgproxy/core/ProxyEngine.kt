@@ -288,14 +288,9 @@ class ProxyEngine internal constructor(
                     } catch (failure: Exception) { reportFailure(failure, io) }
                     finally { pending.clear(); splitter.close(); io.close() }
                 }
-                val connected = if (config.helper != null) io.operation("helper-setup", 8_000) {
-                    val configured = config.helper
-                    val leased = helperConnectionProvider?.settings { io.closed || Thread.currentThread().isInterrupted } ?: configured
-                    // A signed renewal may rotate port/pin; it cannot redirect the user's configured server IP.
-                    if (leased.host != configured.host || leased.port !in 1..65535 || leased.token.toByteArray(Charsets.UTF_8).size !in 32..512) throw HelperRejectedException()
-                    HelperTransport.connect(leased, domains(handshake).first(), io)
-                }
-                    else connectorOverride?.invoke(handshake, io) ?: directRoutes.connect(handshake, io)
+                val connected = if (config.helper != null)
+                    HelperTransport.open(config.helper, helperConnectionProvider, domains(handshake).first(), io)
+                else connectorOverride?.invoke(handshake, io) ?: directRoutes.connect(handshake, io)
                 transport = connected
                 val route = synchronized(this) {
                     // Serialize acceptance and its event with Stop. A late connector cannot
@@ -360,11 +355,13 @@ class ProxyEngine internal constructor(
             if (closing || io.closed) return
             val code = when (failure) {
                 is PinMismatchException -> EventCode.HELPER_PIN_MISMATCH
-                is HelperRejectedException -> EventCode.HELPER_REJECTED
+                is HelperRejectedException -> failure.code
                 is ProtocolException -> EventCode.PROTOCOL_ERROR
                 is SocketTimeoutException -> EventCode.TIMEOUT
                 is RejectedExecutionException -> EventCode.CONNECTION_LIMIT
-                is EOFException -> return
+                is EOFException -> if (io.failureStage == EngineStage.HELPER_AUTH) EventCode.HELPER_DISCONNECTED else return
+                is java.io.IOException -> if (io.failureStage == EngineStage.HELPER_AUTH)
+                    EventCode.HELPER_DISCONNECTED else EventCode.UPSTREAM_UNAVAILABLE
                 else -> EventCode.UPSTREAM_UNAVAILABLE
             }
             emit(code, stage = io.failureStage)

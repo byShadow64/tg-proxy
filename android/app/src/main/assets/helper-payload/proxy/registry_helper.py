@@ -14,6 +14,10 @@ MAX_REGISTERED_MESSAGE_SIZE = 2 * 1024 * 1024
 MIN_REGISTERED_MESSAGE_COST = 4 * 1024
 
 
+class LeaseQuotaExceeded(RegistryError):
+    """A verified lease cannot reserve another connection."""
+
+
 class RegistryLeaseAuthorizer:
     def __init__(self, public_key_path: Path, configuration_path: Path,
                  certificate_digest: bytes, *, port: int | None = None, clock=time.time,
@@ -90,7 +94,7 @@ class RegistryLeaseAuthorizer:
             if (count >= device_limit or len(self._counts) >= 256 or
                     sum(self._counts.values()) >= self.max_registered_connections or
                     (claims.device_id not in self._buckets and len(self._buckets) >= 256)):
-                raise RegistryError("quota")
+                raise LeaseQuotaExceeded("quota")
             self._counts[claims.device_id] = count + 1
             self._closed_until.pop(claims.device_id, None)
             if claims.device_id not in self._buckets:

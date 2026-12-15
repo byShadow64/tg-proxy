@@ -52,7 +52,7 @@ class HelperTransportTest {
         }
     }
 
-    @Test fun rejectsAuthorizationAndOversizedFrameBeforeBodyAllocation() {
+    @Test fun rejectsMalformedAuthAndOversizedFrameBeforeBodyAllocation() {
         for (oversized in listOf(false, true)) {
             TlsFixture.server { socket ->
                 readHelper(socket); readHelper(socket)
@@ -64,7 +64,7 @@ class HelperTransportTest {
                         HelperTransport.connect(settings(server.port), "kws2.web.telegram.org", io).use { if (oversized) it.receive() }
                         fail()
                     } catch (error: Exception) {
-                        if (oversized) assertTrue(error is ProtocolException) else assertTrue(error is HelperRejectedException)
+                        assertTrue(error is ProtocolException)
                     }
                 }
                 server.assertSuccess()
