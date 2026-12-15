@@ -109,9 +109,8 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                     actions.onUpdateOptions(state.automatic, it)
                 }
                 if (!BuildConfig.STABLE) {
-                    val enabled = !state.busy && state.phase != UpdatePhase.CONFIRM
                     UpdateOption(stringResource(R.string.update_stable), "update_stable",
-                        state.stableChannel, enabled, actions.onStableChannel)
+                        state.stableChannel, state.canChangeChannel, actions.onStableChannel)
                     Text(stringResource(R.string.update_stable_hint), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

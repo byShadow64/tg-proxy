@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from tkinter import TclError
 
 from proxy import __version__
@@ -30,21 +31,27 @@ def installer_message(status):
 
 
 def start_manual_check(task, complete, finish):
-    """Show discovery immediately, then wait on a cancellable worker if needed."""
-    def work():
+    """The worker owns the retry even if its window closes during discovery."""
+    pending = threading.Event()
+
+    def work(cancel):
         try:
-            return update_check.run_check(__version__), update_check.get_status()
+            retry = update_check.run_check(__version__)
+            if isinstance(retry, update_check.ManifestRetry):
+                pending.set()
+                retry.run(cancel)
+            return update_check.get_status()
         except Exception as exc:
             log.warning("Manual update check failed (%s)", type(exc).__name__)
-            return None, {"checked": True, "error": True, "has_update": False}
+            return {"checked": True, "error": True, "has_update": False}
 
-    def discovered(result):
-        retry, status = result
-        complete(status)
-        if retry is not None:
-            task.start(retry.run, lambda _: complete(update_check.get_status()), finish, cancellable=True)
+    def show_pending():
+        if pending.is_set():
+            pending.clear()
+            complete(update_check.get_status())
+            finish()
 
-    task.start(work, discovered, finish)
+    task.start(work, complete, finish, cancellable=True, on_poll=show_pending)
 
 
 class SidebarUpdates:

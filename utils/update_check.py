@@ -14,7 +14,7 @@ from contextlib import suppress
 from http.client import HTTPException
 from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Literal, Optional
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request
 
@@ -302,8 +302,8 @@ def _log_check_result(state, current_version):
                  "(установлена версия %s; источник: %s)", current, source)
 
 
-def run_check(current_version: str, server_url: Optional[str] = None) -> Optional[ManifestRetry]:
-    """Discover once. Only a delayed Windows publication can return a one-shot retry."""
+def run_check(current_version: str, server_url: Optional[str] = None) -> Optional[ManifestRetry] | Literal[False]:
+    """Return a one-shot retry for a delay, None on completion, False if superseded."""
     global _state, _check_generation
     with _check_lock:
         _check_generation += 1
@@ -359,7 +359,7 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> Optiona
     _resolve_release(state, current_version, primary, primary_error, backup_url)
     with _check_lock:
         if generation != _check_generation:
-            return None
+            return False
         _state = state
     _log_check_result(state, current_version)
     if state["installer"] == "pending":

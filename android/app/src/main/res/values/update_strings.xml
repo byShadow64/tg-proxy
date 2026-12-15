@@ -2,6 +2,7 @@
 <resources>
   <string name="update_title">Обновления</string>
   <string name="update_stable">Перейти на стабильный канал</string>
+  <string name="update_channel_save_error">Не удалось сохранить выбор канала. Оставлен прежний канал обновлений.</string>
   <string name="update_stable_hint">После установки стабильной версии вы будете получать только стабильные обновления. Настройки сохранятся.</string>
   <string name="update_intro">Обновления проверяются один раз при запуске.</string>
   <string name="update_checking">Проверка обновлений…</string>

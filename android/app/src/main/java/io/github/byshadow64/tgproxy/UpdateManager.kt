@@ -35,8 +35,10 @@ data class UpdateUiState(
     val automatic: Boolean = true, val wifiDownload: Boolean = true,
     val errorRes: Int = 0, val lastChecked: Long = 0,
     val stableChannel: Boolean = BuildConfig.STABLE,
+    val taskActive: Boolean = false,
 ) {
     val busy get() = phase in setOf(UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING, UpdatePhase.INSTALLING)
+    val canChangeChannel get() = !taskActive && !busy && phase != UpdatePhase.CONFIRM
 }
 
 internal object UpdatePolicy {
@@ -50,6 +52,8 @@ internal object UpdatePolicy {
         highestCode >= 0 && code >= highestCode &&
             (highestCode == 0L || code > highestCode || hash == highestHash)
 }
+
+internal fun UpdateUiState.channelSaveFailed() = copy(errorRes = R.string.update_channel_save_error)
 
 internal fun UpdateUiState.installationFailed(hasVerifiedApk: Boolean) = copy(
     phase = if (hasVerifiedApk) UpdatePhase.READY else UpdatePhase.ERROR,
@@ -76,7 +80,7 @@ internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase:
 object UpdateManager {
     private const val NOTIFICATION_ID = 6107
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val mutable = MutableStateFlow(UpdateUiState())
+    private val mutable = MutableStateFlow(UpdateUiState(taskActive = true))
     val state = mutable.asStateFlow()
     private lateinit var context: Context
     private val initializedReady = CompletableDeferred<Unit>()
@@ -116,7 +120,7 @@ object UpdateManager {
         }
         context = value.applicationContext
         val selected = preferences.getBoolean("stable_channel", false)
-        mutable.value = UpdateUiState(automatic = preferences.getBoolean("automatic", true),
+        mutable.value = UpdateUiState(taskActive = true, automatic = preferences.getBoolean("automatic", true),
             stableChannel = BuildConfig.STABLE || selected,
             wifiDownload = preferences.getBoolean("wifi", true), lastChecked = preferences.getLong("checked", 0))
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -180,19 +184,24 @@ object UpdateManager {
     private fun installing() = installerActive || state.value.phase in setOf(UpdatePhase.INSTALLING, UpdatePhase.CONFIRM)
     private fun canAutoDownload() = state.value.automatic && state.value.wifiDownload && wifiUnmetered()
 
-    private fun launchTask(
+    @Synchronized private fun launchTask(
         source: String,
         done: () -> Unit = {},
         allowInstalling: Boolean = false,
         block: suspend (AtomicBoolean) -> Unit,
     ): Boolean {
         if (!allowInstalling && installing() || !busy.compareAndSet(false, true)) return false
+        // AVAILABLE and READY can be intermediate states during verification or automatic installation.
+        mutable.update { it.copy(taskActive = true) }
         val token = AtomicBoolean(false)
         cancel = token; owner = source
         scope.launch {
             try { block(token) }
             finally {
-                cancel = null; owner = null; busy.set(false)
+                synchronized(this@UpdateManager) {
+                    cancel = null; owner = null; busy.set(false)
+                    mutable.update { it.copy(taskActive = false) }
+                }
                 done()
             }
         }
@@ -212,11 +221,11 @@ object UpdateManager {
                 if (!preferences.edit().putBoolean("stable_channel", stable).remove("checked").commit()) {
                     preferences.edit().putBoolean("stable_channel", previous.stableChannel)
                         .putLong("checked", previous.lastChecked).apply()
-                    mutable.update { it.copy(errorRes = R.string.update_verification_error) }
+                    mutable.update { it.channelSaveFailed() }
                     return@launchTask
                 }
                 mutable.update { UpdateUiState(automatic = it.automatic, wifiDownload = it.wifiDownload,
-                    stableChannel = stable, phase = UpdatePhase.CHECKING) }
+                    stableChannel = stable, phase = UpdatePhase.CHECKING, taskActive = true) }
                 cleanupFiles()
                 checkOffer(token, atStartup = false)
             } catch (error: Exception) {

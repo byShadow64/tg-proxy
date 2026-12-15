@@ -273,6 +273,32 @@ if _NATIVE_MODE:
             callback.assert_not_called()
             self.browser.assert_not_called()
 
+        def test_closing_sidebar_during_discovery_cannot_leave_a_pending_retry(self):
+            window, view = self.sidebar()
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_manifest(_url):
+                entered.set()
+                if not release.wait(3):
+                    raise TimeoutError("Synthetic request was not released")
+                return signed_release("0.0.1", "a" * 64)
+
+            with mock.patch.object(update_check, "UPDATE_MANIFEST_URL", "https://example.org/latest.json"), \
+                    mock.patch.object(update_check, "_compatible_asset_names", return_value={"TgWsProxy_windows.exe"}), \
+                    mock.patch.object(update_check, "fetch_latest_release", return_value={"tag_name": "v99.0.0"}), \
+                    mock.patch.object(update_check, "fetch_backup_release", side_effect=slow_manifest) as backup:
+                try:
+                    view.check()
+                    self.assertTrue(entered.wait(2))
+                    window.destroy()
+                finally:
+                    release.set()
+                self.until(lambda: update_check.get_status().get("installer") == "unavailable")
+                backup.assert_called_once()
+            _, reopened = self.sidebar()
+            self.assertEqual(reopened.status.cget("text"), t("updates.installer_unavailable", version="99.0.0"))
+            self.assertEqual(reopened.button.cget("state"), "normal")
+
         def test_closing_sidebar_cancels_the_delayed_manifest_request(self):
             callback = mock.Mock()
             window, view = self.sidebar(callback)

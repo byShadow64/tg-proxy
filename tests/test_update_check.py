@@ -332,6 +332,27 @@ class BackupCheckTest(unittest.TestCase):
         self.assertEqual(update_check.get_status()['latest'], '1.15.0')
         self.assertEqual(update_check.find_asset('TgWsProxy_windows.exe')['version'], '1.15.0')
 
+    def test_superseded_startup_check_never_handles_a_newer_manual_offer(self):
+        from utils import tray_common
+
+        def finish_after_manual():
+            self.primary.side_effect = None
+            self.primary.return_value = self.release('1.15.0')
+            self.backup.return_value = self.fallback('1.15.0')
+            self.assertIsNone(update_check.run_check('1.13.0'))
+            return self.release()
+
+        self.primary.side_effect = finish_after_manual
+        handler = mock.Mock()
+        with mock.patch.object(tray_common.threading, 'Thread') as thread, \
+                mock.patch.object(tray_common.time, 'sleep'), \
+                mock.patch.object(tray_common, '__version__', '1.13.0'):
+            tray_common.check_update_async({}, lambda: False, handler, interval=None)
+            thread.call_args.kwargs['target']()
+        self.assertEqual(update_check.get_status()['latest'], '1.15.0')
+        self.assertEqual(update_check.get_status()['installer'], 'ready')
+        handler.assert_not_called()
+
     def test_startup_delay_never_polls_github_or_opens_a_late_manual_prompt(self):
         from utils import tray_common
 

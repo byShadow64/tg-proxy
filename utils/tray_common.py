@@ -904,6 +904,8 @@ def check_update_async(
             from utils.update_check import RELEASES_PAGE_URL, ManifestRetry, get_status, run_check
 
             retry = run_check(__version__)
+            if retry is False:
+                return  # A newer manual check owns the current offer.
             if isinstance(retry, ManifestRetry):
                 # Windows still checks GitHub once on startup. A delayed
                 # publication may refresh the sidebar, never open a late modal.
