@@ -586,7 +586,11 @@ if _NATIVE_MODE:
             card.results = [result("direct", dc=2, media=bool(index % 2)) for index in range(100)]
             card.report = report(card.results)
             card._render()
-            self.pump(60)
+            # CTkTextbox checks overflow on a timer. The text can already
+            # scroll while Tk still discards wheel events on its unmapped bar.
+            scrollbar = card.result_text._y_scrollbar._canvas
+            self.until(lambda: scrollbar.winfo_viewable() and scrollbar.winfo_width() > 4
+                       and scrollbar.winfo_height() > 4)
             outer = view.overview._parent_canvas
             inner = card.result_text._textbox
             outer.yview_moveto(0.25)
@@ -640,7 +644,10 @@ if _NATIVE_MODE:
                     self.pump()
                     inner_before, outer_before = inner.yview(), outer.yview()
                     self.wheel(scrollbar, delta)
-                    self.assertNotEqual(inner_before, inner.yview())
+                    if delta < 0:
+                        self.assertGreater(inner.yview()[0], inner_before[0])
+                    else:
+                        self.assertLess(inner.yview()[0], inner_before[0])
                     self.assert_same_yview(outer_before, outer.yview())
             for edge, delta in ((0, 120), (1, -120)):
                 with self.subTest(scrollbar_edge=edge):

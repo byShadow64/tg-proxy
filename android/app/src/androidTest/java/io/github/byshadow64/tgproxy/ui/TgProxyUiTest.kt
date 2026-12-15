@@ -1573,14 +1573,19 @@ class TgProxyUiTest {
         compose.onNodeWithTag(targetTag).performScrollTo()
         // The IME can resize the lazy list and replace its semantics nodes during scrolling.
         compose.waitForIdle()
-        // A lazy list draws below the floating rail. A physical click must land above it.
+        // Keep the entire target above the floating rail, including the bottom of a switch.
+        // Large panels can exceed the viewport, so only center those.
         val bounds = compose.onNodeWithTag(targetTag).getUnclippedBoundsInRoot()
         val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
-        val overlap = (bounds.top + bounds.bottom) / 2 - safeBottom
+        val viewport = container.getUnclippedBoundsInRoot()
+        val edge = if (bounds.bottom - bounds.top <= safeBottom - viewport.top) bounds.bottom
+            else (bounds.top + bounds.bottom) / 2
+        val overlap = edge - safeBottom
         if (overlap > 0.dp) {
             container.performSemanticsAction(SemanticsActions.ScrollBy) { action ->
                 action(0f, with(compose.density) { overlap.toPx() })
             }
+            compose.waitForIdle()
         }
     }
 
