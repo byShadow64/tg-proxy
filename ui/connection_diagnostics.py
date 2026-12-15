@@ -110,10 +110,11 @@ class ConnectionDiagnostics:
         )
         self.result_text.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 10))
         self._wheel_tag = f"DiagnosticsWheel:{self.result_text}"
-        self._wheel_bindings = {}
-        for sequence in ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>"):
-            self._wheel_bindings[sequence] = self.owner.bind_class(
-                self._wheel_tag, sequence, lambda event: "break")
+        self._wheel_sequences = ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>")
+        for sequence in self._wheel_sequences:
+            # Tk can stop propagation directly. No Python callback needs to
+            # outlive the textbox or expect an event while the window closes.
+            self.owner.bind_class(self._wheel_tag, sequence, "break")
         self._wheel_widgets = []
         pending = [self.result_text]
         while pending:
@@ -421,14 +422,12 @@ class ConnectionDiagnostics:
                 widget.bindtags(tuple(tag for tag in widget.bindtags() if tag != self._wheel_tag))
             except TclError:
                 pass
-        for sequence, command in self._wheel_bindings.items():
+        for sequence in self._wheel_sequences:
             try:
                 self.owner.unbind_class(self._wheel_tag, sequence)
-                self.owner._root().deletecommand(command)
             except TclError:
                 pass
         self._wheel_widgets.clear()
-        self._wheel_bindings.clear()
         if self._cancel is not None:
             self._cancel.set()
         if self._pending is not None:

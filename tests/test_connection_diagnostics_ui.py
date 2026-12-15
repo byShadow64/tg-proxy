@@ -660,6 +660,19 @@ if _NATIVE_MODE:
                     self.assertNotEqual(outer_before, outer.yview())
                     self.assert_same_yview(inner_before, inner.yview())
 
+        def test_wheel_guard_runs_inside_tk_and_is_removed_on_close(self):
+            view, card, inner, _ = self.scrolling_card()
+            tag = card._wheel_tag
+            sequences = ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>")
+            self.assertIn(tag, inner.bindtags())
+            for sequence in sequences:
+                # The guard must work without a Python event argument.
+                self.assertEqual(self.app.bind_class(tag, sequence), "break")
+            view.close()
+            self.pump()
+            for sequence in sequences:
+                self.assertFalse(self.app.bind_class(tag, sequence))
+
         def test_wheel_containment_survives_navigation_and_reopen_without_global_binding_leaks(self):
             for reopen in range(2):
                 with self.subTest(reopen=reopen):
