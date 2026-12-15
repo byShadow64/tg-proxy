@@ -566,7 +566,7 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 async def yield_tick(delay):
                     await asyncio.sleep(0)
                 with patch('proxy.registry_helper.time', SimpleNamespace(monotonic=lambda: clock[0])), patch(
-                        'proxy.registry_helper.asyncio', SimpleNamespace(sleep=yield_tick)):
+                        'proxy.registry_helper.sleep', yield_tick):
                     large = asyncio.create_task(charge('large', ids[0], MAX_REGISTERED_MESSAGE_SIZE))
                     await asyncio.sleep(0)
                     small = asyncio.create_task(charge('small', ids[0] if empty_bucket == 'device' else ids[1], 65536))
@@ -598,7 +598,7 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         async def yield_tick(delay):
             await asyncio.sleep(0)
         with patch('proxy.registry_helper.time', SimpleNamespace(monotonic=lambda: 0)), patch(
-                'proxy.registry_helper.asyncio', SimpleNamespace(sleep=yield_tick)):
+                'proxy.registry_helper.sleep', yield_tick):
             large = asyncio.create_task(self.authorizer.throttle(ids[0], MAX_REGISTERED_MESSAGE_SIZE))
             await asyncio.sleep(0)
             small = asyncio.create_task(self.authorizer.throttle(ids[1], 65536))
@@ -611,6 +611,60 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(MAX_REGISTERED_MESSAGE_SIZE - 65536, self.authorizer._shared_bucket[0])
             self.assertEqual(0, self.authorizer._buckets[ids[0]][0])
             self.assertFalse(self.authorizer._waiters)
+        for did in ids:
+            self.authorizer.release(did)
+
+    async def test_fifo_handoff_only_the_head_sleeps_even_on_chained_cancellation(self):
+        ids = []
+        for key in (self.device, ec.generate_private_key(ec.SECP256R1())):
+            did = p.device_id(key.public_key())
+            token = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000).encode()
+            ids.append(self.authorizer.acquire(token))
+        self.authorizer.device_rate = 65536
+        loop = asyncio.get_running_loop()
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                clock = [0.0]
+                self.authorizer._buckets[ids[0]] = [0, 0]
+                self.authorizer._buckets[ids[1]] = [MAX_REGISTERED_MESSAGE_SIZE, 0]
+                shared = self.authorizer._burst(self.authorizer.shared_rate)
+                self.authorizer._shared_bucket = [shared, 0]
+                refill = loop.create_future()
+                sleepers = []
+
+                async def wait_for_refill(delay):
+                    sleepers.append(asyncio.current_task())
+                    await refill
+
+                with patch('proxy.registry_helper.time', SimpleNamespace(monotonic=lambda: clock[0])), patch(
+                        'proxy.registry_helper.sleep', wait_for_refill):
+                    head, middle, last = [
+                        asyncio.create_task(self.authorizer.throttle_message(did, 1))
+                        for did in (ids[0], ids[1], ids[1])
+                    ]
+                    await asyncio.sleep(0)
+                    self.assertEqual(len(self.authorizer._waiters), 3)
+                    if cancel:
+                        head.cancel()
+                        # The head wakes the middle task before it gets to resume.
+                        loop.call_soon(middle.cancel)
+                    else:
+                        clock[0] = MIN_REGISTERED_MESSAGE_COST / self.authorizer.device_rate
+                        refill.set_result(None)
+                    await asyncio.wait_for(asyncio.gather(head, middle, last, return_exceptions=True), 1)
+                    self.assertEqual(sleepers, [head])
+                    self.assertEqual(head.cancelled(), cancel)
+                    self.assertEqual(middle.cancelled(), cancel)
+                    if not cancel:
+                        head.result()
+                        middle.result()
+                    last.result()
+                    self.assertFalse(self.authorizer._waiters)
+                    self.assertEqual(self.authorizer._buckets[ids[0]][0], 0)
+                    self.assertEqual(self.authorizer._buckets[ids[1]][0],
+                                     MAX_REGISTERED_MESSAGE_SIZE - (1 if cancel else 2) * MIN_REGISTERED_MESSAGE_COST)
+                    self.assertEqual(self.authorizer._shared_bucket[0],
+                                     shared - (1 if cancel else 3) * MIN_REGISTERED_MESSAGE_COST)
         for did in ids:
             self.authorizer.release(did)
 
@@ -645,7 +699,7 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         async def yield_tick(delay):
             await asyncio.sleep(0)
         with patch('proxy.registry_helper.time', SimpleNamespace(monotonic=lambda: clock[0])), patch(
-                'proxy.registry_helper.asyncio', SimpleNamespace(sleep=yield_tick)):
+                'proxy.registry_helper.sleep', yield_tick):
             await self.authorizer.throttle_message(ids[0], 1)
             self.assertEqual(MAX_REGISTERED_MESSAGE_SIZE - MIN_REGISTERED_MESSAGE_COST, self.authorizer._buckets[ids[0]][0])
             for _ in range(511):

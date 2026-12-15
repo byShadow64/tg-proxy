@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep},
+};
 
 use crate::{frame::REGISTERED_FRAME_LIMIT, registered::LeaseRejection};
 
@@ -13,7 +16,6 @@ const MAX_DEVICES: usize = 256;
 pub(crate) const MIN_MESSAGE_COST: usize = 4 * 1024;
 const MIN_RATE: usize = 64 * 1024;
 const MAX_RATE: usize = 256 * 1024 * 1024;
-const MAX_WAIT: f64 = 0.1;
 
 #[derive(Clone, Copy)]
 pub struct RegisteredLimits {
@@ -56,7 +58,6 @@ impl RegisteredBudget {
                 devices: HashMap::new(),
                 shared: Bucket::new(limits.shared_bytes_per_second, Instant::now()),
                 waiters: VecDeque::new(),
-                next: 0,
             }),
         }))
     }
@@ -113,28 +114,48 @@ impl RegisteredConnection {
         if bytes == 0 {
             return Ok(());
         }
-        let ticket = Ticket::join(&self.budget)?;
+        let (ticket, mut delay) = {
+            let mut state = self.budget.state.lock().map_err(|_| quota_denied())?;
+            // Only an empty queue permits the allocation-free fast path.
+            let delay = if state.waiters.is_empty() {
+                let seconds = self.delay_and_charge(&mut state, bytes)?;
+                if seconds <= 0.0 {
+                    return Ok(());
+                }
+                Some(seconds)
+            } else {
+                None
+            };
+            (Ticket::join(&self.budget, &mut state)?, delay)
+        };
         loop {
-            let delay = self.delay_and_charge(ticket.id, bytes)?;
-            if delay <= 0.0 {
+            // Only the head runs a refill timer. notify_one stores a permit
+            // even if the previous head left before we reached this await.
+            match delay {
+                Some(seconds) => sleep(Duration::from_secs_f64(seconds)).await,
+                None => ticket.ready.notified().await,
+            }
+            let mut state = self.budget.state.lock().map_err(|_| quota_denied())?;
+            debug_assert!(
+                state
+                    .waiters
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &ticket.ready))
+            );
+            let seconds = self.delay_and_charge(&mut state, bytes)?;
+            if seconds <= 0.0 {
                 return Ok(());
             }
-            sleep(Duration::from_secs_f64(delay.min(MAX_WAIT))).await;
+            delay = Some(seconds);
         }
     }
 
-    fn delay_and_charge(&self, ticket: u64, bytes: usize) -> io::Result<f64> {
-        let mut state = self.budget.state.lock().map_err(|_| quota_denied())?;
-        let BudgetState {
-            devices,
-            shared,
-            waiters,
-            ..
-        } = &mut *state;
-        if waiters.front() != Some(&ticket) {
-            return Ok(MAX_WAIT);
-        }
-        let device = devices.get_mut(&self.device).ok_or_else(quota_denied)?;
+    fn delay_and_charge(&self, state: &mut BudgetState, bytes: usize) -> io::Result<f64> {
+        let device = state
+            .devices
+            .get_mut(&self.device)
+            .ok_or_else(quota_denied)?;
+        let shared = &mut state.shared;
         let now = Instant::now();
         let amount = bytes as f64;
         device.bytes.refill(now);
@@ -143,7 +164,6 @@ impl RegisteredConnection {
         if delay <= 0.0 {
             device.bytes.tokens -= amount;
             shared.tokens -= amount;
-            waiters.pop_front();
         }
         Ok(delay)
     }
@@ -171,8 +191,7 @@ struct BudgetState {
     total: usize,
     devices: HashMap<[u8; 32], DeviceBudget>,
     shared: Bucket,
-    waiters: VecDeque<u64>,
-    next: u64,
+    waiters: VecDeque<Arc<Notify>>,
 }
 
 struct DeviceBudget {
@@ -213,26 +232,43 @@ impl Bucket {
 
 struct Ticket<'a> {
     budget: &'a RegisteredBudget,
-    id: u64,
+    ready: Arc<Notify>,
 }
 
 impl<'a> Ticket<'a> {
-    fn join(budget: &'a RegisteredBudget) -> io::Result<Self> {
-        let mut state = budget.state.lock().map_err(|_| quota_denied())?;
+    fn join(budget: &'a RegisteredBudget, state: &mut BudgetState) -> io::Result<Self> {
         if state.waiters.len() >= 2 * budget.limits.connections {
             return Err(quota_denied());
         }
-        state.next = state.next.wrapping_add(1);
-        let id = state.next;
-        state.waiters.push_back(id);
-        Ok(Self { budget, id })
+        let ready = Arc::new(Notify::new());
+        state.waiters.push_back(Arc::clone(&ready));
+        Ok(Self { budget, ready })
     }
 }
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.budget.state.lock() {
-            state.waiters.retain(|&ticket| ticket != self.id);
+        // Success and cancellation both leave through here, including when
+        // the next task is cancelled between notification and resumption.
+        let successor = {
+            let Ok(mut state) = self.budget.state.lock() else {
+                return;
+            };
+            let Some(index) = state
+                .waiters
+                .iter()
+                .position(|item| Arc::ptr_eq(item, &self.ready))
+            else {
+                return;
+            };
+            state.waiters.remove(index);
+            if index != 0 {
+                return;
+            }
+            state.waiters.front().cloned()
+        };
+        if let Some(ready) = successor {
+            ready.notify_one();
         }
     }
 }
@@ -294,6 +330,70 @@ mod tests {
         let state = budget.state.lock().unwrap();
         assert!(state.waiters.is_empty());
         assert!(state.devices[&[1; 32]].bytes.tokens < REGISTERED_FRAME_LIMIT as f64 / 2.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_head_hands_off_without_an_extra_timer_tick() {
+        let budget = RegisteredBudget::new(RegisteredLimits::default()).unwrap();
+        let first = budget.acquire([1; 32], 32).unwrap();
+        let second = budget.acquire([2; 32], 32).unwrap();
+        first.charge(REGISTERED_FRAME_LIMIT).await.unwrap();
+        let start = Instant::now();
+        // The first device needs a refill, but the shared bucket and second
+        // device have enough credit already. The second must still wait.
+        let (head, next) = tokio::join!(
+            biased;
+            async {
+                first.charge(64 * 1024).await.unwrap();
+                Instant::now()
+            },
+            async {
+                second.charge_message(1).await.unwrap();
+                Instant::now()
+            },
+        );
+        assert!(head > start);
+        assert_eq!(next, head);
+        assert!(budget.state.lock().unwrap().waiters.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_notified_head_passes_its_turn_without_spending_credit() {
+        let budget = RegisteredBudget::new(RegisteredLimits::default()).unwrap();
+        let first = budget.acquire([1; 32], 32).unwrap();
+        let second = budget.acquire([2; 32], 32).unwrap();
+        first.charge(REGISTERED_FRAME_LIMIT).await.unwrap();
+        let start = Instant::now();
+        let mut head = Box::pin(first.charge(REGISTERED_FRAME_LIMIT));
+        let mut middle = Box::pin(second.charge_message(1));
+        let mut next = Box::pin(second.charge_message(1));
+        // Poll in FIFO order without advancing virtual time.
+        tokio::select! {
+            biased;
+            _ = &mut head => panic!("empty device budget"),
+            _ = &mut middle => panic!("skipped the head"),
+            _ = &mut next => panic!("skipped two waiters"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(budget.state.lock().unwrap().waiters.len(), 3);
+        drop(head);
+        drop(middle);
+        timeout(Duration::from_millis(1), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start, Instant::now());
+        let state = budget.state.lock().unwrap();
+        assert!(state.waiters.is_empty());
+        assert_eq!(state.devices[&[1; 32]].bytes.tokens, 0.0);
+        assert_eq!(
+            state.devices[&[2; 32]].bytes.tokens,
+            (REGISTERED_FRAME_LIMIT - MIN_MESSAGE_COST) as f64
+        );
+        assert_eq!(
+            state.shared.tokens,
+            state.shared.burst - (REGISTERED_FRAME_LIMIT + MIN_MESSAGE_COST) as f64
+        );
     }
 
     #[tokio::test(start_paused = true)]
