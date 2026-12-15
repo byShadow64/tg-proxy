@@ -43,14 +43,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -61,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -221,14 +219,20 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
             )
         }
 
+        // In landscape the keyboard can leave less height than the fixed header and tab bar.
+        val keyboardVisible by remember(keyboardInsets, density) {
+            derivedStateOf { keyboardInsets.getBottom(density) > 0 }
+        }
+        val compactEditor = LocalConfiguration.current.screenHeightDp < 480 && keyboardVisible
+        val hideHeader = compactEditor || (keyboardVisible && density.fontScale >= 1.5f)
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding().glassAtmosphere().testTag("app_root"),
             containerColor = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onBackground,
-            topBar = { AppHeader() },
+            topBar = { if (!hideHeader) AppHeader() },
             snackbarHost = { SnackbarHost(feedbackHost, Modifier.testTag("action_feedback")) },
             bottomBar = {
-                GlassTabBar(labels, pager.currentPage, selectTab,
+                if (!compactEditor) GlassTabBar(labels, pager.currentPage, selectTab,
                     onTabDropped = { navigateToTab(it, lensAlreadyMoving = true) },
                     lensBackdrop = { modifier, lift -> GlassBackdropSample(backdrop, modifier, refract = true, lift = lift) },
                     railBackdrop = { GlassBackdropSample(backdrop, it, refract = false) },
@@ -240,7 +244,7 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
         ) { padding ->
             val direction = LocalLayoutDirection.current
             // Lists can pass behind the glass, but their final item can scroll fully above it.
-            val pagePadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp,
+            val pagePadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp,
                 bottom = padding.calculateBottomPadding() + 24.dp)
             val railClearance = with(LocalDensity.current) { padding.calculateBottomPadding().toPx() }
             val bringAboveRail = remember(railClearance) {
@@ -325,7 +329,7 @@ private fun LinkImportDialog(
                     colors = glassFieldColors(),
                 )
                 BodyText(stringResource(R.string.link_formats))
-                OutlinedButton(
+                GlassButton(
                     onClick = {
                         parsed = runCatching { ProxyLinkParser.parse(input) }.getOrNull()
                         invalid = parsed == null
@@ -407,7 +411,7 @@ private fun Help(
                 Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.help_stop_body))
                 Spacer(Modifier.height(8.dp))
-                TextButton(onClick = { onNavigate(0) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_overview")) {
+                GlassButton(onClick = { onNavigate(0) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_overview")) {
                     Text(stringResource(R.string.help_overview_button))
                 }
             }
@@ -434,12 +438,12 @@ private fun Help(
                 showBackgroundHelp, { showBackgroundHelp = !showBackgroundHelp }, "help_background_toggle") {
                 BodyText(stringResource(R.string.help_background_body))
                 Spacer(Modifier.height(12.dp))
-                OutlinedButton(onClick = actions.onOpenNotificationSettings,
+                GlassButton(onClick = actions.onOpenNotificationSettings,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_notifications")) {
                     Text(stringResource(R.string.help_notifications_button))
                 }
                 Spacer(Modifier.height(10.dp))
-                OutlinedButton(onClick = actions.onOpenBatterySettings,
+                GlassButton(onClick = actions.onOpenBatterySettings,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_battery")) {
                     Text(stringResource(R.string.help_battery_button))
                 }
@@ -469,7 +473,7 @@ private fun Help(
                     Text(stringResource(R.string.help_routes_button))
                 }
                 Spacer(Modifier.height(6.dp))
-                OutlinedButton(onClick = onImportLink,
+                GlassButton(onClick = onImportLink,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_help")) {
                     Text(stringResource(R.string.link_open))
                 }
@@ -527,14 +531,14 @@ private fun AppHeader() {
     }
     Row(
         Modifier.fillMaxWidth().statusBarsPadding()
-            .padding(start = 20.dp, top = 14.dp, end = 20.dp, bottom = 10.dp),
+            .padding(start = 20.dp, top = 12.dp, end = 16.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Image(
             bitmap = brandLogo,
             contentDescription = null,
-            modifier = Modifier.size(44.dp).clip(CircleShape)
+            modifier = Modifier.size(if (LocalConfiguration.current.screenWidthDp <= 360) 40.dp else 44.dp).clip(CircleShape)
                 .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.44f), CircleShape)
                 .testTag("header_brand_logo"),
         )
@@ -584,7 +588,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(stringResource(R.string.ssh_waiting_body), style = MaterialTheme.typography.bodyMedium)
-                    OutlinedButton(onClick = onResumeSshSetup,
+                    GlassButton(onClick = onResumeSshSetup,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ssh_resume")) {
                         Text(stringResource(R.string.ssh_resume))
                     }
@@ -605,19 +609,14 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
             if (BuildConfig.APPLICATION_ID == AndroidUpdateProtocol.PACKAGE_NAME) item(key = "overview_update") { UpdateCard(state.update, actions) }
         }
         item {
-            Button(
+            GlassButton(
+                primary = true,
                 onClick = if (running) actions.onStop else actions.onStart,
                 enabled = !busy && !waitingForSsh,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("proxy_action"),
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-                colors = if (running) ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                ) else ButtonDefaults.buttonColors(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("proxy_action"),
             ) {
                 if (busy) {
-                    CircularProgressIndicator(Modifier.size(20.dp).testTag("proxy_progress"), strokeWidth = 2.dp)
+                    CircularProgressIndicator(Modifier.size(20.dp).testTag("proxy_progress"), color = LocalContentColor.current, strokeWidth = 2.dp)
                 } else {
                     Glyph(if (running) AppIcon.STOP else AppIcon.PLAY, Modifier.size(20.dp))
                 }
@@ -625,7 +624,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                 Text(
                     stringResource(if (busy) R.string.ui_please_wait else if (running) R.string.ui_stop else R.string.ui_start),
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                 )
             }
         }
@@ -665,35 +664,24 @@ private fun TelegramConnectionCard(running: Boolean, canReconnect: Boolean, acti
         CardHeading(AppIcon.TELEGRAM, stringResource(R.string.ui_telegram_title))
         BodyText(stringResource(R.string.ui_telegram_body))
         Spacer(Modifier.height(12.dp))
-        OutlinedButton(
+        GlassButton(
             onClick = actions.onOpenTelegram,
             enabled = running,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_telegram"),
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f),
-            ),
-            border = null,
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) { Text(stringResource(R.string.ui_open_telegram)) }
         Spacer(Modifier.height(10.dp))
-        OutlinedButton(
+        GlassButton(
             onClick = actions.onCopyTelegramLink,
             enabled = running,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("copy_telegram_link"),
-            shape = RoundedCornerShape(14.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Glyph(AppIcon.COPY, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.ui_copy_telegram_link))
         }
         if (running) {
-            Spacer(Modifier.height(6.dp))
             TextButton(onClick = actions.onReconnect, enabled = canReconnect,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy")) {
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy"), contentPadding = PaddingValues(0.dp)) {
                 Text(stringResource(R.string.connection_reconnect))
             }
         }
@@ -751,7 +739,7 @@ private fun StatusHero(state: TgProxyUiState) {
     Column(
         Modifier.fillMaxWidth()
             .glassSurface(
-                radius = 28.dp,
+                radius = 22.dp,
                 tint = when (state.status) {
                     ProxyStatus.RUNNING -> colors.primary
                     ProxyStatus.ERROR -> colors.error
@@ -759,13 +747,14 @@ private fun StatusHero(state: TgProxyUiState) {
                 },
             )
             .routeArtwork(if (state.status == ProxyStatus.ERROR) colors.error else colors.primary)
-            .padding(horizontal = 20.dp, vertical = 18.dp)
+            .padding(horizontal = 18.dp, vertical = 14.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             Box(Modifier.size(22.dp).background(statusColor.copy(alpha = 0.16f), CircleShape), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(10.dp).background(statusColor, CircleShape))
+                Box(Modifier.size(11.dp).background(Brush.linearGradient(listOf(Color.White, statusColor, statusColor)), CircleShape)
+                    .border(0.7.dp, colors.onSurface.copy(alpha = 0.38f), CircleShape))
             }
             Text(
                 stringResource(titles.first),
@@ -782,7 +771,7 @@ private fun StatusHero(state: TgProxyUiState) {
             stringResource(R.string.ui_endpoint, port),
             style = MaterialTheme.typography.labelMedium,
             color = colors.onSurface,
-            modifier = Modifier.testTag("proxy_endpoint").glassSurface(radius = 10.dp, inset = true)
+            modifier = Modifier.testTag("proxy_endpoint").glassSurface(radius = 18.dp, inset = true)
                 .padding(horizontal = 9.dp, vertical = 5.dp),
         )
     }
@@ -836,7 +825,7 @@ private fun Routes(
             RegistryHelperCard(state, helperIp, onHelperIpChange, actions)
         }
         item {
-            OutlinedButton(onClick = onImportLink, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
+            GlassButton(onClick = onImportLink, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
                 Text(stringResource(R.string.link_open))
             }
         }
@@ -909,12 +898,11 @@ private fun Routes(
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(stringResource(if (running) R.string.ui_running_settings_hint else R.string.ui_stopped_settings_hint),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Button(onClick = { if (running) showRestartDialog = true else actions.onSaveSettings(draft.copy()) },
+                GlassButton(primary = true, onClick = { if (running) showRestartDialog = true else actions.onSaveSettings(draft.copy()) },
                     enabled = !busy && (dirty || !state.hasSavedSettings),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("save_settings"), shape = RoundedCornerShape(16.dp),
-                    contentPadding = PaddingValues(16.dp)) {
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("save_settings")) {
                     if (state.isSaving) {
-                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        CircularProgressIndicator(Modifier.size(18.dp), color = LocalContentColor.current, strokeWidth = 2.dp)
                         Spacer(Modifier.width(10.dp))
                     }
                     Text(stringResource(if (state.isSaving) R.string.ui_saving else if (running) R.string.ui_restart_apply else R.string.ui_save))
@@ -963,10 +951,10 @@ private fun RegistryHelperCard(
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("registry_message"))
         }
         Spacer(Modifier.height(16.dp))
-        Button(onClick = { actions.onConnectHelperIp(host.trim()) }, enabled = enabled,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("connect_helper_ip"), shape = RoundedCornerShape(16.dp)) {
+        GlassButton(primary = true, onClick = { actions.onConnectHelperIp(host.trim()) }, enabled = enabled,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("connect_helper_ip")) {
             if (connecting) {
-                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                CircularProgressIndicator(Modifier.size(18.dp), color = LocalContentColor.current, strokeWidth = 2.dp)
                 Spacer(Modifier.width(10.dp))
             }
             Text(stringResource(if (connecting) R.string.ui_pair_connecting else R.string.registry_connect))
@@ -1007,7 +995,7 @@ private fun SettingsField(
             capitalization = KeyboardCapitalization.None,
             autoCorrectEnabled = false,
             keyboardType = keyboardType,
-            imeAction = ImeAction.Next,
+            imeAction = if (field == SettingsFields.LOCAL_PORT) ImeAction.Done else ImeAction.Next,
         ),
         textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default),
         modifier = Modifier.fillMaxWidth().testTag("field_$field"),
@@ -1113,17 +1101,17 @@ private fun logColor(level: LogLevel): Color = when (level) {
 
 @Composable
 private fun AppCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    GlassPanel(Modifier.fillMaxWidth()) { Column(Modifier.padding(20.dp), content = content) }
+    GlassPanel(Modifier.fillMaxWidth()) { Column(Modifier.padding(horizontal = 17.dp, vertical = 15.dp), content = content) }
 }
 
 @Composable
 private fun CardHeading(icon: AppIcon, title: String) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         val accent = MaterialTheme.colorScheme.primary
-        Box(Modifier.size(32.dp).background(accent.copy(alpha = 0.11f), RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(32.dp).glassSurface(radius = 11.dp, inset = true, tint = accent), contentAlignment = Alignment.Center) {
             Glyph(icon, Modifier.size(18.dp), accent)
         }
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     }
     Spacer(Modifier.height(10.dp))
 }
@@ -1136,7 +1124,7 @@ private fun BodyText(text: String, modifier: Modifier = Modifier) {
 @Composable
 private fun ScreenTitle(title: String, subtitle: String) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+        Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
         BodyText(subtitle)
     }
 }

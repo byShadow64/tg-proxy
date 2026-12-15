@@ -441,6 +441,28 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun compactSpeedPanelKeepsTheWholeRateAndUnitOnOneLine() {
+        val rate = (1023L shl 20) + (900L shl 10)
+        render(
+            state = TgProxyUiState(
+                status = ProxyStatus.RUNNING, runningPort = 1443,
+                metrics = UiMetrics(trafficHistory = listOf(TrafficRate(rate, rate))),
+            ),
+            compact = true, localeTag = "ru",
+        )
+        scrollTo("overview_content", "download_rate")
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithTag("download_rate").assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        compose.runOnIdle {
+            val layout = layouts.single()
+            assertEquals(1, layout.lineCount)
+            assertEquals(layout.layoutInput.text.length, layout.getLineEnd(0, visibleEnd = true))
+            assertTrue(layout.getLineRight(0) <= layout.size.width + 1f)
+        }
+    }
+
+    @Test
     fun backgroundHelpButtonsHaveRoomBetweenTheirTouchTargets() {
         render()
         compose.onNodeWithTag("nav_3").performClick()
@@ -1262,9 +1284,9 @@ class TgProxyUiTest {
         scrollTo("help_content", "update_check")
         compose.onNodeWithTag("update_check").performClick()
         scrollTo("help_content", "update_auto_check")
-        compose.onNodeWithTag("update_auto_check").performClick()
+        compose.onNodeWithTag("update_auto_check").assertTextContains(text(R.string.update_automatic)).performClick()
         scrollTo("help_content", "update_auto_download")
-        compose.onNodeWithTag("update_auto_download").performClick()
+        compose.onNodeWithTag("update_auto_download").assertTextContains(text(R.string.update_wifi)).performClick()
         assertEquals(1, checks)
         assertEquals(2, options)
     }
@@ -1340,11 +1362,12 @@ class TgProxyUiTest {
 
     private fun scrollTo(containerTag: String, targetTag: String) {
         val container = compose.onNodeWithTag(containerTag)
-        val target = compose.onNodeWithTag(targetTag)
         container.performScrollToNode(hasTestTag(targetTag))
-        target.performScrollTo()
+        compose.onNodeWithTag(targetTag).performScrollTo()
+        // The IME can resize the lazy list and replace its semantics nodes during scrolling.
+        compose.waitForIdle()
         // A lazy list draws below the floating rail. A physical click must land above it.
-        val bounds = target.getUnclippedBoundsInRoot()
+        val bounds = compose.onNodeWithTag(targetTag).getUnclippedBoundsInRoot()
         val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
         val overlap = (bounds.top + bounds.bottom) / 2 - safeBottom
         if (overlap > 0.dp) {

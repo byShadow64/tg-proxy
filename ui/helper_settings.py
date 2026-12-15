@@ -5,7 +5,7 @@ import tkinter.messagebox as messagebox
 from tkinter import StringVar
 from typing import Callable, Optional
 
-from ui.ctk_theme import CtkTheme, glass_highlight, glass_panel
+from ui.ctk_theme import CtkTheme, glass_panel
 from ui.ctk_controls import create_action_button, create_config_section, create_entry, create_label
 from ui.icons import icon_image
 from ui.i18n import t
@@ -33,7 +33,6 @@ def build_helper_settings(ctk, root, theme: CtkTheme, config: dict, *,
     frame.grid(row=0, column=0, sticky="nsew")
     hero = glass_panel(ctk, frame, theme, tint=theme.glass_glow, radius=20)
     hero.pack(fill="x", pady=(0, 14))
-    glass_highlight(ctk, hero, theme)
     header = ctk.CTkFrame(hero, fg_color="transparent")
     header.pack(fill="x", padx=16, pady=(13, 6))
     ctk.CTkLabel(

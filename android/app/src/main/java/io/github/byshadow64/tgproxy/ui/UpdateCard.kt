@@ -1,6 +1,7 @@
 package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -11,6 +12,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -30,7 +32,7 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
             Text(
                 stringResource(R.string.update_title),
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier.semantics { heading() },
             )
             val text = when (state.phase) {
@@ -68,17 +70,17 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 )
             }
             when (state.phase) {
-                UpdatePhase.AVAILABLE -> Button(onClick = actions.onDownloadUpdate, modifier = Modifier.fillMaxWidth().testTag("update_download")) {
+                UpdatePhase.AVAILABLE -> GlassButton(primary = true, onClick = actions.onDownloadUpdate, modifier = Modifier.fillMaxWidth().testTag("update_download")) {
                     Text(stringResource(R.string.update_download))
                 }
-                UpdatePhase.READY, UpdatePhase.CONFIRM -> Button(onClick = actions.onInstallUpdate, modifier = Modifier.fillMaxWidth().testTag("update_install")) {
+                UpdatePhase.READY, UpdatePhase.CONFIRM -> GlassButton(primary = true, onClick = actions.onInstallUpdate, modifier = Modifier.fillMaxWidth().testTag("update_install")) {
                     Text(stringResource(R.string.update_install))
                 }
                 UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING -> TextButton(onClick = actions.onCancelUpdate, modifier = Modifier.fillMaxWidth().testTag("update_cancel")) {
                     Text(stringResource(R.string.update_cancel))
                 }
                 UpdatePhase.INSTALLING -> Unit
-                else -> OutlinedButton(onClick = actions.onCheckUpdate, modifier = Modifier.fillMaxWidth().testTag("update_check")) {
+                else -> GlassButton(onClick = actions.onCheckUpdate, modifier = Modifier.fillMaxWidth().testTag("update_check")) {
                     Text(stringResource(R.string.update_check))
                 }
             }
@@ -99,17 +101,27 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.testTag("update_last_checked"))
                 Text(stringResource(R.string.update_install_note), style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.update_automatic), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Switch(state.automatic, { actions.onUpdateOptions(it, state.wifiDownload) }, modifier = Modifier.testTag("update_auto_check"))
+                UpdateOption(stringResource(R.string.update_automatic), "update_auto_check", state.automatic) {
+                    actions.onUpdateOptions(it, state.wifiDownload)
                 }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.update_wifi), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                    Switch(state.wifiDownload, { actions.onUpdateOptions(state.automatic, it) }, modifier = Modifier.testTag("update_auto_download"))
+                UpdateOption(stringResource(R.string.update_wifi), "update_auto_download", state.wifiDownload) {
+                    actions.onUpdateOptions(state.automatic, it)
                 }
                 if (!state.busy && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) TextButton(onClick = actions.onCheckUpdate,
                     modifier = Modifier.fillMaxWidth().testTag("update_check_again")) { Text(stringResource(R.string.update_check)) }
             }
         }
+    }
+}
+
+@Composable
+private fun UpdateOption(label: String, tag: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }

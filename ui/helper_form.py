@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from tkinter import Misc, TclError
 
+from ui.glass import glass
 from ui.ctk_controls import create_config_section, create_entry, create_label
 from ui.i18n import t
 from ui.helper_pairing import HelperPairing
@@ -89,7 +90,7 @@ class HelperForm:
             registry_default=config.get("helper_registry") is True or not config.get("helper_host"),
         )
         self.ssh_setup.frame.pack(fill="x", pady=(0, 16), after=self.pairing.frame)
-        self.advanced_button = ctk.CTkButton(
+        self.advanced_button = glass(ctk.CTkButton)(
             self.fields, text=t("pairing.manual"), height=36, anchor="w",
             fg_color="transparent", hover_color=theme.field_border,
             text_color=theme.accent, font=(theme.ui_font_family, 12),

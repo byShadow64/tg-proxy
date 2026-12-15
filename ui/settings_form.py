@@ -11,6 +11,7 @@ from proxy import __version__, coerce_domain_list
 from proxy.project import REPOSITORY_URL
 from proxy.balancer import balancer
 from utils.update_check import RELEASES_PAGE_URL, get_status, run_check
+from ui.glass import glass
 from ui.helper_form import HelperForm, validate_helper_values
 from ui.background_task import BackgroundTask
 from ui.external_links import open_release_page
@@ -22,7 +23,7 @@ from ui.ctk_controls import (
     create_entry, create_checkbox, create_label, create_labeled_entry,
     create_action_button, create_config_section, create_combobox,
 )
-from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label, glass_highlight, glass_panel
+from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label, glass_panel
 from ui.icons import icon_image
 from ui.ctk_tooltip import attach_ctk_tooltip, attach_tooltip_to_widgets
 from ui.settings import validate_settings
@@ -131,7 +132,7 @@ def install_tray_config_form(
         unselected_hover_color=theme.surface_alt,
         text_color=theme.text_primary, text_color_disabled=theme.text_secondary,
     )
-    navigation.pack(fill="x", padx=2, pady=2)
+    navigation.pack(fill="x", padx=8, pady=5)
     for tab in navigation.winfo_children():
         if isinstance(tab, ctk.CTkButton):
             enable_ctk_button_keyboard(tab, focus_color=theme.accent)
@@ -222,14 +223,11 @@ def install_tray_config_form(
 def _create_header(ctk, frame, theme):
     panel = glass_panel(ctk, frame, theme, tint=theme.glass_glow, radius=20)
     panel.pack(fill="x")
-    glass_highlight(ctk, panel, theme)
     header = ctk.CTkFrame(panel, fg_color="transparent")
     header.pack(fill="x", padx=14, pady=(9, 0))
-    icon_tile = glass_panel(ctk, header, theme, tint=theme.accent_soft, radius=13)
-    icon_tile.pack(side="left", padx=(0, 10))
     ctk.CTkLabel(
-        icon_tile, text="", image=icon_image("logo", theme, 28, color="accent"), width=44, height=44,
-    ).pack()
+        header, text="", image=icon_image("logo", theme, 48, color="accent"), width=48, height=48,
+    ).pack(side="left", padx=(0, 12))
     title_block = ctk.CTkFrame(header, fg_color="transparent")
     title_block.pack(side="left", fill="x", expand=True)
     create_label(ctk, title_block, theme, "TG Proxy", size=12, bold=True,
@@ -245,7 +243,7 @@ def _create_header(ctk, frame, theme):
         version_plate, text=f"v{__version__}",
         font=(theme.mono_font_family, 12),
         text_color=theme.text_secondary, anchor="e",
-    ).pack(padx=8)
+    ).pack(padx=9, pady=2)
     subtitle = create_label(
         ctk, panel, theme, t("settings.subtitle"), size=12,
         justify="left", wraplength=480,
@@ -476,7 +474,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
                 cancellable=True,
             )
 
-    _cf_test_widget = ctk.CTkButton(
+    _cf_test_widget = glass(ctk.CTkButton)(
         cf_row, text=t("button.test"), width=74, height=34,
         font=(theme.ui_font_family, 13), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -511,7 +509,7 @@ def _create_cfproxy(ctk, frame, theme, cfg, default_config, no_secure_var):
     cf_custom_cb.pack(side="left", padx=(0, 10))
     attach_ctk_tooltip(cf_custom_cb, t("tip.cfproxy_user_domain_cb"))
 
-    ctk.CTkButton(
+    glass(ctk.CTkButton)(
         cf_custom_row, text="?", width=28, height=32,
         font=(theme.ui_font_family, 14), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -603,7 +601,7 @@ def _create_cfworker(ctk, frame, theme, cfg, default_config, no_secure_var):
             cancellable=True,
         )
 
-    ctk.CTkButton(
+    glass(ctk.CTkButton)(
         cf_worker_input, text="?", width=28, height=32,
         font=(theme.ui_font_family, 14), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -611,7 +609,7 @@ def _create_cfworker(ctk, frame, theme, cfg, default_config, no_secure_var):
         command=lambda: webbrowser.open(_get_doc_url("CfWorker")),
     ).pack(side="right")
 
-    _cfworker_test_widget = ctk.CTkButton(
+    _cfworker_test_widget = glass(ctk.CTkButton)(
         cf_worker_row, text=t("button.test"), width=74, height=34,
         font=(theme.ui_font_family, 13), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -702,7 +700,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
             lambda: check_button.configure(state="normal"),
         )
 
-    check_button = ctk.CTkButton(
+    check_button = glass(ctk.CTkButton)(
         upd_inner, text=t("button.check_updates"), height=32,
         font=(theme.ui_font_family, 13), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -712,7 +710,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
     upd_btn_row = ctk.CTkFrame(upd_inner, fg_color="transparent")
     upd_btn_row.pack(fill="x")
     upd_btn_row.grid_columnconfigure(0, weight=1)
-    release_button = ctk.CTkButton(
+    release_button = glass(ctk.CTkButton)(
         upd_btn_row, text=t("button.open_release"), height=32,
         font=(theme.ui_font_family, 13), corner_radius=8,
         fg_color=theme.field_bg, hover_color=theme.field_border,
@@ -720,7 +718,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
         border_color=theme.field_border,
     )
     release_button.grid(row=0, column=0, sticky="ew")
-    update_button = ctk.CTkButton(
+    update_button = glass(ctk.CTkButton)(
         upd_btn_row, text=t("button.update"), height=32,
         font=(theme.ui_font_family, 13, "bold"), corner_radius=8,
         fg_color=theme.accent, hover_color=theme.accent_hover,

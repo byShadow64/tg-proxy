@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from tkinter import TclError
 
+from ui.glass import glass
 from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, glass_panel
 from ui.ctk_tooltip import attach_tooltip_to_widgets
 
@@ -62,7 +63,7 @@ def create_action_button(ctk, parent, theme, *, primary=False, **options):
         "text_color_disabled": theme.text_muted,
     }
     styles.update(options)
-    button = ctk.CTkButton(parent, **styles)
+    button = glass(ctk.CTkButton, primary=primary)(parent, **styles)
     enable_ctk_button_keyboard(button, focus_color=theme.text_primary if primary else theme.accent)
     return button
 

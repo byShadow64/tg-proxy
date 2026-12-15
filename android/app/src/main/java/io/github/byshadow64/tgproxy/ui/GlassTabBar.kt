@@ -58,8 +58,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -230,19 +230,19 @@ internal fun GlassTabBar(
     val currentTab by rememberUpdatedState(selected)
     val selectTab by rememberUpdatedState(onTabSelected)
     val dropTab by rememberUpdatedState(onTabDropped)
-    val selectedTint = if (dark) lerp(colors.primary, Color.White, 0.15f) else colors.primary
+    val selectedTint = if (dark) Color.White else colors.primary
 
     val railTint = Brush.verticalGradient(
         listOf(
-            if (dark) Color(0xFF23384E).copy(alpha = 0.64f) else Color(0xFFF6FBFF).copy(alpha = 0.72f),
-            if (dark) Color(0xFF0C1C30).copy(alpha = 0.70f) else Color(0xFFE1EDF5).copy(alpha = 0.70f),
+            if (dark) Color(0xFF145C47).copy(alpha = 0.85f) else Color(0xFFF8FFFE).copy(alpha = 0.81f),
+            if (dark) Color(0xFF00271F).copy(alpha = 0.83f) else Color(0xFFD8F4EF).copy(alpha = 0.84f),
         ),
     )
     val railEdge = Brush.verticalGradient(
         listOf(
-            Color.White.copy(alpha = if (dark) 0.33f else 0.88f),
-            colors.outline.copy(alpha = if (dark) 0.21f else 0.24f),
-            Color.White.copy(alpha = if (dark) 0.23f else 0.65f),
+            Color.White.copy(alpha = if (dark) 0.66f else 0.98f),
+            colors.outline.copy(alpha = if (dark) 0.39f else 0.24f),
+            (if (dark) colors.primary else Color.White).copy(alpha = 0.68f),
         ),
     )
     Box(
@@ -323,9 +323,9 @@ internal fun GlassTabBar(
             ) {
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
                     Box(Modifier.clip(railShape)) {
-                        val platter = lerp(colors.surfaceVariant, colors.primary, if (dark) 0.11f else 0.17f)
+                        val platter = if (dark) Color(0xFF006341) else Color(0xFFACF7D5)
                         Box(Modifier.matchParentSize().drawBehind {
-                            drawRect(platter, alpha = 0.90f * (1f - geometry().lift))
+                            drawRect(platter, alpha = 0.98f * (1f - geometry().lift))
                         })
                         lensBackdrop(Modifier.matchParentSize().graphicsLayer { alpha = geometry().lift }) { geometry().lift }
                         Box(Modifier.matchParentSize().lensSheen(dark) { geometry().lift })
@@ -414,9 +414,20 @@ private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache
         0.55f to Color.Transparent,
         1f to Color.White.copy(alpha = if (dark) 0.09f else 0.21f),
     )
+    val flash = if (dark) Color(0xFF6DFFBB) else Color.White
+    val flare = listOf(flash.copy(alpha = 0.87f), flash.copy(alpha = 0f))
+    val r = size.height.coerceAtLeast(1f)
+    val upper = Brush.radialGradient(flare, Offset(size.width * 0.24f, -0.07f * r), radius = r * 0.54f)
+    val lower = Brush.radialGradient(flare, Offset(size.width * 0.76f, 1.08f * r), radius = r * 0.43f)
+    // Keep the bright lower reflection on the rim, clear of the tab label at any font scale.
+    val rimScale = (10.dp.toPx() / r).coerceAtMost(1f)
     onDrawBehind {
         val raised = lift()
-        if (raised > 0.01f) drawRect(sheen, alpha = raised)
+        drawRect(sheen)
+        drawRect(upper, alpha = 1f - raised)
+        scale(1f, rimScale, pivot = Offset(0f, r)) {
+            drawRect(lower, alpha = 1f - raised)
+        }
     }
 }
 
@@ -428,13 +439,11 @@ private fun Modifier.lensRim(dark: Boolean, lift: () -> Float) = drawWithCache {
         0f to Color.White.copy(alpha = if (dark) 0.56f else 0.78f),
         0.34f to Color.White.copy(alpha = if (dark) 0.15f else 0.31f),
         0.66f to Color.White.copy(alpha = if (dark) 0.07f else 0.16f),
-        1f to Color(0xFFD8F6F4).copy(alpha = if (dark) 0.42f else 0.63f),
+        1f to (if (dark) Color(0xFFBDFFDC) else Color.White).copy(alpha = 0.88f),
     )
+    val stroke = Stroke(width)
     onDrawBehind {
-        val raised = lift()
-        if (raised > 0.01f) {
-            drawRoundRect(edge, Offset(inset, inset), inner, CornerRadius(inner.minDimension / 2f),
-                style = Stroke(width), alpha = raised)
-        }
+        drawRoundRect(edge, Offset(inset, inset), inner, CornerRadius(inner.minDimension / 2f),
+            style = stroke, alpha = 0.85f + lift() * 0.15f)
     }
 }

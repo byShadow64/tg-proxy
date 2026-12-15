@@ -1,6 +1,8 @@
 package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalConfiguration
@@ -33,6 +37,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.TRAFFIC_HISTORY_SIZE
 import java.text.NumberFormat
@@ -41,24 +46,25 @@ import java.util.Locale
 @Composable
 internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    val samples = metrics.trafficHistory.takeLast(TRAFFIC_HISTORY_SIZE)
-    val upload = samples.map(TrafficRate::sentBytesPerSecond)
-    val download = samples.map(TrafficRate::receivedBytesPerSecond)
+    val (upload, download) = remember(metrics.trafficHistory) {
+        val samples = metrics.trafficHistory.takeLast(TRAFFIC_HISTORY_SIZE)
+        samples.map(TrafficRate::sentBytesPerSecond) to samples.map(TrafficRate::receivedBytesPerSecond)
+    }
     // Both graphs use the same scale within the displayed time window.
     val peak = maxOf(1L, upload.maxOrNull() ?: 0L, download.maxOrNull() ?: 0L)
 
     GlassPanel(
         modifier = modifier.fillMaxWidth().testTag("network_speed"),
-        radius = 26.dp,
+        radius = 22.dp,
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+            Row(Modifier.padding(start = 4.dp), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                 Speedometer(colors.primary)
                 Text(
                     stringResource(R.string.ui_speed_title),
                     modifier = Modifier.semantics { heading() },
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                 )
             }
             BoxWithConstraints {
@@ -66,9 +72,10 @@ internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier)
                     SpeedPanel(it, true, upload, metrics.bytesSent, peak, colors.secondary)
                 }
                 val receive: @Composable (Modifier) -> Unit = {
-                    SpeedPanel(it, false, download, metrics.bytesReceived, peak, colors.primary)
+                    SpeedPanel(it, false, download, metrics.bytesReceived, peak,
+                        if (colors.background.luminance() < 0.42f) Color(0xFF79FF99) else colors.primary)
                 }
-                if (maxWidth < 278.dp || LocalDensity.current.fontScale >= 1.5f) {
+                if (maxWidth < 278.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         send(Modifier.fillMaxWidth())
                         receive(Modifier.fillMaxWidth())
@@ -98,8 +105,9 @@ private fun SpeedPanel(
     val (rateValue, rateUnit) = trafficAmount(samples.lastOrNull() ?: 0L)
     val (totalValue, totalUnit) = trafficAmount(total)
     val unit = stringResource(R.string.ui_speed_per_second, rateUnit)
-    val unitStyle = MaterialTheme.typography.labelLarge
+    val unitStyle = MaterialTheme.typography.titleSmall
     val body = MaterialTheme.typography.labelMedium
+    val dark = colors.background.luminance() < 0.42f
     Column(
         modifier.testTag("${direction}_speed").glassSurface(radius = 18.dp, tint = color, inset = true),
     ) {
@@ -115,7 +123,7 @@ private fun SpeedPanel(
                     color = colors.onSurfaceVariant,
                 )
             }
-            Text(
+            BasicText(
                 buildAnnotatedString {
                     append(rateValue)
                     withStyle(SpanStyle(color = colors.onSurfaceVariant, fontSize = unitStyle.fontSize)) {
@@ -124,8 +132,11 @@ private fun SpeedPanel(
                     }
                 },
                 modifier = Modifier.testTag("${direction}_rate"),
-                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontFeatureSettings = "tnum", fontWeight = FontWeight.Bold, color = colors.onSurface,
+                ),
+                maxLines = 1,
+                autoSize = TextAutoSize.StepBased(minFontSize = 14.sp, maxFontSize = 24.sp, stepSize = 1.sp),
             )
             Text(
                 stringResource(R.string.ui_speed_total, totalValue, totalUnit),
@@ -134,12 +145,12 @@ private fun SpeedPanel(
                 color = colors.onSurfaceVariant,
             )
         }
-        TrafficGraph(samples, peak, color, Modifier.fillMaxWidth().height(47.dp))
+        TrafficGraph(samples, peak, color, dark, Modifier.fillMaxWidth().height(38.dp))
     }
 }
 
 @Composable
-private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, modifier: Modifier) {
+private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, dark: Boolean, modifier: Modifier) {
     Canvas(modifier) {
         val baseline = (size.height - 6.dp.toPx()).coerceAtLeast(0f)
         if (samples.none { it > 0L }) {
@@ -173,8 +184,13 @@ private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, modifier
             lineTo(0f, size.height)
             close()
         }
-        drawPath(fill, Brush.verticalGradient(listOf(color.copy(alpha = 0.25f), color.copy(alpha = 0.06f))))
-        drawPath(line, color, style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
+        val glow = if (dark) color else color.copy(alpha = 0.55f)
+        drawPath(fill, Brush.verticalGradient(listOf(glow.copy(alpha = if (dark) 0.54f else 0.25f),
+            glow.copy(alpha = 0.02f))))
+        drawPath(line, glow, alpha = 0.09f, style = Stroke(width = 8.dp.toPx(), cap = StrokeCap.Round))
+        drawPath(line, glow, alpha = 0.20f, style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round))
+        drawPath(line, if (dark) lerp(color, Color.White, 0.59f) else color,
+            style = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round))
     }
 }
 

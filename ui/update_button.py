@@ -8,7 +8,9 @@ from tkinter import TclError
 from proxy import __version__
 from proxy.project import REPOSITORY
 from proxy.utils import human_bytes
+from ui.glass import glass
 from ui.background_task import BackgroundTask
+from ui.ctk_theme import enable_ctk_button_keyboard
 from ui.i18n import get_language, t
 from ui.icons import icon_image
 from ui.external_links import open_release_page
@@ -31,7 +33,7 @@ class SidebarUpdates:
         self._progress = update_progress.get_progress()
         self._animating = False
         self._closed = False
-        self.button = ctk.CTkButton(
+        self.button = glass(ctk.CTkButton)(
             self.frame, text="", height=48, width=142, corner_radius=12,
             font=(theme.ui_font_family, 11, "bold"),
             fg_color=theme.accent_soft, hover_color=theme.field_border,
@@ -41,6 +43,7 @@ class SidebarUpdates:
             command=self.check,
         )
         self.button.pack(fill="x")
+        enable_ctk_button_keyboard(self.button, focus_color=theme.accent)
         self.source = ctk.CTkLabel(
             self.frame, text=REPOSITORY, anchor="w", height=16,
             font=(theme.ui_font_family, 9), text_color=theme.text_muted,
@@ -64,12 +67,13 @@ class SidebarUpdates:
         )
         self.progress_details.pack(fill="x", pady=(6, 0))
         self.progress_bar.bind("<Destroy>", self._stop_animation, add="+")
-        self.action = ctk.CTkButton(
+        self.action = glass(ctk.CTkButton, primary=True)(
             self.frame, text="", height=34, width=142, corner_radius=8,
             fg_color=theme.accent, hover_color=theme.accent_hover,
             text_color=theme.on_accent, text_color_disabled=theme.text_muted,
             font=(theme.ui_font_family, 11, "bold"), command=self.open_update,
         )
+        enable_ctk_button_keyboard(self.action, focus_color=theme.text_primary)
         parent.winfo_toplevel().bind("<Destroy>", self._on_destroy, add="+")
         self._render()
 
