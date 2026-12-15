@@ -30,6 +30,19 @@ class UpdateTransportTest {
         catch (failure: UpdateException) { assertEquals(code, failure.code); assertNull(failure.cause) }
     }
 
+    @Test fun stableUsesSeparateHttpsPath() {
+        val bytes = "stable metadata".toByteArray()
+        TlsFixture.server { peer ->
+            assertEquals("GET /android-stable/latest.json HTTP/1.1", request(peer))
+            reply(peer, bytes)
+        }.use { server ->
+            val client = HttpsUpdateTransport("https://localhost:${server.port}", TlsFixture.clientFactory,
+                channel = AndroidUpdateChannel.STABLE)
+            assertArrayEquals(bytes, client.fetchManifest())
+            server.assertSuccess()
+        }
+    }
+
     @Test fun realHttpsMetadataUsesExactPathAndVerifiedTls() {
         val bytes = UpdateFixture.signed()
         TlsFixture.server { peer ->

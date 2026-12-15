@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from http.client import HTTPException
@@ -21,7 +22,7 @@ from proxy.http_transport import response_with_deadline as _response_with_deadli
 from proxy.utils import build_github_opener
 from proxy.project import REPOSITORY as REPO
 from utils.update_manifest import (
-    MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, validate_https_url, verify_manifest,
+    ASSET_NAMES, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, validate_https_url, verify_manifest,
     version_gt as _semver_gt,
 )
 
@@ -37,6 +38,9 @@ log = logging.getLogger("tg-updater")
 _SHA256 = re.compile(r"sha256:([0-9a-f]{64})", re.IGNORECASE)
 _GITHUB_VERSION = re.compile(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){1,2}(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 _MAX_NOTES_CHARS = 32_768
+_MANIFEST_RETRY_SECONDS = 60
+_check_lock = threading.Lock()
+_check_generation = 0
 _state: Dict[str, Any] = {
     "checked": False,
     "has_update": False,
@@ -49,6 +53,7 @@ _state: Dict[str, Any] = {
     "assets": [],
     "source": None,
     "github_result": None,
+    "installer": None,
 }
 
 
@@ -277,7 +282,16 @@ def _log_check_result(state, current_version):
         return
     source = "GitHub" if state["source"] == "github" else "резервный сервер"
     current, latest = _log_version(current_version), _log_version(state["latest"])
-    if state["has_update"]:
+    if state.get("installer") in {"pending", "unavailable", "rejected", "error"}:
+        explanation = {
+            "pending": "подписанные данные ещё не опубликованы",
+            "unavailable": "нет подписанного файла для этой сборки",
+            "rejected": "проверка подписи или файла не пройдена, установка заблокирована",
+            "error": "подписанные данные недоступны из-за ошибки запроса",
+        }[state["installer"]]
+        log.info("Проверка обновлений завершена: обнаружена версия %s, %s (источник: %s)",
+                 latest, explanation, source)
+    elif state["has_update"]:
         log.info("Проверка обновлений завершена: доступна версия %s "
                  "(установлена %s; источник: %s)", latest, current, source)
     elif state["ahead_of_release"]:
@@ -288,14 +302,17 @@ def _log_check_result(state, current_version):
                  "(установлена версия %s; источник: %s)", current, source)
 
 
-def run_check(current_version: str, server_url: Optional[str] = None) -> None:
-    """Publish the complete result at once; no persistent cache or error cooldown."""
-    global _state
+def run_check(current_version: str, server_url: Optional[str] = None) -> Optional[ManifestRetry]:
+    """Discover once. Only a delayed Windows publication can return a one-shot retry."""
+    global _state, _check_generation
+    with _check_lock:
+        _check_generation += 1
+        generation = _check_generation
     state = {
         "checked": True, "has_update": False, "ahead_of_release": False,
         "latest": None, "notes": "", "html_url": RELEASES_PAGE_URL, "error": None,
         "http_status": None, "assets": [], "source": None,
-        "github_result": None,
+        "github_result": None, "installer": None,
     }
     backup_url = UPDATE_MANIFEST_URL if server_url is None else server_url
     primary, primary_error = None, None
@@ -339,7 +356,43 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
         else:
             state["github_result"] = "check_failed"
             log.warning("Проверка GitHub не удалась (%s)", _failure_reason(exc))
+    _resolve_release(state, current_version, primary, primary_error, backup_url)
+    with _check_lock:
+        if generation != _check_generation:
+            return None
+        _state = state
+    _log_check_result(state, current_version)
+    if state["installer"] == "pending":
+        return ManifestRetry(generation, current_version, backup_url)
+    return None
+
+
+def _authorize_github_assets(primary, backup, windows_names):
+    """Match only the same version. Conflicting EXE metadata blocks both URLs."""
+    if backup.get("notes"):
+        primary["notes"] = backup["notes"]
+    signed_assets = {a["name"]: a for a in backup["assets"]}
+    for asset in primary["assets"]:
+        candidate = signed_assets.get(asset["name"])
+        if candidate is None:
+            continue
+        try:
+            signed = _matching_signed_asset(asset, backup)
+        except ValueError:
+            # Missing GitHub digest alone still allows the signed server URL.
+            if (primary["has_update"] and asset["name"] in windows_names
+                    and (asset.get("digest") or asset.get("size", candidate["size"]) != candidate["size"])):
+                raise
+            continue
+        if "_signed_manifest" in signed:
+            asset.update(size=signed["size"], _signed_manifest=signed["_signed_manifest"])
+
+
+def _resolve_release(state, current_version, primary, primary_error, backup_url):
     chosen = primary
+    windows_names = {name for name in _compatible_asset_names()
+                     if name and name.startswith("TgWsProxy_windows")}
+    installer = "unavailable"
     need_backup = primary is None or not primary["has_update"] or not _installable(primary["assets"])
     if backup_url and need_backup:
         if state["github_result"] == "no_public_release":
@@ -358,15 +411,13 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
             backup.update(has_update=_version_gt(latest, current_version),
                           ahead_of_release=_version_gt(current_version, latest))
             if primary is not None:
-                if latest == primary["latest"] and backup.get("notes"):
-                    primary["notes"] = backup["notes"]
-                for asset in primary["assets"]:
-                    try:
-                        signed = _matching_signed_asset(asset, backup)
-                    except ValueError:
-                        continue
-                    if "_signed_manifest" in signed:
-                        asset.update(size=signed["size"], _signed_manifest=signed["_signed_manifest"])
+                if (primary["has_update"] and windows_names & ASSET_NAMES
+                        and (_version_gt(primary["latest"], latest)
+                             or (primary["latest"] == latest
+                                 and not any(a["name"] in windows_names for a in backup["assets"])))):
+                    installer = "pending"
+                if latest == primary["latest"]:
+                    _authorize_github_assets(primary, backup, windows_names)
             if (primary is None or _version_gt(latest, primary["latest"])
                     or (not _version_gt(primary["latest"], latest)
                         and backup["has_update"] and _installable(backup["assets"])
@@ -376,11 +427,23 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
                 log.info("Проверка обновлений: сохраняем результат GitHub; "
                          "резервный сервер не предлагает предпочтительного релиза")
         except (OSError, ValueError, HTTPException) as exc:
+            if isinstance(exc, ValueError):
+                installer = "rejected"
+            elif isinstance(exc, HTTPError) and exc.code == 404 and windows_names & ASSET_NAMES:
+                installer = "pending"
+            else:
+                installer = "error"
             if primary is None:
                 primary_error = exc
             log.warning("Проверка резервного сервера не удалась (%s)", _failure_reason(exc))
     if chosen is not None:
         state.update(chosen)
+        if state["has_update"] and windows_names:
+            if installer == "rejected":
+                state["assets"] = []
+            elif _installable(state["assets"]):
+                installer = "ready"
+            state["installer"] = installer
         # Immutable snapshots carry enough context for a later download retry.
         for asset in state["assets"]:
             asset.update(current_version=current_version, manifest_url=backup_url)
@@ -391,8 +454,67 @@ def run_check(current_version: str, server_url: Optional[str] = None) -> None:
         exc = primary_error
         code = getattr(exc, "code", None)
         state["http_status"] = code if isinstance(code, int) else None
-    _state = state
-    _log_check_result(state, current_version)
+
+
+class ManifestRetry:
+    """A fresh check supersedes older results, including an in-flight retry."""
+
+    def __init__(self, generation: int, current_version: str, backup_url: str):
+        self.generation = generation
+        self.current_version = current_version
+        self.backup_url = backup_url
+        self._used = False
+
+    def run(self, cancel=None, *, enabled=lambda: True) -> bool:
+        """Wait on a worker, then check only the signed manifest, at most once."""
+        global _state
+        from utils import update_progress
+
+        with _check_lock:
+            if self._used or self.generation != _check_generation:
+                return False
+            self._used = True
+        cancel = cancel or threading.Event()
+        if (not enabled() or cancel.wait(_MANIFEST_RETRY_SECONDS)
+                or not enabled() or update_progress.get_progress()["active"]):
+            self._cancel()
+            return False
+        with _check_lock:
+            if self.generation != _check_generation:
+                return False
+            primary = get_status()
+        log.info("Проверка обновлений: повторно запрашиваем подписанный манифест")
+        state = dict(primary)
+        _resolve_release(state, self.current_version, primary, None, self.backup_url)
+        if state["installer"] == "pending":
+            state["installer"] = "unavailable"
+        if cancel.is_set() or not enabled() or update_progress.get_progress()["active"]:
+            self._cancel()
+            return False
+        with _check_lock:
+            if self.generation != _check_generation:
+                return False
+            _state = state
+        _log_check_result(state, self.current_version)
+        return state["installer"] == "ready"
+
+    def _cancel(self):
+        global _state
+        with _check_lock:
+            if self.generation == _check_generation and _state.get("installer") == "pending":
+                _state = dict(_state, installer="unavailable")
+
+
+class DownloadIntegrityError(OSError):
+    """A completed response contradicts the expected checksum or size."""
+
+
+def reject_installer(asset):
+    """Withdraw only the matching discovery offer after a verification failure."""
+    global _state
+    with _check_lock:
+        if _state.get("installer") == "ready" and asset in _state["assets"]:
+            _state = dict(_state, installer="rejected", assets=[])
 
 
 def _notify(callback, *arguments):
@@ -459,16 +581,16 @@ def download_asset(
                     break
                 count += len(chunk)
                 if count > (size if size is not None else MAX_ASSET_BYTES):
-                    raise OSError("Release asset exceeds its expected size")
+                    raise DownloadIntegrityError("Release asset exceeds its expected size")
                 out.write(chunk)
                 sha.update(chunk)
                 reporter.emit(count)
         reporter.finish(count)
         _notify(on_verifying)
         if size is not None and count != size:
-            raise OSError("Release asset size does not match")
+            raise DownloadIntegrityError("Release asset size does not match")
         if sha.hexdigest() != expected[1].lower():
-            raise OSError("SHA-256 checksum does not match the release asset")
+            raise DownloadIntegrityError("SHA-256 checksum does not match the release asset")
         return path
     except BaseException:
         reporter.finish(count)
@@ -505,6 +627,8 @@ def download_release_asset(
 
     try:
         return download(asset), dict(asset)
+    except DownloadIntegrityError:
+        raise  # Never hide a checksum or size violation behind a mirror retry.
     except (OSError, ValueError, HTTPException):
         url = asset.get("manifest_url") or UPDATE_MANIFEST_URL
         if asset.get("source") != "github" or not url:

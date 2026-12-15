@@ -15,6 +15,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import io.github.byshadow64.tgproxy.core.AndroidUpdateManifest
+import io.github.byshadow64.tgproxy.core.AndroidUpdateChannel
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.core.HttpsUpdateTransport
 import io.github.byshadow64.tgproxy.core.UpdateException
@@ -33,11 +34,15 @@ data class UpdateUiState(
     val version: String = "", val notes: String = "", val bytes: Long = 0, val total: Long = 0,
     val automatic: Boolean = true, val wifiDownload: Boolean = true,
     val errorRes: Int = 0, val lastChecked: Long = 0,
+    val stableChannel: Boolean = BuildConfig.STABLE,
 ) {
     val busy get() = phase in setOf(UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING, UpdatePhase.INSTALLING)
 }
 
 internal object UpdatePolicy {
+    fun channel(stableBuild: Boolean, stableSelected: Boolean): AndroidUpdateChannel =
+        if (stableBuild || stableSelected) AndroidUpdateChannel.STABLE else AndroidUpdateChannel.DEV
+
     fun isLauncherStart(action: String?, launcherCategory: Boolean, restoring: Boolean): Boolean =
         action == Intent.ACTION_MAIN && launcherCategory && !restoring
 
@@ -94,7 +99,7 @@ object UpdateManager {
     }
     private val apk get() = File(directory, "verified.apk")
     private val metadata get() = File(directory, "manifest.json")
-    private val transport = HttpsUpdateTransport()
+    private val channel get() = UpdatePolicy.channel(BuildConfig.STABLE, state.value.stableChannel)
 
     internal fun cancelLegacyJobs(cancelJob: (Int) -> Unit) {
         // Jobs persisted by older releases can survive a package update.
@@ -110,7 +115,9 @@ object UpdateManager {
             return
         }
         context = value.applicationContext
+        val selected = preferences.getBoolean("stable_channel", false)
         mutable.value = UpdateUiState(automatic = preferences.getBoolean("automatic", true),
+            stableChannel = BuildConfig.STABLE || selected,
             wifiDownload = preferences.getBoolean("wifi", true), lastChecked = preferences.getLong("checked", 0))
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel("updates", context.getString(R.string.update_title), NotificationManager.IMPORTANCE_DEFAULT))
@@ -118,10 +125,17 @@ object UpdateManager {
             try {
                 // A cold receiver may be delivering a committed session's result. Keep only its matching record.
                 reconcileSessions(incomingSession)
+                // A manual APK upgrade can replace a dev build with a stable one.
+                // Discard the previous channel's pending offer before restoring it.
+                if (BuildConfig.STABLE && !selected) {
+                    cleanupFiles()
+                    kotlin.check(preferences.edit().putBoolean("stable_channel", true).remove("checked").commit())
+                    mutable.update { it.copy(lastChecked = 0) }
+                }
                 // No transfer exists in a newly created process; remove partials left by process death.
                 clearPartialFiles()
                 if (metadata.isFile && metadata.length() in 1..AndroidUpdateProtocol.MAX_METADATA_BYTES.toLong()) {
-                    val candidate = AndroidUpdateProtocol.verify(metadata.readBytes())
+                    val candidate = AndroidUpdateProtocol.verify(metadata.readBytes(), channel = channel)
                     acceptVersion(candidate)
                     if (candidate.versionCode > installedCode() && candidate.minSdk <= Build.VERSION.SDK_INT) {
                         manifest = candidate
@@ -190,14 +204,36 @@ object UpdateManager {
         return launchTask("manual", done) { checkOffer(it, atStartup = false) }
     }
 
+    fun selectChannel(stable: Boolean) {
+        if (BuildConfig.STABLE || !initializedReady.isCompleted || state.value.stableChannel == stable) return
+        launchTask("channel") { token ->
+            try {
+                val previous = state.value
+                if (!preferences.edit().putBoolean("stable_channel", stable).remove("checked").commit()) {
+                    preferences.edit().putBoolean("stable_channel", previous.stableChannel)
+                        .putLong("checked", previous.lastChecked).apply()
+                    mutable.update { it.copy(errorRes = R.string.update_verification_error) }
+                    return@launchTask
+                }
+                mutable.update { UpdateUiState(automatic = it.automatic, wifiDownload = it.wifiDownload,
+                    stableChannel = stable, phase = UpdatePhase.CHECKING) }
+                cleanupFiles()
+                checkOffer(token, atStartup = false)
+            } catch (error: Exception) {
+                failure(error, token)
+            }
+        }
+    }
+
     private fun checkOffer(cancellation: AtomicBoolean, atStartup: Boolean) {
         var keepCachedAction = state.value.hasCachedAction
         mutable.update { it.copy(phase = UpdatePhase.CHECKING, errorRes = 0) }
         try {
-            val candidate = AndroidUpdateProtocol.verify(transport.fetchManifest {
+            val requested = channel
+            val candidate = AndroidUpdateProtocol.verify(HttpsUpdateTransport(requested).fetchManifest {
                 if (atStartup && !state.value.automatic) cancellation.set(true)
                 cancellation.get()
-            })
+            }, channel = requested)
             kotlin.check(!cancellation.get())
             require(candidate.minSdk <= Build.VERSION.SDK_INT)
             acceptVersion(candidate)
@@ -234,8 +270,8 @@ object UpdateManager {
 
     fun download() {
         if (!initializedReady.isCompleted) return
-        val candidate = manifest ?: return
         launchTask("manual") { token ->
+            val candidate = manifest ?: return@launchTask
             val keepCachedAction = state.value.hasCachedAction
             try { fetch(candidate, token, automatic = false); notifyAvailable() }
             catch (error: Exception) { failure(error, token, keepCachedAction) }
@@ -243,8 +279,7 @@ object UpdateManager {
     }
 
     private fun fetch(candidate: AndroidUpdateManifest, token: AtomicBoolean, automatic: Boolean) {
-        require(candidate.versionCode > installedCode())
-        acceptVersion(candidate)
+        reverifyOffer(candidate)
         if (apk.isFile) {
             try {
                 validateApk(apk, candidate, token)
@@ -263,7 +298,7 @@ object UpdateManager {
         }
         kotlin.check(!cancelled())
         mutable.update { it.copy(phase = UpdatePhase.DOWNLOADING, bytes = 0, total = candidate.size, errorRes = 0) }
-        transport.download(candidate, apk, ::cancelled) { received, total ->
+        HttpsUpdateTransport(channel).download(candidate, apk, ::cancelled) { received, total ->
             mutable.update { it.copy(bytes = received, total = total) }
         }
         mutable.update { it.copy(phase = UpdatePhase.VERIFYING) }
@@ -276,17 +311,20 @@ object UpdateManager {
     }
 
     private fun acceptVersion(candidate: AndroidUpdateManifest) {
-        val highest = preferences.getLong("highest_code", 0)
-        val hash = preferences.getString("highest_hash", null)
+        // Keep the original dev high-water mark. Builds share an increasing
+        // installed versionCode, while each signed feed advances independently.
+        val prefix = if (channel == AndroidUpdateChannel.STABLE) "stable_" else ""
+        val highest = preferences.getLong(prefix + "highest_code", 0)
+        val hash = preferences.getString(prefix + "highest_hash", null)
         require(UpdatePolicy.acceptsVersion(candidate.versionCode, candidate.sha256, highest, hash))
         if (candidate.versionCode > highest) {
-            kotlin.check(preferences.edit().putLong("highest_code", candidate.versionCode)
-                .putString("highest_hash", candidate.sha256).commit())
+            kotlin.check(preferences.edit().putLong(prefix + "highest_code", candidate.versionCode)
+                .putString(prefix + "highest_hash", candidate.sha256).commit())
         }
     }
 
     private fun reverifyOffer(candidate: AndroidUpdateManifest): AndroidUpdateManifest =
-        AndroidUpdateProtocol.verify(candidate.encoded()).also {
+        AndroidUpdateProtocol.verify(candidate.encoded(), channel = channel).also {
             require(it.versionCode > installedCode() && it.minSdk <= Build.VERSION.SDK_INT)
             acceptVersion(it)
         }

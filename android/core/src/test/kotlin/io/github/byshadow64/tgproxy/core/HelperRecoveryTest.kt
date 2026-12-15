@@ -70,11 +70,17 @@ class HelperRecoveryTest {
 
     @Test fun busyRetriesOnceWithSameLeaseBeforeRelay() {
         val events = exercise(listOf("BZ", "OK"))
+        assertEquals(1, events.count { it.code == EventCode.HELPER_BUSY_RETRY })
+        assertTrue(events.indexOfFirst { it.code == EventCode.HELPER_BUSY_RETRY } <
+            events.indexOfFirst { it.code == EventCode.ROUTE_CONNECTED })
         assertEquals(1, events.count { it.code == EventCode.ROUTE_CONNECTED })
         assertFalse(events.any { it.code == EventCode.HELPER_BUSY || it.code == EventCode.HELPER_REJECTED })
         val full = exercise(listOf("BZ", "BZ"))
+        assertEquals(1, full.count { it.code == EventCode.HELPER_BUSY_RETRY })
         assertEquals(1, full.count { it.code == EventCode.HELPER_BUSY && it.stage == EngineStage.HELPER_AUTH })
-        assertEquals(1, exercise(listOf("BZ"), managed = false).count { it.code == EventCode.HELPER_BUSY })
+        val unmanaged = exercise(listOf("BZ"), managed = false)
+        assertEquals(1, unmanaged.count { it.code == EventCode.HELPER_BUSY })
+        assertFalse(unmanaged.any { it.code == EventCode.HELPER_BUSY_RETRY })
     }
 
     @Test fun stopDuringBusyDelayDoesNotReconnectOrPublishFailure() {

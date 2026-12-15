@@ -17,6 +17,34 @@ from utils.windows_engine import compatible_configuration
 _BUFFER_SIZE = 256 * 1024
 
 
+def test_native_stats_show_only_unambiguous_replies_and_do_not_double_count_workers():
+    from proxy.stats import _Stats
+    from utils.windows_engine import WindowsEngine, _STAT_FIELDS
+
+    stats = _Stats()
+    stats.bytes_down = 31
+    stats.connections_ws = 5
+    engine = WindowsEngine(None, None, None, stats)
+    initial = {key: getattr(stats, key) for key in _STAT_FIELDS}
+    sample = dict(accepted=1, active=1, denied=0, invalid_handshakes=0,
+                  tcp_connections=0, websocket_connections=1, relay_connections=0,
+                  worker_connections=1, helper_connections=0, bytes_up=0, bytes_down=4)
+    engine._apply_stats(sample, initial)
+    assert stats.last_response is None
+    assert stats.connections_ws == 5 and stats.connections_cfproxy == 1
+    sample["bytes_down"] = 48
+    engine._apply_stats(sample, initial)
+    stamp, route = stats.last_response
+    assert stamp and route == "Cloudflare" and stats.bytes_down == 79
+    engine._apply_stats(sample | dict(active=0), initial)
+    assert stats.last_response == (stamp, route)
+    engine._apply_stats(sample | dict(bytes_down=128, tcp_connections=1), initial)
+    assert stats.last_response[1] == ""
+    with pytest.raises(RuntimeError):
+        engine._apply_stats(sample | dict(worker_connections=-1), initial)
+    assert stats.bytes_down == 159
+
+
 def direct(**changes):
     settings = {"fallback_cfproxy": False, "pool_size": 0, "dc_redirects": {}, "secret": "4" * 32}
     return ProxyConfig(**(settings | changes))

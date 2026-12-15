@@ -691,13 +691,14 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
             return False
 
         pc = proxy_config
+        from proxy.stats import stats
+        stats.last_response = None
         log.info("Starting proxy on %s:%d ...", pc.host, pc.port)
         _proxy_stop_requested = threading.Event()
         target = _run_proxy_thread
         arguments = (on_error, _proxy_stop_requested, client_owner)
         _rust_engine = None
         if sys.platform == "win32":
-            from proxy.stats import stats
             from utils.windows_engine import WindowsEngine, bundled_engine, compatible_configuration
 
             executable = bundled_engine()
@@ -900,11 +901,17 @@ def check_update_async(
         if not enabled():
             return
         try:
-            from utils.update_check import RELEASES_PAGE_URL, get_status, run_check
+            from utils.update_check import RELEASES_PAGE_URL, ManifestRetry, get_status, run_check
 
-            run_check(__version__)
+            retry = run_check(__version__)
+            if isinstance(retry, ManifestRetry):
+                # Windows still checks GitHub once on startup. A delayed
+                # publication may refresh the sidebar, never open a late modal.
+                if not retry.run(enabled=enabled) or not cfg.get("auto_install_updates", True):
+                    return
             st = get_status()
-            if not st.get("has_update") or not enabled():
+            if (not st.get("has_update") or not enabled()
+                    or st.get("installer") not in {None, "ready"}):
                 return
             on_update(
                 st.get("latest") or "?",

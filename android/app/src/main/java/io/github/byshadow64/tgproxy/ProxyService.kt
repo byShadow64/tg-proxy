@@ -26,6 +26,7 @@ class ProxyService : Service() {
     private val generation = AtomicInteger()
     private val engine = AtomicReference<ProxyEngineController?>(null)
     private var ticker: Job? = null
+    @Volatile private var replySampler = ReplySampler(elapsedMillis = SystemClock::elapsedRealtime)
     private val sampleRequests = Channel<Unit>(Channel.CONFLATED)
     // onStartCommand and completion below run on Main. Ignored/duplicate commands
     // still advance Android's startId and must not keep an already stopped service alive.
@@ -71,7 +72,17 @@ class ProxyService : Service() {
                 AppRuntime.helperNetworkChanged()
                 when (change) {
                     NetworkChange.REFRESH_ROUTES -> target.refreshRoutes()
-                    NetworkChange.RECONNECT_SESSIONS -> target.networkChanged()
+                    NetworkChange.RECONNECT_SESSIONS -> {
+                        target.networkChanged()
+                        val baseline = target.snapshot()
+                        withContext(Dispatchers.Main.immediate) {
+                            if (generation.get() == run && engine.get() === target) {
+                                val fresh = ReplySampler(baseline, SystemClock::elapsedRealtime)
+                                replySampler = fresh
+                                AppRuntime.metrics(baseline, fresh.sample(baseline), newNetwork = true)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -191,6 +202,7 @@ class ProxyService : Service() {
                 if (replacingProfile && run == generation.get()) runCatching { resumeSettings.save(settings) }
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
+                        replySampler = ReplySampler(elapsedMillis = SystemClock::elapsedRealtime)
                         AppRuntime.running(settings)
                         updateNotification(R.string.service_notification)
                         true
@@ -201,6 +213,7 @@ class ProxyService : Service() {
                 ticker = scope.launch tick@ { while (isActive) {
                     // This snapshot covers earlier requests. New activity can still interrupt the idle wait.
                     sampleRequests.tryReceive()
+                    val replies = replySampler
                     val stats = next.snapshot()
                     if (stats.state == EngineState.STOPPED) {
                         onEngineStopped(run, next)
@@ -208,11 +221,13 @@ class ProxyService : Service() {
                     }
                     updateWakeLock(stats, expectedRun = run)
                     withContext(Dispatchers.Main.immediate) {
-                        if (run == generation.get() && engine.get() === next && AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats)
+                        // A queued snapshot must not restore observations from a previous network.
+                        if (run == generation.get() && engine.get() === next && replies === replySampler &&
+                            AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats, replies.sample(stats))
                     }
-                    if (stats.activeConnections == 0 && AppRuntime.visibleMainActivities.value == 0 &&
-                        AppRuntime.state.value.metrics.trafficHistory.isEmpty()) {
-                        // Keep checking listener health. Activity resumes live sampling immediately.
+                    if (stats.activeConnections == 0 && AppRuntime.visibleMainActivities.value == 0) {
+                        // No need to tick every second just to age an off-screen graph.
+                        // Opening a connection or returning to the app interrupts the wait.
                         withTimeoutOrNull(IDLE_SAMPLE_MS) { sampleRequests.receive() }
                     } else delay(LIVE_SAMPLE_MS)
                 } }

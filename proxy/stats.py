@@ -1,3 +1,5 @@
+import time
+
 from .utils import human_bytes
 
 class _Stats:
@@ -18,10 +20,16 @@ class _Stats:
         self.ws_errors = 0
         self.bytes_up = 0
         self.bytes_down = 0
+        self.last_response = None
         self.pool_hits = 0
         self.pool_misses = 0
         self.cf_pool_hits = 0
         self.cf_pool_misses = 0
+
+    def received(self, count: int, route: str) -> None:
+        # A quick acknowledgement alone does not demonstrate a useful reply.
+        if count > 4:
+            self.last_response = (int(time.time()), route)
 
     def summary(self) -> str:
         pool_total = self.pool_hits + self.pool_misses

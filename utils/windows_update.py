@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 from utils import update_installer as installer
 from utils import update_progress
-from utils.update_check import download_release_asset
+from utils.update_check import DownloadIntegrityError, download_release_asset, reject_installer
 from utils.update_manifest import MAX_MANIFEST_BYTES
 
 _prepare_lock = threading.Lock()
@@ -86,6 +86,7 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
         raise installer.UpdateBusyError("An update installation is already running")
     stage, process, downloaded = None, None, None
     run_id, token = None, ""
+    verifying = False
     try:
         if update_progress.get_progress()["active"]:
             raise installer.UpdateBusyError("An update installation is already running")
@@ -106,6 +107,7 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
         with suppress(OSError):
             stage.chmod(0o700)
         installer.acquire_install_lock(exe.parent, token, stage)
+        verifying = True
         downloaded, actual_asset = download_release_asset(asset, stage, suffix=".exe", require_signed=True,
             progress=lambda count, total: update_progress.set_download(run_id, count, total),
             on_verifying=lambda: update_progress.set_phase(run_id, "verifying"),
@@ -116,6 +118,7 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
             raise ValueError("The download escaped its update workspace")
         update_progress.set_phase(run_id, "verifying")
         digest = installer.verify_payload(downloaded, actual_asset.get("digest"), actual_asset.get("size"))
+        verifying = False
         raw_manifest = actual_asset.get("_signed_manifest")
         if (actual_asset.get("name") == "TgWsProxy_windows.exe"
                 and installer.native_installer() is not None
@@ -143,7 +146,9 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
         _wait_ready(stage, process)
         update_progress.set_phase(run_id, "restarting")
         before_restart()
-    except BaseException:
+    except BaseException as exc:
+        if verifying and isinstance(exc, (ValueError, DownloadIntegrityError)):
+            reject_installer(asset)
         try:
             if downloaded is not None and stage is not None and downloaded.parent == stage:
                 with suppress(OSError):

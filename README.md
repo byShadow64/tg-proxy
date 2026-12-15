@@ -8,7 +8,7 @@
   <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml"><img alt="CI" src="https://github.com/byShadow64/tg-proxy/actions/workflows/windows-ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml"><img alt="Rust" src="https://github.com/byShadow64/tg-proxy/actions/workflows/rust-ci.yml/badge.svg?branch=main"></a>
   <a href="#windows"><img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-096e77"></a>
-  <a href="#android"><img alt="Android 8.0+ · dev" src="https://img.shields.io/badge/Android-8.0%2B%20dev-08836b"></a>
+  <a href="#android"><img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-08836b"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-47616c"></a>
 </p>
 
@@ -48,7 +48,7 @@
 
 ### Android
 
-1. На Android 8.0 и новее установите APK из выпуска **TG Proxy Android**. Это тестовая версия.
+1. На Android 8.0 и новее установите APK из выпуска **TG Proxy Android**. Для повседневного использования выбирайте версию без пометки `-dev`.
 2. Откройте TG Proxy и нажмите **Запустить прокси**.
 3. Нажмите **Открыть в Telegram**, выберите клиент и подтвердите подключение.
 

@@ -3,6 +3,7 @@ param(
     [string]$ToolRoot,
     [string]$RustCargoPath = 'cargo.exe',
     [switch]$Delivery,
+    [switch]$Stable,
     [switch]$Offline,
     [switch]$DeviceTests,
     [string]$Serial,
@@ -11,6 +12,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Stable -and -not $Delivery) { throw '-Stable requires -Delivery.' }
 
 if ($DeviceTests -and [string]::IsNullOrWhiteSpace($Serial)) {
     throw '-DeviceTests requires an explicit -Serial emulator-5584.'
@@ -189,6 +191,7 @@ try {
         & (Join-Path $PSScriptRoot 'build-rust-probe.ps1') -NdkRoot $ndk -CargoPath $RustCargoPath -BuildRoot $rustBuild -Offline:$Offline
         $deliveryJni = Join-Path $rustBuild 'jniLibs'
         $deliveryProperties = @('-Ptgproxy.testBuildType=release', "-Ptgproxy.rustDeliveryJniDir=$deliveryJni")
+        if ($Stable) { $deliveryProperties += '-Ptgproxy.stable=true' }
         $tasks += '--no-build-cache'
         $tasks += $deliveryProperties
     }
@@ -218,7 +221,7 @@ try {
         & $wrapper @deviceTasks --no-daemon --console=plain 2>&1 | Tee-Object -FilePath $logPath -Append
         if ($LASTEXITCODE -ne 0) { throw "Device checks failed. Private log: $logPath" }
     }
-    Write-Host "Development APK ($variantLower): $apk"
+    Write-Host "Android APK ($variantLower): $apk"
     Write-Host "SHA-256: $((Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant())"
 } finally {
     Set-Location -LiteralPath $oldLocation

@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::DataCenter;
 #[cfg(feature = "websocket")]
-use crate::websocket::{Destination, WebSocketKind};
+use crate::websocket::{Destination, WebSocketKind, WebSocketMode};
 
 #[cfg(feature = "websocket")]
 const WEB_ENDPOINT: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
@@ -98,8 +98,12 @@ impl DirectRoutes {
     }
 
     #[cfg(feature = "websocket")]
-    pub(crate) fn websocket_cache_key(&self, dc: DataCenter) -> Option<DataCenter> {
-        (self.profile == RouteProfile::Android).then_some(dc)
+    pub(crate) fn websocket_mode(&self, dc: DataCenter) -> WebSocketMode {
+        match self.profile {
+            RouteProfile::Android => WebSocketMode::Android(dc),
+            _ if dc.media => WebSocketMode::DesktopMedia(dc),
+            _ => WebSocketMode::Desktop,
+        }
     }
 
     #[cfg(feature = "websocket")]
@@ -264,6 +268,43 @@ fn official_domains(dc: u16, media: bool) -> &'static [&'static str] {
 #[cfg(all(test, feature = "websocket"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_media_keeps_desktop_framing_and_fallback_order() {
+        let chat = DataCenter {
+            id: 2,
+            test: false,
+            media: false,
+        };
+        let media = DataCenter {
+            media: true,
+            ..chat
+        };
+        let mut config = DirectRoutes::telegram();
+        config.enable_desktop();
+        config.set_workers(&["worker.example.org".into()]).unwrap();
+        config.set_relays(&["relay.example.org".into()]).unwrap();
+        assert_eq!(config.websocket_mode(chat), WebSocketMode::Desktop);
+        assert_eq!(
+            config.websocket_mode(media),
+            WebSocketMode::DesktopMedia(media)
+        );
+        assert!(!config.websocket_mode(media).streaming());
+        assert!(config.allows_direct_tcp());
+        let groups = config.websocket_groups(media, 0);
+        assert_eq!(groups.len(), 3);
+        assert!(
+            groups[0]
+                .iter()
+                .all(|route| route.kind == WebSocketKind::Direct)
+        );
+        assert_eq!(groups[1][0].kind, WebSocketKind::Worker);
+        assert_eq!(groups[2][0].kind, WebSocketKind::Relay);
+        config.enable_android();
+        assert!(config.websocket_mode(media).streaming());
+        assert_eq!(config.websocket_mode(chat), WebSocketMode::Android(chat));
+        assert!(!config.allows_direct_tcp());
+    }
 
     #[test]
     fn desktop_worker_query_can_only_target_bundled_telegram_addresses() {

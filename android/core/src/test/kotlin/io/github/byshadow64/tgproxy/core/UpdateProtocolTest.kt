@@ -30,6 +30,20 @@ internal object UpdateFixture {
 }
 
 class UpdateProtocolTest {
+    @Test fun stableAndDevRequireMatchingSignedChannelVersionAndPath() {
+        val dev = UpdateFixture.payload()
+        val stable = dev + mapOf("channel" to "stable", "version_name" to "1.0.0",
+            "apk_path" to "/android-stable/releases/7/${dev["sha256"]}.apk")
+        fun verify(fields: Map<String, Any>) = AndroidUpdateProtocol.verifyWithKey(
+            UpdateFixture.signed(fields), UpdateFixture.now, UpdateFixture.rawKey, AndroidUpdateChannel.STABLE)
+        assertEquals("1.0.0", verify(stable).versionName)
+        reject(UpdateFixture.signed(stable))
+        for (fields in listOf(dev, stable + ("channel" to "dev"), stable + ("version_name" to "1.0.0-dev"),
+            stable + ("apk_path" to dev.getValue("apk_path")))) {
+            assertThrows(UpdateException::class.java) { verify(fields) }
+        }
+    }
+
     private fun reject(bytes: ByteArray, code: UpdateFailureCode = UpdateFailureCode.INVALID_METADATA) {
         try { AndroidUpdateProtocol.verifyWithKey(bytes, UpdateFixture.now, UpdateFixture.rawKey); fail("Untrusted update accepted") }
         catch (failure: UpdateException) { assertEquals(code, failure.code); assertEquals(code.name, failure.message); assertNull(failure.cause) }

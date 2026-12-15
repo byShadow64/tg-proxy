@@ -46,8 +46,10 @@ android {
         applicationId = "io.github.byshadow64.tgproxy"
         minSdk = 26
         targetSdk = 36
-        versionCode = 40
-        versionName = "0.1.38-dev"
+        val stable = providers.gradleProperty("tgproxy.stable").getOrElse("false").toBooleanStrict()
+        versionCode = if (stable) 42 else 41
+        versionName = if (stable) "1.0.0" else "0.1.39-dev"
+        buildConfigField("boolean", "STABLE", stable.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "RUST_PROXY", "false")
     }

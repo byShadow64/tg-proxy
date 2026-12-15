@@ -63,11 +63,17 @@ class MainActivity : ComponentActivity() {
             TgProxyApp(state, TgProxyActions(
                 onFeedbackConsumed = { AppRuntime.consumeFeedback(it) },
                 onCheckUpdate = { UpdateManager.check() },
+                onStableChannel = UpdateManager::selectChannel,
                 onDownloadUpdate = { UpdateManager.download() },
                 onCancelUpdate = { UpdateManager.cancel() },
                 onInstallUpdate = { openUpdateInstaller() },
                 onUpdateOptions = { auto, wifi -> UpdateManager.options(auto, wifi) },
                 onStart = { requestStart(ProxyService.ACTION_START) },
+                onUseSavedHelper = { offer ->
+                    if (connectionMonitor.state.value != ConnectionAvailability.OFFLINE &&
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+                        AppRuntime.useSavedHelper(offer, ::restartSavedSession)
+                },
                 onReconnect = {
                     if (AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.RUNNING)
                         requestStart(ProxyService.ACTION_RECONNECT)
@@ -95,11 +101,7 @@ class MainActivity : ComponentActivity() {
                 onResetHelperSsh = { AppRuntime.resetHelperSsh() },
                 onRestartWithSettings = { ui ->
                     val session = AppRuntime.runningSession()
-                    AppRuntime.save(ui) {
-                        if (AppRuntime.canRestart(session) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-                            requestStart(ProxyService.ACTION_RESTART, session)
-                        else AppRuntime.showMessage(R.string.service_saved_restart)
-                    }
+                    AppRuntime.save(ui) { restartSavedSession(session) }
                 },
                 onClearJournal = { AppRuntime.clearJournal() },
                 onCopyJournal = {
@@ -158,6 +160,11 @@ class MainActivity : ComponentActivity() {
         // Keep the original launcher identity while removing an incoming URI. This also
         // preserves lifecycle observers across singleTop handoffs and prevents replay.
         setIntent(Intent(intent).setData(null))
+    }
+    private fun restartSavedSession(session: String?) {
+        if (AppRuntime.canRestart(session) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            requestStart(ProxyService.ACTION_RESTART, session)
+        else AppRuntime.showMessage(R.string.service_saved_restart)
     }
     private fun requestStart(action: String, restartSession: String? = null) {
         if (!AppRuntime.canStart()) return

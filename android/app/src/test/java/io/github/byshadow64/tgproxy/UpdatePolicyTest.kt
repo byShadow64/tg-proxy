@@ -3,10 +3,18 @@ package io.github.byshadow64.tgproxy
 import android.content.Intent
 
 import io.github.byshadow64.tgproxy.core.UpdateFailureCode
+import io.github.byshadow64.tgproxy.core.AndroidUpdateChannel
 import org.junit.Assert.*
 import org.junit.Test
 
 class UpdatePolicyTest {
+    @Test fun stableBuildIgnoresOldDevPreferenceAndDevCanOptIn() {
+        assertEquals(AndroidUpdateChannel.DEV, UpdatePolicy.channel(false, false))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(false, true))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, false))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, true))
+    }
+
     @Test fun freshLauncherActivityIsEligibleButRestoredActivityIsNot() {
         assertTrue(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = false))
         assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = true))

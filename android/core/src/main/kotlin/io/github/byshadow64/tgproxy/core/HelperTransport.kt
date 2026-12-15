@@ -48,7 +48,8 @@ internal class HelperTransport private constructor(private val socket: Socket, p
         private const val SETUP_TIMEOUT_MS = 8_000
 
         /** One setup budget and at most one retry, before the engine publishes or writes the relay. */
-        fun open(configured: HelperSettings, provider: HelperConnectionProvider?, domain: String, io: SessionIo): HelperTransport =
+        fun open(configured: HelperSettings, provider: HelperConnectionProvider?, domain: String, io: SessionIo,
+                 onBusyRetry: () -> Unit = {}): HelperTransport =
             io.operation("helper-setup", SETUP_TIMEOUT_MS) {
                 val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SETUP_TIMEOUT_MS.toLong())
                 val owner = Thread.currentThread()
@@ -82,6 +83,7 @@ internal class HelperTransport private constructor(private val socket: Socket, p
                             // connect() has already retired the socket. Wait for a slot with the same credentials.
                             val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ThreadLocalRandom.current().nextLong(250, 501))
                             if (deadline - until <= 0) throw failure
+                            onBusyRetry()
                             while (true) {
                                 checkReady()
                                 val left = until - System.nanoTime()

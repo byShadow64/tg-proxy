@@ -2,4 +2,25 @@
 <resources>
     <string name="connection_offline_body">No network connection. Turn on Wi-Fi or mobile data. You can leave the proxy running.</string>
     <string name="connection_reconnect">Reconnect</string>
+    <string name="connection_waiting">Waiting for Telegram</string>
+    <string name="connection_awaiting_reply">Waiting for a server reply</string>
+    <string name="connection_reply_now">Last reply · just now</string>
+    <string name="connection_reply_seconds">Last reply · %1$d s ago</string>
+    <string name="connection_reply_minutes">Last reply · %1$d min ago</string>
+    <string name="connection_reply_hours">Last reply · %1$d h ago</string>
+    <string name="connection_reply_days">Last reply · %1$d d ago</string>
+    <string name="connection_check_link">Unrecognized connection. If Telegram cannot connect, tap “Open in Telegram” on the Overview tab.</string>
+    <string name="connection_helper_retry">Helper is busy. Retrying the connection.</string>
+    <string name="connection_use_saved_helper">Connect saved Helper</string>
+    <string name="connection_helper_recovery_body">No reply on the direct route yet. You can enable Helper and restart the proxy. Your Telegram link will stay the same.</string>
+    <string name="connection_fallback_dns">Could not resolve the server address. Trying another route.</string>
+    <string name="connection_fallback_connect">Could not reach the server. Trying another route.</string>
+    <string name="connection_fallback_tls">Could not establish a secure connection. Trying another route.</string>
+    <string name="connection_fallback_wss">The server did not confirm the WebSocket connection. Trying another route.</string>
+    <string name="connection_chats">Chats</string>
+    <string name="connection_media">Media</string>
+    <string name="connection_last_routes">Last reply routes</string>
+    <string name="connection_route_direct">Direct WSS</string>
+    <string name="connection_route_relay">WSS relay</string>
+    <string name="connection_route_helper">Via Helper</string>
 </resources>

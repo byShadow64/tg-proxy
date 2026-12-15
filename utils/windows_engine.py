@@ -75,6 +75,9 @@ _STAT_FIELDS = {
     "connections_total": ("accepted",),
     "connections_bad": ("denied", "invalid_handshakes"),
     "connections_tcp_fallback": ("tcp_connections",),
+    "connections_ws": ("websocket_connections",),
+    "connections_helper": ("helper_connections",),
+    "connections_cfproxy": ("worker_connections",),
     "bytes_up": ("bytes_up",),
     "bytes_down": ("bytes_down",),
 }
@@ -149,10 +152,29 @@ class WindowsEngine:
             else:
                 if record.get("ready") is not True:
                     raise RuntimeError("Native proxy listener stopped")
-                for name, keys in _STAT_FIELDS.items():
-                    setattr(self.stats, name, initial[name] + sum(_counter(record, key) for key in keys))
-                self.stats.connections_active = _counter(record, "active")
+                self._apply_stats(record, initial)
             pending, deadline = None, time.monotonic() + _STATS_INTERVAL
+
+    def _apply_stats(self, record, initial):
+        totals = {name: initial[name] + sum(_counter(record, key) for key in keys)
+                  for name, keys in _STAT_FIELDS.items()}
+        active = _counter(record, "active")
+        # A Worker connection is already included in the WebSocket total.
+        ws = record["websocket_connections"]
+        workers = record["worker_connections"]
+        relays = _counter(record, "relay_connections")
+        totals["connections_ws"] = initial["connections_ws"] + max(0, ws - workers)
+        change = totals["bytes_down"] - self.stats.bytes_down
+        for name, total in totals.items():
+            setattr(self.stats, name, total)
+        self.stats.connections_active = active
+        if change > 4:
+            routes = [name for name, count in (
+                ("TCP", record["tcp_connections"]), ("Helper", record["helper_connections"]),
+                ("Cloudflare", workers), ("Relay", relays), ("WebSocket", ws - workers - relays),
+            ) if count > 0]
+            # Aggregate counters cannot identify the sender on a mixed route.
+            self.stats.received(change, routes[0] if len(routes) == 1 else "")
 
     @staticmethod
     def _send(process, frame):

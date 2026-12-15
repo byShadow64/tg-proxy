@@ -314,6 +314,7 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
 
         media_tag = " media" if is_media else ""
         ws = None
+        route = "WebSocket"
         helper_mode = proxy_config.helper_mode
         if (helper_mode in ("tls-pin", "legacy") and proxy_config.helper_host
                 and not is_test_dc):
@@ -334,6 +335,7 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
                         route_domain,
                     )
                 stats.connections_helper = getattr(stats, "connections_helper", 0) + 1
+                route = "Helper"
                 log.info("[%s] DC%d%s -> helper %s:%d (%s)",
                          label, dc, media_tag, proxy_config.helper_host,
                          proxy_config.helper_port, helper_mode)
@@ -362,8 +364,9 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
                 log.warning("[%s] DC%d%s no fallback available", label, dc, media_tag)
             return
 
-        log.info("[%s] DC%d%s -> WS pool hit", label, dc, media_tag)
-        stats.connections_ws += 1
+        if route == "WebSocket":
+            log.info("[%s] DC%d%s -> WS pool hit", label, dc, media_tag)
+            stats.connections_ws += 1
 
         splitter = None
         try:
@@ -377,7 +380,7 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
 
         await bridge_ws_reencrypt(clt_reader, clt_writer, ws, label, ctx,
                                    dc=dc, is_media=is_media,
-                                   splitter=splitter)
+                                   splitter=splitter, route=route)
 
     except asyncio.TimeoutError:
         log.warning("[%s] timeout during handshake", label)

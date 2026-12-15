@@ -241,6 +241,121 @@ class BackupCheckTest(unittest.TestCase):
     def fallback(self, version='1.14.0'):
         return signed_release(version, DIGEST, len(PAYLOAD))
 
+    def test_delayed_manifest_one_retry_authorizes_original_github_offer(self):
+        self.primary.return_value = self.release()
+        missing = HTTPError('https://backup.invalid', 404, 'missing', {}, None)
+        self.addCleanup(missing.close)
+        for delayed in (self.fallback('1.13.0'),
+                        signed_release('1.14.0', DIGEST, name='TgWsProxy_helper.zip'),
+                        missing):
+            with self.subTest(delayed=type(delayed).__name__):
+                self.primary.reset_mock()
+                self.backup.reset_mock()
+                self.backup.side_effect = [delayed, self.fallback()]
+                retry = update_check.run_check('1.13.0')
+                self.assertEqual(update_check.get_status()['installer'], 'pending')
+                self.assertIsNone(update_check.find_asset('TgWsProxy_windows.exe'))
+                wait = mock.Mock()
+                wait.wait.return_value = wait.is_set.return_value = False
+                self.assertTrue(retry.run(wait))
+                self.assertFalse(retry.run(wait))
+                wait.wait.assert_called_once_with(60)
+                self.primary.assert_called_once()
+                self.assertEqual(self.backup.call_count, 2)
+                self.assertEqual(update_check.get_status()['installer'], 'ready')
+                self.assertEqual(update_check.find_asset('TgWsProxy_windows.exe')['source'], 'github')
+
+    def test_missing_manifest_stops_after_one_retry_and_manual_check_can_recover(self):
+        self.primary.return_value = self.release()
+        self.backup.return_value = self.fallback('1.13.0')
+        with mock.patch.object(update_check, '_MANIFEST_RETRY_SECONDS', 0):
+            retry = update_check.run_check('1.13.0')
+            self.assertFalse(retry.run())
+            self.assertFalse(retry.run())
+        self.assertEqual(update_check.get_status()['installer'], 'unavailable')
+        self.assertEqual(self.backup.call_count, 2)
+        self.backup.return_value = self.fallback()
+        self.assertIsNone(update_check.run_check('1.13.0'))
+        self.assertEqual(update_check.get_status()['installer'], 'ready')
+
+    def test_verification_failure_never_offers_mirror_or_retries(self):
+        for digest, backup in ((DIGEST, ValueError('invalid signature')),
+                               ('sha256:' + '0' * 64, self.fallback()),
+                               ('malformed', self.fallback()),
+                               (DIGEST, signed_release('1.14.0', DIGEST, size=9))):
+            with self.subTest(digest=digest, backup=type(backup).__name__):
+                self.primary.return_value = self.release(digest=digest)
+                self.backup.side_effect = [backup]
+                self.assertIsNone(update_check.run_check('1.13.0'))
+                self.assertEqual(update_check.get_status()['installer'], 'rejected')
+                self.assertTrue(update_check.get_status()['has_update'])
+                self.assertIsNone(update_check.find_asset('TgWsProxy_windows.exe'))
+
+    def test_network_failure_is_distinct_from_stale_or_rejected_metadata(self):
+        self.primary.return_value = self.release()
+        self.backup.side_effect = TimeoutError('offline')
+        self.assertIsNone(update_check.run_check('1.13.0'))
+        self.assertEqual(update_check.get_status()['installer'], 'error')
+        self.assertIsNone(update_check.find_asset('TgWsProxy_windows.exe'))
+
+    def test_cancellation_disabled_preference_or_active_download_suppress_retry(self):
+        self.primary.return_value = self.release()
+        self.backup.return_value = self.fallback('1.13.0')
+        for cancelled, enabled, active in ((True, True, False), (False, False, False), (False, True, True)):
+            with self.subTest(cancelled=cancelled, enabled=enabled, active=active), \
+                    mock.patch.object(update_check, '_MANIFEST_RETRY_SECONDS', 0), \
+                    mock.patch('utils.update_progress.get_progress', return_value={'active': active}):
+                self.backup.reset_mock()
+                retry = update_check.run_check('1.13.0')
+                cancel = threading.Event()
+                if cancelled:
+                    cancel.set()
+                self.assertFalse(retry.run(cancel, enabled=lambda: enabled))
+                self.backup.assert_called_once()
+                self.assertEqual(update_check.get_status()['installer'], 'unavailable')
+
+    def test_newer_manual_check_supersedes_even_an_in_flight_retry(self):
+        self.primary.return_value = self.release()
+        self.backup.return_value = self.fallback('1.13.0')
+        retry = update_check.run_check('1.13.0')
+
+        def recheck(_url):
+            self.primary.return_value = self.release('1.15.0')
+            self.backup.side_effect = None
+            self.backup.return_value = self.fallback('1.15.0')
+            update_check.run_check('1.13.0')
+            return self.fallback()
+
+        self.backup.side_effect = recheck
+        with mock.patch.object(update_check, '_MANIFEST_RETRY_SECONDS', 0):
+            self.assertFalse(retry.run())
+        self.assertEqual(update_check.get_status()['latest'], '1.15.0')
+        self.assertEqual(update_check.find_asset('TgWsProxy_windows.exe')['version'], '1.15.0')
+
+    def test_startup_delay_never_polls_github_or_opens_a_late_manual_prompt(self):
+        from utils import tray_common
+
+        for automatic in (True, False):
+            with self.subTest(automatic=automatic), \
+                    mock.patch.object(tray_common.threading, 'Thread') as thread, \
+                    mock.patch.object(tray_common.threading, 'Timer') as timer, \
+                    mock.patch.object(tray_common.time, 'sleep'), \
+                    mock.patch.object(tray_common, '__version__', '1.13.0'), \
+                    mock.patch.object(update_check, '_MANIFEST_RETRY_SECONDS', 0):
+                self.primary.reset_mock()
+                self.backup.reset_mock()
+                self.primary.return_value = self.release()
+                self.backup.side_effect = [self.fallback('1.13.0'), self.fallback()]
+                handler = mock.Mock()
+                tray_common.check_update_async({'auto_install_updates': automatic}, lambda: False,
+                                               handler, interval=None)
+                thread.call_args.kwargs['target']()
+                self.primary.assert_called_once()
+                self.assertEqual(self.backup.call_count, 2)
+                self.assertEqual(update_check.get_status()['installer'], 'ready')
+                self.assertEqual(handler.call_count, int(automatic))
+                timer.assert_not_called()
+
     def test_healthy_github_release_is_preferred_after_matching_signed_authorization(self):
         self.primary.return_value = {**self.release(), 'body': 'GitHub notes'}
         self.backup.return_value = self.fallback()

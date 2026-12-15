@@ -8,6 +8,8 @@ use super::Destination;
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(180);
 const MAX_SAMPLED_ROUTES: usize = 24;
 const EXPLORE_EVERY: u8 = 12;
+// Keep the last measured winner for comparable estimates within ten percent.
+const SWITCH_DIVISOR: u64 = 10;
 const MEDIA_ESTIMATE_BYTES: u64 = 512 * 1024;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
@@ -35,10 +37,21 @@ impl Sample {
     }
 
     fn update(slot: &mut Option<Self>, value: u64, now: Instant) {
-        let value = match slot.and_then(|sample| sample.value_at(now)) {
-            Some(prior) => (prior * 3 + value) / 4,
-            None => value,
-        };
+        // Simultaneous sessions can acquire the state lock out of order.
+        // A delayed observation must not rewind the freshness timestamp.
+        let mut value = value;
+        if let Some(prior) = *slot {
+            let Some(age) = now.checked_duration_since(prior.at) else {
+                return;
+            };
+            if age < SAMPLE_LIFETIME {
+                // Recent observations retain the usual 3:1 smoothing. Fade
+                // the prior by one quarter per quarter of its lifetime so a
+                // near-expired transfer cannot dominate a fresh measurement.
+                let weight = 3 - age.as_secs() * 4 / SAMPLE_LIFETIME.as_secs();
+                value = (prior.value * weight + value * (4 - weight)) / 4;
+            }
+        }
         *slot = Some(Self { value, at: now });
     }
 }
@@ -69,6 +82,7 @@ impl Measurements {
 #[derive(Default)]
 pub(super) struct Routes {
     measured: HashMap<Destination, Measurements>,
+    preferred: Option<Destination>,
     connections: u8,
     exploration: usize,
 }
@@ -83,9 +97,14 @@ impl Routes {
                 .min_by_key(|(_, value)| value.updated_at())
                 .map(|(route, _)| route.clone())
         {
-            self.measured.remove(&oldest);
+            self.forget(&oldest);
         }
         let measured = self.measured.entry(route.clone()).or_default();
+        if self.preferred.as_ref() == Some(route) && measured.values_at(now).0.is_none() {
+            // An idle period can span the whole lifetime without another
+            // call to order(). A new answer must not revive the old choice.
+            self.preferred = None;
+        }
         match sample {
             Observation::FirstResponse(elapsed) => Sample::update(
                 &mut measured.response,
@@ -102,9 +121,12 @@ impl Routes {
 
     pub(super) fn forget(&mut self, route: &Destination) {
         self.measured.remove(route);
+        if self.preferred.as_ref() == Some(route) {
+            self.preferred = None;
+        }
     }
 
-    pub(super) fn order(&mut self, routes: &mut [&Destination], now: Instant) {
+    pub(super) fn order(&mut self, routes: &mut [&Destination], now: Instant, explore: bool) {
         if routes.len() < 2 {
             return;
         }
@@ -117,23 +139,56 @@ impl Routes {
                 .get(route)
                 .map_or((None, None), |sample| sample.values_at(now))
         };
-        // Compare estimated transfer time only when there are two measured
-        // routes to compare. Otherwise keep ranking by first response.
-        let compare_goodput = routes
-            .iter()
-            .filter(|route| matches!(measurement(route), (Some(_), Some(_))))
-            .take(2)
-            .count()
-            == 2;
-        routes.sort_by_key(|route| match measurement(route) {
+        let mut responses = 0;
+        let mut transfers = 0;
+        for route in routes.iter() {
+            if let (Some(_), rate) = measurement(route) {
+                responses += 1;
+                transfers += usize::from(rate.is_some());
+                if transfers == 2 {
+                    break;
+                }
+            }
+        }
+        // Desktop only reorders an existing group when it has a comparison.
+        // Android can already prioritize one known path and explore alternates.
+        if !explore && responses < 2 {
+            return;
+        }
+        let compare_goodput = transfers == 2;
+        let rank = |route: &Destination| match measurement(route) {
             (Some(response), Some(rate)) if compare_goodput => (
                 0,
                 response.saturating_add(MEDIA_ESTIMATE_BYTES * MICROS_PER_SECOND / rate),
             ),
             (Some(response), _) => (u8::from(compare_goodput), response),
             _ => (2, 0),
-        });
+        };
+        // Only compare eligible entries in this group. A cooldown, expired
+        // measurement, or unavailable preferred destination cannot veto a
+        // working alternative. Exploration never becomes a sticky choice.
+        if !self.measured.is_empty() {
+            routes.sort_by_cached_key(|route| rank(route));
+        }
+        let (class, fastest) = rank(routes[0]);
+        if let Some(prior) = self.preferred.as_ref()
+            && let Some(index) = routes.iter().position(|route| *route == prior)
+            && index != 0
+            && class != 2
+        {
+            let (prior_class, previous) = rank(prior);
+            if prior_class == class && previous - fastest < previous.div_ceil(SWITCH_DIVISOR) {
+                routes[..=index].rotate_right(1);
+            }
+        }
+        let winner = (class != 2).then_some(routes[0]);
+        if winner != self.preferred.as_ref() {
+            self.preferred = winner.cloned();
+        }
 
+        if !explore {
+            return;
+        }
         self.connections = (self.connections + 1) % EXPLORE_EVERY;
         if self.connections != 0 {
             return;
@@ -231,6 +286,104 @@ mod tests {
     }
 
     #[test]
+    fn jitter_does_not_change_the_winner_but_a_clear_gain_does() {
+        let incumbent = route(0);
+        let challenger = route(1);
+        let now = Instant::now();
+        let mut routes = Routes::default();
+        routes.observe(&incumbent, response(100), now);
+        routes.observe(&challenger, response(101), now);
+        let mut ordered = [&challenger, &incumbent];
+        routes.order(&mut ordered, now, true);
+        assert_eq!(ordered[0], &incumbent);
+
+        // The unadjusted moving average crosses 100 ms on all eight opens.
+        // Neither path has a reliable advantage until the final 20 ms reply.
+        for millis in [85, 110, 93, 110, 85, 109, 89, 110] {
+            routes.observe(&challenger, response(millis), now);
+            ordered = [&challenger, &incumbent];
+            routes.order(&mut ordered, now, true);
+            assert_eq!(ordered[0], &incumbent);
+        }
+        routes.observe(&challenger, response(20), now);
+        routes.order(&mut ordered, now, true);
+        assert_eq!(ordered[0], &challenger);
+        routes.forget(&challenger);
+        routes.order(&mut ordered, now, true);
+        assert_eq!(ordered[0], &incumbent);
+    }
+
+    #[test]
+    fn near_expiry_rates_cannot_dominate_a_fresh_transfer() {
+        let a = route(0);
+        let b = route(1);
+        let start = Instant::now();
+        let mut routes = Routes::default();
+        let mut ordered = [&b, &a];
+        for (elapsed, rates, expected) in [
+            (Duration::ZERO, [4_000_000, 1_000_000], &a),
+            (
+                SAMPLE_LIFETIME - Duration::from_secs(1),
+                [500_000, 1_000_000],
+                &b,
+            ),
+        ] {
+            let now = start + elapsed;
+            for (route, rate) in [&a, &b].into_iter().zip(rates) {
+                routes.observe(route, response(50), now);
+                routes.observe(route, Observation::Goodput(rate), now);
+            }
+            routes.order(&mut ordered, now, true);
+            assert_eq!(ordered[0], expected);
+        }
+    }
+
+    #[test]
+    fn delayed_updates_cannot_rewind_or_refresh_measurements() {
+        let start = Instant::now();
+        let latest = start + Duration::from_secs(30);
+        let mut sample = None;
+        Sample::update(&mut sample, 100, latest);
+        Sample::update(&mut sample, 1000, start);
+        let sample = sample.unwrap();
+        assert_eq!(sample.value_at(start + SAMPLE_LIFETIME), Some(100));
+        assert_eq!(sample.value_at(latest + SAMPLE_LIFETIME), None);
+    }
+
+    #[test]
+    fn desktop_needs_a_comparison_and_never_explores_periodically() {
+        let alternate = route(0);
+        let known = route(1);
+        let now = Instant::now();
+        let mut routes = Routes::default();
+        routes.observe(&known, response(30), now);
+        let mut list = [&alternate, &known];
+        routes.order(&mut list, now, false);
+        assert_eq!(list, [&alternate, &known]);
+        routes.observe(&alternate, response(50), now);
+        for _ in 0..EXPLORE_EVERY * 2 {
+            let mut list = [&alternate, &known];
+            routes.order(&mut list, now, false);
+            assert_eq!(list, [&known, &alternate]);
+        }
+    }
+
+    #[test]
+    fn a_new_comparison_after_idle_does_not_restore_an_expired_preference() {
+        let a = route(0);
+        let b = route(1);
+        let start = Instant::now();
+        let mut routes = Routes::default();
+        let mut ordered = [&b, &a];
+        for (now, latency, expected) in [(start, 80, &a), (start + SAMPLE_LIFETIME, 102, &b)] {
+            routes.observe(&a, response(latency), now);
+            routes.observe(&b, response(100), now);
+            routes.order(&mut ordered, now, false);
+            assert_eq!(ordered[0], expected);
+        }
+    }
+
+    #[test]
     fn prefers_a_faster_media_transfer_despite_slower_first_response() {
         let low_latency = route(0);
         let high_rate = route(1);
@@ -241,11 +394,11 @@ mod tests {
         routes.observe(&high_rate, Observation::Goodput(2_000_000), now);
 
         let mut ordered = [&high_rate, &low_latency];
-        routes.order(&mut ordered, now);
+        routes.order(&mut ordered, now, true);
         assert_eq!(ordered, [&low_latency, &high_rate]);
 
         routes.observe(&low_latency, Observation::Goodput(128_000), now);
-        routes.order(&mut ordered, now);
+        routes.order(&mut ordered, now, true);
         assert_eq!(ordered, [&high_rate, &low_latency]);
     }
 
@@ -264,11 +417,11 @@ mod tests {
         routes.observe(&low_latency, response(25), refreshed);
         routes.observe(&high_rate, response(100), refreshed);
         let mut ordered = [&high_rate, &low_latency];
-        routes.order(&mut ordered, start + SAMPLE_LIFETIME);
+        routes.order(&mut ordered, start + SAMPLE_LIFETIME, true);
         assert_eq!(ordered, [&low_latency, &high_rate]);
 
         let mut ordered = [&high_rate, &low_latency];
-        routes.order(&mut ordered, refreshed + SAMPLE_LIFETIME);
+        routes.order(&mut ordered, refreshed + SAMPLE_LIFETIME, true);
         assert_eq!(ordered, [&high_rate, &low_latency]);
         assert!(routes.measured.is_empty());
     }
@@ -285,10 +438,10 @@ mod tests {
         for alternate in &alternatives {
             let mut list = [&primary, &alternatives[0], &alternatives[1]];
             for _ in 1..EXPLORE_EVERY {
-                routes.order(&mut list, now);
+                routes.order(&mut list, now, true);
                 assert_eq!(list, [&primary, &alternatives[0], &alternatives[1]]);
             }
-            routes.order(&mut list, now);
+            routes.order(&mut list, now, true);
             assert_eq!(list[0], alternate);
             assert_eq!(list[1], &primary);
         }

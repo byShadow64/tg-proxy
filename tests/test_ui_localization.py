@@ -124,7 +124,7 @@ class NativeDashboardTest(NativeUiTest):
         source = LiveLogHandler()
         source.handle(logging.makeLogRecord({"msg": "Original log line"}))
         state = SimpleNamespace(
-            connections_active=7, connections_total=1234, bytes_up=4096, bytes_down=8192,
+            connections_active=7, connections_total=1234, bytes_up=4096, bytes_down=8192, last_response=None,
             connections_helper=1, connections_ws=2, connections_cfproxy=3, connections_tcp_fallback=4)
         running = [True]
         actions = {key: mock.Mock() for key in ("telegram", "settings", "restart", "close")}

@@ -237,6 +237,81 @@ if _NATIVE_MODE:
             callback.assert_called_once_with()
             self.browser.assert_not_called()
 
+        def test_pending_manifest_updates_sidebar_once_without_starting_download(self):
+            callback = mock.Mock()
+            _, view = self.sidebar(callback)
+            entered, release = threading.Event(), threading.Event()
+
+            def recheck(*_):
+                if not entered.is_set():
+                    entered.set()
+                    return signed_release("0.0.1", "a" * 64)
+                self.assertTrue(release.wait(3))
+                return signed_release("99.0.0", "a" * 64)
+
+            with mock.patch.object(update_check, "UPDATE_MANIFEST_URL", "https://example.org/latest.json"), \
+                    mock.patch.object(update_check, "_compatible_asset_names", return_value={"TgWsProxy_windows.exe"}), \
+                    mock.patch.object(update_check, "_MANIFEST_RETRY_SECONDS", 0), \
+                    mock.patch.object(update_check, "fetch_latest_release", return_value={"tag_name": "v99.0.0"}) as github, \
+                    mock.patch.object(update_check, "fetch_backup_release", side_effect=recheck) as backup:
+                try:
+                    view.check()
+                    self.until(lambda: entered.is_set() and not view._checking)
+                    self.assertEqual(view.status.cget("text"), t("updates.installer_pending", version="99.0.0"))
+                    self.assertFalse(view.action.winfo_ismapped())
+                    self.assertEqual(view.button.cget("state"), "disabled")
+                    view.check()
+                    view.open_update()
+                finally:
+                    release.set()
+                    self.until(lambda: not view.task.running)
+                github.assert_called_once()
+                self.assertEqual(backup.call_count, 2)
+            self.assertEqual(view.status.cget("text"), t("dashboard.update_available", version="99.0.0"))
+            self.assertEqual(view.action.cget("text"), t("dashboard.open_update"))
+            self.assertTrue(view.action.winfo_ismapped())
+            callback.assert_not_called()
+            self.browser.assert_not_called()
+
+        def test_closing_sidebar_cancels_the_delayed_manifest_request(self):
+            callback = mock.Mock()
+            window, view = self.sidebar(callback)
+            with mock.patch.object(update_check, "UPDATE_MANIFEST_URL", "https://example.org/latest.json"), \
+                    mock.patch.object(update_check, "_compatible_asset_names", return_value={"TgWsProxy_windows.exe"}), \
+                    mock.patch.object(update_check, "fetch_latest_release", return_value={"tag_name": "v99.0.0"}), \
+                    mock.patch.object(update_check, "fetch_backup_release",
+                                      return_value=signed_release("0.0.1", "a" * 64)) as backup:
+                view.check()
+                self.until(lambda: not view._checking and view.task.running)
+                self.assertEqual(update_check.get_status()["installer"], "pending")
+                window.destroy()
+                self.until(lambda: update_check.get_status()["installer"] == "unavailable")
+                backup.assert_called_once()
+            callback.assert_not_called()
+            self.browser.assert_not_called()
+
+        def test_failed_manifest_verification_and_transport_error_do_not_offer_install(self):
+            callback = mock.Mock()
+            window, view = self.sidebar(callback)
+            for language in ("ru", "en"):
+                set_language(language)
+                for error, key in ((ValueError("invalid signature"), "rejected"), (TimeoutError(), "error")):
+                    with self.subTest(language=language, key=key), \
+                            mock.patch.object(update_check, "UPDATE_MANIFEST_URL", "https://example.org/latest.json"), \
+                            mock.patch.object(update_check, "_compatible_asset_names", return_value={"TgWsProxy_windows.exe"}), \
+                            mock.patch.object(update_check, "fetch_latest_release", return_value={"tag_name": "v99.0.0"}), \
+                            mock.patch.object(update_check, "fetch_backup_release", side_effect=error) as backup:
+                        view.check()
+                        self.until(lambda: not view.task.running)
+                        backup.assert_called_once()
+                        self.assertEqual(view.status.cget("text"), t("updates.installer_" + key, version="99.0.0"))
+                        self.assertEqual(view.status.cget("text_color"), self.theme.danger)
+                        self.assertInside(view.status, window)
+                        self.assertFalse(view.action.winfo_ismapped())
+                        view.open_update()
+                        callback.assert_not_called()
+                        self.browser.assert_not_called()
+
         def test_without_installer_callback_explicit_action_opens_this_fork(self):
             _, view = self.sidebar()
             self.assertEqual(update_check.RELEASES_LATEST_API,
@@ -264,6 +339,7 @@ if _NATIVE_MODE:
                             else:
                                 backup = signed_release("99.0.0", "b" * 64, 8192)
                                 error = HTTPError(update_check.RELEASES_LATEST_API, 404, "Not Found", {}, None)
+                                self.addCleanup(error.close)
                                 with mock.patch.object(update_check, "UPDATE_MANIFEST_URL", "https://example.org/latest.json"), \
                                         mock.patch.object(update_check, "fetch_latest_release", side_effect=error), \
                                         mock.patch.object(update_check, "fetch_backup_release", return_value=backup):

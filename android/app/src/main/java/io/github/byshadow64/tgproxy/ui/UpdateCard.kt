@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.byshadow64.tgproxy.R
+import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.UpdatePhase
 import io.github.byshadow64.tgproxy.UpdateUiState
 import java.util.Locale
@@ -107,6 +108,13 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 UpdateOption(stringResource(R.string.update_wifi), "update_auto_download", state.wifiDownload) {
                     actions.onUpdateOptions(state.automatic, it)
                 }
+                if (!BuildConfig.STABLE) {
+                    val enabled = !state.busy && state.phase != UpdatePhase.CONFIRM
+                    UpdateOption(stringResource(R.string.update_stable), "update_stable",
+                        state.stableChannel, enabled, actions.onStableChannel)
+                    Text(stringResource(R.string.update_stable_hint), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (!state.busy && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) TextButton(onClick = actions.onCheckUpdate,
                     modifier = Modifier.fillMaxWidth().testTag("update_check_again")) { Text(stringResource(R.string.update_check)) }
             }
@@ -115,13 +123,13 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
 }
 
 @Composable
-private fun UpdateOption(label: String, tag: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun UpdateOption(label: String, tag: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag)
-            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange),
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }

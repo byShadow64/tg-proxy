@@ -104,6 +104,10 @@ fn starts_loopback_reports_stats_and_releases_port_after_stop_or_eof() {
             engine.send(json!({"schema":1,"command":"stats"}));
             let stats = engine.receive("stats");
             assert_eq!(stats["ready"], true);
+            assert_eq!(stats["websocket_connections"], 0);
+            assert_eq!(stats["worker_connections"], 0);
+            assert_eq!(stats["relay_connections"], 0);
+            assert_eq!(stats["helper_connections"], 0);
             if stats["active"] == 1 {
                 assert_eq!(stats["accepted"], 1);
                 break;

@@ -29,8 +29,10 @@ class HttpsUpdateTransport internal constructor(
     private val factory: SSLSocketFactory,
     private val metadataTimeoutMs: Int = 15_000,
     private val downloadTimeoutMs: Int = 180_000,
+    private val channel: AndroidUpdateChannel = AndroidUpdateChannel.DEV,
 ) {
-    constructor() : this(ORIGIN, SSLContext.getDefault().socketFactory)
+    constructor(channel: AndroidUpdateChannel = AndroidUpdateChannel.DEV) :
+        this(ORIGIN, SSLContext.getDefault().socketFactory, channel = channel)
     private val base = URI(origin).also {
         require(it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null && it.query == null && it.fragment == null)
         require(it.rawPath.isNullOrEmpty() || it.rawPath == "/")
@@ -40,7 +42,7 @@ class HttpsUpdateTransport internal constructor(
 
     fun fetchManifest(cancel: () -> Boolean = { false }): ByteArray {
         val result = ByteArrayOutputStream()
-        get("/android-dev/latest.json", AndroidUpdateProtocol.MAX_METADATA_BYTES.toLong(), null, metadataTimeoutMs, cancel) { input, length, check ->
+        get("${channel.directory}/latest.json", AndroidUpdateProtocol.MAX_METADATA_BYTES.toLong(), null, metadataTimeoutMs, cancel) { input, length, check ->
             copy(input, length, check) { bytes, size -> result.write(bytes, 0, size) }
         }
         return result.toByteArray()
@@ -95,7 +97,7 @@ class HttpsUpdateTransport internal constructor(
         }, 0, 50, TimeUnit.MILLISECONDS)
         var connection: HttpsURLConnection? = null
         try {
-            require(path.startsWith("/android-dev/") && path.none { it.code < 33 || it.code > 126 } && '?' !in path && '#' !in path)
+            require(path.startsWith("${channel.directory}/") && path.none { it.code < 33 || it.code > 126 } && '?' !in path && '#' !in path)
             // Use the platform HTTPS stack on every API. The raw TLS reader failed closed
             // with BAD_RECORD_MAC on API26 while this stack verified the identical APK.
             val current = base.resolve(path).toURL().openConnection() as HttpsURLConnection
@@ -191,7 +193,6 @@ class HttpsUpdateTransport internal constructor(
 
     companion object {
         const val ORIGIN = "https://217.177.34.28"
-        const val MANIFEST_URL = "$ORIGIN/android-dev/latest.json"
         private val watchdog = Executors.newSingleThreadScheduledExecutor { action -> Thread(action, "tg-update-deadlines").apply { isDaemon = true } }
     }
 }
