@@ -79,12 +79,12 @@ class SidebarUpdates:
         enable_ctk_button_keyboard(self.button, focus_color=theme.accent)
         self.source = ctk.CTkLabel(
             self.frame, text=REPOSITORY, anchor="w", height=16,
-            font=(theme.ui_font_family, 9), text_color=theme.text_muted,
+            font=(theme.ui_font_family, 11), text_color=theme.text_muted,
         )
         self.source.pack(fill="x", pady=(6, 0))
         self.status = ctk.CTkLabel(
             self.frame, text="", width=1, anchor="w", justify="left", wraplength=142,
-            height=1, font=(theme.ui_font_family, 10), text_color=theme.text_secondary,
+            height=1, font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
         )
         self.status.pack(fill="x", pady=(4, 0))
         self.progress_frame = ctk.CTkFrame(self.frame, fg_color="transparent", corner_radius=0)
@@ -96,7 +96,7 @@ class SidebarUpdates:
         self.progress_bar.pack(fill="x", pady=(5, 0))
         self.progress_details = ctk.CTkLabel(
             self.progress_frame, text="", width=1, height=1, anchor="w", justify="left", wraplength=142,
-            font=(theme.mono_font_family, 9), text_color=theme.text_secondary,
+            font=(theme.ui_font_family, 13, "bold"), text_color=theme.text_primary,
         )
         self.progress_details.pack(fill="x", pady=(6, 0))
         self.progress_bar.bind("<Destroy>", self._stop_animation, add="+")

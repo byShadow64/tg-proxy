@@ -717,7 +717,7 @@ if _NATIVE_MODE:
                         config = default_tray_config()
                         config.update(check_updates=False, language=language)
                         window = self.window("860x640")
-                        run = self.begin_download(total=26 * 1024 * 1024, downloaded=13 * 1024 * 1024)
+                        run = self.begin_download(total=int(29.5 * 1024**2), downloaded=int(13.8 * 1024**2))
                         view = build_dashboard(
                             self.ctk, window, self.theme, config, running=lambda: False,
                             on_telegram=lambda: None, on_settings=lambda: None, on_restart=lambda: None,
@@ -728,6 +728,11 @@ if _NATIVE_MODE:
                         window.deiconify()
                         self.pump(80)
                         try:
+                            details = view.updates.progress_details
+                            self.assertIn("46%", details.cget("text"))
+                            self.assertIn("13.8MB / 29.5MB", details.cget("text"))
+                            self.assertGreaterEqual(details.cget("font")[1], 13)
+                            self.assertEqual(details.cget("text_color"), self.theme.text_primary)
                             for phase in ("preparing", "downloading", "verifying", "starting_installer", "restarting"):
                                 update_progress.set_phase(run, phase)
                                 view.updates.refresh()
@@ -737,7 +742,9 @@ if _NATIVE_MODE:
                                                view.updates.progress_bar, view.updates.progress_details):
                                     self.assertInside(widget, window)
                                 self.assertInside(view.updates.status._label, view.updates.status)
-                                self.assertInside(view.updates.progress_details._label, view.updates.progress_details)
+                                self.assertInside(details._label, details)
+                                self.assertLessEqual(details._label.winfo_reqwidth(), details._label.winfo_width() + 1)
+                                self.assertLessEqual(details._label.winfo_reqheight(), details._label.winfo_height() + 1)
                                 self.assertEqual(len([child for child in view.updates.progress_frame.winfo_children()
                                                      if isinstance(child, self.ctk.CTkProgressBar)]), 1)
                             update_progress.set_phase(run, "downloading")
