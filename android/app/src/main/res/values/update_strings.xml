@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
   <string name="update_title">Обновления</string>
+  <string name="update_dev">Получать Dev-версии</string>
+  <string name="update_dev_hint">В Dev раньше появляются новые функции, но возможны ошибки. Выключите переключатель, чтобы снова получать стабильные обновления.</string>
+  <string name="update_wait_for_dev">Канал Dev выбран. Пока нет сборки новее установленной. До её выхода останется стабильная версия.</string>
   <string name="update_stable">Перейти на стабильный канал</string>
   <string name="update_channel_save_error">Не удалось сохранить выбор канала. Оставлен прежний канал обновлений.</string>
-  <string name="update_stable_hint">После установки стабильной версии вы будете получать только стабильные обновления. Настройки сохранятся.</string>
+  <string name="update_stable_hint">Настройки сохранятся. Переход возможен, когда стабильная сборка новее установленной.</string>
   <string name="update_intro">Обновления проверяются один раз при запуске.</string>
   <string name="update_checking">Проверка обновлений…</string>
   <string name="update_current">Установлена актуальная версия.</string>
-  <string name="update_wait_for_stable">У вас установлена Dev-версия. Переход на стабильный канал станет доступен с выходом более новой сборки.</string>
+  <string name="update_wait_for_stable">Стабильный канал выбран. Пока нет сборки новее установленной. До её выхода останется Dev-версия.</string>
   <string name="update_available">Доступна версия %1$s</string>
   <string name="update_downloading">Загрузка: %1$d%%</string>
   <string name="update_verifying">Проверка файла и подписи…</string>

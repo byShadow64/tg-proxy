@@ -42,8 +42,11 @@ data class UpdateUiState(
 }
 
 internal object UpdatePolicy {
-    fun channel(stableBuild: Boolean, stableSelected: Boolean): AndroidUpdateChannel =
-        if (stableBuild || stableSelected) AndroidUpdateChannel.STABLE else AndroidUpdateChannel.DEV
+    // Older Dev versions also persisted stable_channel=false. Only a choice
+    // made on this installed Stable build is consent to receive Dev updates.
+    fun channel(stableBuild: Boolean, stableSelected: Boolean, devSelectedOn: Int = -1): AndroidUpdateChannel =
+        if (stableSelected || (stableBuild && devSelectedOn != BuildConfig.VERSION_CODE))
+            AndroidUpdateChannel.STABLE else AndroidUpdateChannel.DEV
 
     fun isLauncherStart(action: String?, launcherCategory: Boolean, restoring: Boolean): Boolean =
         action == Intent.ACTION_MAIN && launcherCategory && !restoring
@@ -79,6 +82,7 @@ internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase:
 /** Separate from the proxy profile/lifecycle. Only authenticated public update metadata is persisted. */
 object UpdateManager {
     private const val NOTIFICATION_ID = 6107
+    private const val DEV_SELECTED_ON = "dev_selected_on_stable_build"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutable = MutableStateFlow(UpdateUiState(taskActive = true))
     val state = mutable.asStateFlow()
@@ -103,7 +107,7 @@ object UpdateManager {
     }
     private val apk get() = File(directory, "verified.apk")
     private val metadata get() = File(directory, "manifest.json")
-    private val channel get() = UpdatePolicy.channel(BuildConfig.STABLE, state.value.stableChannel)
+    private val channel get() = if (state.value.stableChannel) AndroidUpdateChannel.STABLE else AndroidUpdateChannel.DEV
 
     internal fun cancelLegacyJobs(cancelJob: (Int) -> Unit) {
         // Jobs persisted by older releases can survive a package update.
@@ -120,8 +124,9 @@ object UpdateManager {
         }
         context = value.applicationContext
         val selected = preferences.getBoolean("stable_channel", false)
+        val restored = UpdatePolicy.channel(BuildConfig.STABLE, selected, preferences.getInt(DEV_SELECTED_ON, -1))
         mutable.value = UpdateUiState(taskActive = true, automatic = preferences.getBoolean("automatic", true),
-            stableChannel = BuildConfig.STABLE || selected,
+            stableChannel = restored == AndroidUpdateChannel.STABLE,
             wifiDownload = preferences.getBoolean("wifi", true), lastChecked = preferences.getLong("checked", 0))
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel("updates", context.getString(R.string.update_title), NotificationManager.IMPORTANCE_DEFAULT))
@@ -131,9 +136,10 @@ object UpdateManager {
                 reconcileSessions(incomingSession)
                 // A manual APK upgrade can replace a dev build with a stable one.
                 // Discard the previous channel's pending offer before restoring it.
-                if (BuildConfig.STABLE && !selected) {
+                if (restored == AndroidUpdateChannel.STABLE && !selected) {
                     cleanupFiles()
-                    kotlin.check(preferences.edit().putBoolean("stable_channel", true).remove("checked").commit())
+                    kotlin.check(preferences.edit().putBoolean("stable_channel", true)
+                        .remove(DEV_SELECTED_ON).remove("checked").commit())
                     mutable.update { it.copy(lastChecked = 0) }
                 }
                 // No transfer exists in a newly created process; remove partials left by process death.
@@ -214,12 +220,17 @@ object UpdateManager {
     }
 
     fun selectChannel(stable: Boolean) {
-        if (BuildConfig.STABLE || !initializedReady.isCompleted || state.value.stableChannel == stable) return
+        if (!initializedReady.isCompleted || !state.value.canChangeChannel || state.value.stableChannel == stable) return
         launchTask("channel") { token ->
             try {
                 val previous = state.value
-                if (!preferences.edit().putBoolean("stable_channel", stable).remove("checked").commit()) {
+                val oldOptIn = preferences.getInt(DEV_SELECTED_ON, -1)
+                val choice = preferences.edit().putBoolean("stable_channel", stable).remove("checked")
+                if (BuildConfig.STABLE && !stable) choice.putInt(DEV_SELECTED_ON, BuildConfig.VERSION_CODE)
+                else choice.remove(DEV_SELECTED_ON)
+                if (!choice.commit()) {
                     preferences.edit().putBoolean("stable_channel", previous.stableChannel)
+                        .putInt(DEV_SELECTED_ON, oldOptIn)
                         .putLong("checked", previous.lastChecked).apply()
                     mutable.update { it.channelSaveFailed() }
                     return@launchTask

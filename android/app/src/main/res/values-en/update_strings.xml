@@ -1,13 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
   <string name="update_title">Updates</string>
+  <string name="update_dev">Receive Dev builds</string>
+  <string name="update_dev_hint">Dev builds include early features and may have bugs. Turn this off to receive stable updates again.</string>
+  <string name="update_wait_for_dev">Dev selected. No newer build is available yet. The stable version will stay installed until then.</string>
   <string name="update_stable">Switch to the stable channel</string>
   <string name="update_channel_save_error">Could not save your selection. The update channel is unchanged.</string>
-  <string name="update_stable_hint">After installing a stable version, you’ll receive only stable updates. Your settings will be kept.</string>
+  <string name="update_stable_hint">Your settings will be kept. You can switch when a newer stable build is available.</string>
   <string name="update_intro">We check for updates once when the app starts.</string>
   <string name="update_checking">Checking for updates…</string>
   <string name="update_current">Your version is up to date.</string>
-  <string name="update_wait_for_stable">You’re running a Dev build. You can install the next Stable build with a higher version code.</string>
+  <string name="update_wait_for_stable">Stable selected. No newer build is available yet. The Dev version will stay installed until then.</string>
   <string name="update_available">Version %1$s is available</string>
   <string name="update_downloading">Downloading: %1$d%%</string>
   <string name="update_verifying">Verifying the file and app signature…</string>
