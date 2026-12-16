@@ -27,6 +27,14 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable112Phase") -> Baseline(
+            "stable112", 48L, "1.1.1", "1.1.2",
+            "6c0c82c6d784254badd2ba20a1348f17e8546025912c5b3812b5b63b95214184",
+        )
+        args.containsKey("upgrade044Phase") -> Baseline(
+            "upgrade044", 46L, "0.1.43-dev", "0.1.44-dev",
+            "4707a36c639cc2cbebdc560ff0da8b512ba4ed3285b787f7ff9c090bd7527ae3", nextCode = 50,
+        )
         args.containsKey("stable111Phase") -> Baseline(
             "stable111", 47L, "1.1.0", "1.1.1",
             "a1d24aa382b0d1d0284257eb2bd48ce5ae693732e5510bc189b7013047263895",
@@ -116,8 +124,8 @@ class Upgrade021InstrumentedTest {
     private val testId get() = release.id
     private val legacy041 get() = testId == "upgrade041Legacy"
     private val upgrade041 get() = testId == "upgrade041" || legacy041
-    private val recentStable get() = testId in setOf("stable110", "devToStable110", "stable111")
-    private val checkSavedHelper get() = testId == "upgrade042" || testId == "upgrade043" || recentStable
+    private val recentStable get() = testId in setOf("stable110", "devToStable110", "stable111", "stable112")
+    private val checkSavedHelper get() = testId in setOf("upgrade042", "upgrade043", "upgrade044") || recentStable
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }

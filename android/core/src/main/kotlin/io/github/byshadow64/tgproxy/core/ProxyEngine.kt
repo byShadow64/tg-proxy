@@ -181,7 +181,7 @@ class ProxyEngine internal constructor(
             if (closing) return
             BoundedDns.networkChanged()
             directRoutes.networkChanged(replaced)
-            automatic?.networkChanged()
+            automatic?.networkChanged(replaced)
         }
 
         fun start() = acceptor.start()
