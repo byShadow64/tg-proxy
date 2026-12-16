@@ -49,6 +49,14 @@ class ProxyEngine internal constructor(
     override fun start() {
         val secret = try {
             require(config.port in 1..65535 && config.maxConnections in 1..64)
+            require(!config.automaticHelper || config.helper != null)
+            require((config.backupHelper == null) == (config.backupHelperProvider == null))
+            config.backupHelper?.let { backup ->
+                require(config.automaticHelper && backup.token.isEmpty() && backup.port in 1..65535)
+                require(HelperRegistryClient.numericIp(backup.host) == backup.host)
+                require(HelperRegistryClient.numericIp(config.helper!!.host) != backup.host)
+                HelperTransport.fingerprint(backup.fingerprintHex)
+            }
             config.helper?.let {
                 require(it.port in 1..65535 && it.host.length in 1..253 && it.host.all { c -> c.isLetterOrDigit() || c in ".:-" })
                 val size = it.token.toByteArray(Charsets.UTF_8).size
@@ -143,6 +151,8 @@ class ProxyEngine internal constructor(
         val directRoutes = DirectRoutePlanner(onAttemptFailure = { failed, stage ->
             emit(EventCode.ROUTE_ATTEMPT_FAILED, stage = stage, selected = failed)
         })
+        private val automatic = if (config.automaticHelper)
+            AutomaticRoutePlanner(config.backupHelper != null, config.networkClass) else null
         val sessions = ConcurrentHashMap.newKeySet<SessionIo>()
         val transports = ConcurrentHashMap<SessionIo, BinaryTransport>()
         val workers = boundedExecutor(config.maxConnections, "session")
@@ -171,6 +181,7 @@ class ProxyEngine internal constructor(
             if (closing) return
             BoundedDns.networkChanged()
             directRoutes.networkChanged(replaced)
+            automatic?.networkChanged()
         }
 
         fun start() = acceptor.start()
@@ -241,6 +252,7 @@ class ProxyEngine internal constructor(
 
         private fun session(client: Socket, io: SessionIo, networkReplies: Replies) {
             var transport: BinaryTransport? = null
+            var flow: AutomaticRoutePlanner.Flow? = null
             val replyGate = Any()
             var firstReplySeen = false
             var firstReplyArmed = false
@@ -248,7 +260,11 @@ class ProxyEngine internal constructor(
             var relayWritten = false
             var upstreamClosedBeforeReply = false
             fun sentClientPacket() = synchronized(replyGate) {
-                if (!firstReplySeen && !firstReplyArmed) { io.expectFirstReply(); firstReplyArmed = true }
+                if (!firstReplySeen && !firstReplyArmed) {
+                    flow?.sentFirstPacket()
+                    io.expectFirstReply()
+                    firstReplyArmed = true
+                }
             }
             try {
                 val input = try {
@@ -310,11 +326,23 @@ class ProxyEngine internal constructor(
                     } catch (failure: Exception) { reportFailure(failure, io) }
                     finally { pending.clear(); splitter.close(); io.close() }
                 }
-                val connected = if (config.helper != null)
-                    HelperTransport.open(config.helper, helperConnectionProvider, domains(handshake).first(), io) {
+                fun directConnection(attempt: SessionIo, budget: Int) =
+                    connectorOverride?.invoke(handshake, attempt) ?: directRoutes.connect(handshake, attempt, budget.toLong())
+                fun helperConnection(settings: HelperSettings, provider: HelperConnectionProvider?, attempt: SessionIo, budget: Int) =
+                    HelperTransport.open(settings, provider, domains(handshake).first(), attempt, budget) {
                         emit(EventCode.HELPER_BUSY_RETRY, handshake, RouteKind.HELPER_TLS, EngineStage.HELPER_AUTH)
                     }
-                else connectorOverride?.invoke(handshake, io) ?: directRoutes.connect(handshake, io)
+                val selection = automatic?.connect(handshake, io) { path, attempt, budget ->
+                    when (path) {
+                        AutomaticRoutePlanner.Path.DIRECT -> directConnection(attempt, budget)
+                        AutomaticRoutePlanner.Path.PRIMARY -> helperConnection(config.helper!!, helperConnectionProvider, attempt, budget)
+                        AutomaticRoutePlanner.Path.BACKUP -> helperConnection(config.backupHelper!!, config.backupHelperProvider, attempt, budget)
+                    }
+                }
+                flow = selection
+                val connected = selection?.transport ?: if (config.helper != null)
+                    helperConnection(config.helper, helperConnectionProvider, io, 8_000)
+                else directConnection(io, 8_000)
                 transport = connected
                 val route = synchronized(this) {
                     // Serialize acceptance and its event with Stop. A late connector cannot
@@ -323,7 +351,7 @@ class ProxyEngine internal constructor(
                     transports[io] = connected
                     io.clearSetupFailure()
                     val selectedRoute = when {
-                        config.helper != null -> RouteKind.HELPER_TLS
+                        config.helper != null && selection?.path != AutomaticRoutePlanner.Path.DIRECT -> RouteKind.HELPER_TLS
                         (connected as? RoutedTransport)?.route?.strategy == DirectStrategy.RELAY_WSS -> RouteKind.RELAY_WSS
                         else -> RouteKind.DIRECT_WSS
                     }
@@ -335,6 +363,7 @@ class ProxyEngine internal constructor(
                 relayWritten = true
                 upstream.set(connected)
                 while (!io.closed) {
+                    val readStart = if (selection != null && handshake.media) System.nanoTime() else 0L
                     val data = try {
                         connected.receive()
                     } catch (failure: Exception) {
@@ -355,6 +384,7 @@ class ProxyEngine internal constructor(
                         break
                     }
                     val substantive = data.isNotEmpty() && connected.substantiveReply(data)
+                    val readEnd = if (selection != null && substantive) System.nanoTime() else 0L
                     if (substantive) synchronized(replyGate) {
                         if (!firstReplySeen) {
                             firstReplySeen = true; io.receivedFirstReply()
@@ -364,14 +394,19 @@ class ProxyEngine internal constructor(
                     val encrypted = crypto.clientEncrypt.update(crypto.telegramDecrypt.update(data))
                     io.operation("client-write", WRITE_TIMEOUT_MS) { output.write(encrypted); output.flush() }
                     down.addAndGet(data.size.toLong())
-                    if (substantive) networkReplies.delivered(handshake.media, route, data.size)
+                    if (substantive) {
+                        networkReplies.delivered(handshake.media, route, data.size)
+                        selection?.delivered(data.size, readStart, readEnd)
+                    }
                 }
             } catch (failure: Exception) { reportFailure(failure, io) }
             finally {
                 synchronized(replyGate) {
                     if (!firstReplySeen && !clientDisconnected &&
-                        (firstReplyArmed || upstreamClosedBeforeReply || (!relayWritten && !io.closed)))
+                        (firstReplyArmed || upstreamClosedBeforeReply || (!relayWritten && !io.closed))) {
                         (transport as? RoutedTransport)?.failedFirstReply()
+                        if (!closing) flow?.failedFirstReply()
+                    }
                 }
                 try { transport?.close() } catch (_: Exception) {}; finish(io)
             }

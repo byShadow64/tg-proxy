@@ -73,13 +73,14 @@ def reset_cf_backoff() -> None:
 
 
 class CryptoCtx:
-    __slots__ = ('clt_dec', 'clt_enc', 'tg_enc', 'tg_dec')
+    __slots__ = ('clt_dec', 'clt_enc', 'tg_enc', 'tg_dec', 'observation')
 
     def __init__(self, clt_dec, clt_enc, tg_enc, tg_dec):
         self.clt_dec = clt_dec  # decrypt from client
         self.clt_enc = clt_enc  # encrypt to client
         self.tg_enc = tg_enc    # encrypt to telegram
         self.tg_dec = tg_dec    # decrypt from telegram
+        self.observation = None
 
 
 class MsgSplitter:
@@ -524,6 +525,9 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
     start_time = asyncio.get_running_loop().time()
     close_reason = 'normal'
     activity = WsActivity(label, dc_tag) if log.isEnabledFor(logging.DEBUG) else None
+    observation = getattr(ctx, "observation", None)
+    if observation is not None:
+        observation.connected()
 
     async def tcp_to_ws():
         nonlocal up_bytes, up_packets, close_reason
@@ -552,6 +556,8 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                     parts = splitter.split(chunk, plain)
                     if not parts:
                         continue
+                    if observation is not None:
+                        observation.requested()
                     if activity is not None:
                         activity.send_started()
                     if len(parts) > 1:
@@ -561,6 +567,8 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                     if activity is not None:
                         activity.sent(sum(map(len, parts)))
                 else:
+                    if observation is not None:
+                        observation.requested()
                     if activity is not None:
                         activity.send_started()
                     await ws.send(chunk)
@@ -578,8 +586,15 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
         nonlocal down_bytes, down_packets, close_reason
         try:
             while True:
-                data = await ws.recv()
+                try:
+                    data = await ws.recv()
+                except Exception:
+                    if observation is not None:
+                        observation.upstream_closed()
+                    raise
                 if data is None:
+                    if observation is not None:
+                        observation.upstream_closed()
                     if close_reason == 'normal':
                         close_reason = 'upstream: ws_close'
                     break
@@ -594,6 +609,8 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                 writer.write(data)
                 await drain_relay(writer)
                 stats.received(n, route)
+                if observation is not None:
+                    observation.delivered(n)
                 if activity is not None:
                     activity.delivered(n)
         except asyncio.CancelledError:
@@ -642,15 +659,27 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
 async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                                 label, ctx: CryptoCtx):
     """Bidirectional TCP <-> TCP with re-encryption."""
+    observation = getattr(ctx, "observation", None)
+    if observation is not None:
+        observation.connected()
 
     async def forward(src, dst_w, is_up):
         try:
             while True:
-                data = await src.read(65536)
+                try:
+                    data = await src.read(65536)
+                except Exception:
+                    if not is_up and observation is not None:
+                        observation.upstream_closed()
+                    raise
                 if not data:
+                    if not is_up and observation is not None:
+                        observation.upstream_closed()
                     break
                 n = len(data)
                 if is_up:
+                    if observation is not None:
+                        observation.requested()
                     stats.bytes_up += n
                     plain = ctx.clt_dec.update(data)
                     data = ctx.tg_enc.update(plain)
@@ -662,6 +691,8 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                 await drain_relay(dst_w)
                 if not is_up:
                     stats.received(n, "TCP")
+                    if observation is not None:
+                        observation.delivered(n)
         except asyncio.CancelledError:
             pass
         except Exception as e:

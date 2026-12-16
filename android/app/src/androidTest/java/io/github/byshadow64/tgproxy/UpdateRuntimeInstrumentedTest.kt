@@ -165,6 +165,31 @@ class UpdateRuntimeInstrumentedTest {
         }
     }
 
+    /** Run against the previous signed app, with the candidate downloaded from the update server. */
+    @Test fun installedUpdaterAcceptsSignedDevCandidate() = checkCandidate(AndroidUpdateChannel.DEV)
+
+    @Test fun installedUpdaterAcceptsSignedStableCandidate() = checkCandidate(AndroidUpdateChannel.STABLE)
+
+    private fun checkCandidate(channel: AndroidUpdateChannel) {
+        val args = InstrumentationRegistry.getArguments()
+        val stable = channel == AndroidUpdateChannel.STABLE
+        assumeTrue(args.getString(if (stable) "updateStableCandidate" else "updateDevCandidate") == "1")
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val expected = requireNotNull(args.getString("expectedFinalApkSha256"))
+        val previous = requireNotNull(args.getString("expectedInstalledCode")).toLong()
+        @Suppress("DEPRECATION")
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+        assertEquals(previous, installed.toLong())
+        UpdateManager.initialize(context)
+        waitFor { UpdateManager.isInitializedReady && !UpdateManager.state.value.busy }
+        assertEquals(stable, UpdateManager.state.value.stableChannel)
+        val folder = requireNotNull(context.getExternalFilesDir("update-test"))
+        val signed = AndroidUpdateProtocol.verify(File(folder, "manifest.json").readBytes(), channel = channel)
+        assertEquals(expected, signed.sha256)
+        assertTrue(signed.versionCode > previous)
+        UpdateManager.validateApk(File(folder, "app.apk"), signed)
+    }
+
     @Test fun installedVersionCannotBeInstalledAgain() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("updateExactArtifact") == "1")
         UpdateManager.initialize(context)

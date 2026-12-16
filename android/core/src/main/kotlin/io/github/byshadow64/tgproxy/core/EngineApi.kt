@@ -28,11 +28,18 @@ interface ProxyEngineController : AutoCloseable {
     override fun close() = stop()
 }
 
+/** A transient route hint only. No SSID, carrier, address or other network identifier. */
+enum class NetworkClass { UNKNOWN, WIFI, CELLULAR, ETHERNET }
+
 class EngineConfig(
     val port: Int = 1443,
     val secretHex: String,
     val helper: HelperSettings? = null,
     val maxConnections: Int = 32,
+    val automaticHelper: Boolean = false,
+    val backupHelper: HelperSettings? = null,
+    val backupHelperProvider: HelperConnectionProvider? = null,
+    val networkClass: () -> NetworkClass = { NetworkClass.UNKNOWN },
 ) {
     override fun toString() = "EngineConfig(port=$port, maxConnections=$maxConnections)"
 }

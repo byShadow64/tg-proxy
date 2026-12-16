@@ -3,7 +3,8 @@
     <string name="enrollment_title">Подключение Helper</string>
     <string name="enrollment_background">Продолжается в фоне. Для отмены нажмите «Отмена».</string>
     <string name="event_handshake_length"> · Клиент закрыл соединение до конца передачи заголовка.</string>
-    <string name="event_handshake_secret"> · Возможно, устарел ключ или выбран другой тип прокси. Если Telegram не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
+    <string name="event_handshake_secret">Ключ или формат не подошёл. Если Telegram не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
+    <string name="event_handshake_active">Одно локальное подключение отклонено. Заголовок MTProto не распознан. Другие подключения недавно получали ответы.</string>
     <string name="event_handshake_zero_dc"> · Клиент не указал DC. Проверьте запись прокси в Telegram.</string>
     <string name="event_handshake_reserved_dc"> · Неподдерживаемый DC клиента. Проверьте запись прокси в Telegram.</string>
 </resources>

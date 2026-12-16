@@ -518,6 +518,8 @@ class DashboardView:
                 tcp=stats.connections_tcp_fallback,
             ))
             mode = effective_helper_mode(cfg)
+            if mode == "tls-pin" and cfg.get("helper_auto") is True:
+                mode = "auto"
             self.diagnostics.configure(text=t(
                 "dashboard.route_mode", mode=t(f"helper.mode.{mode}")) + "\n" + t(
                     "dashboard.config_location", path=self.config_path))

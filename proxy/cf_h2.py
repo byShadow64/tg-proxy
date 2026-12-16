@@ -945,6 +945,10 @@ class CfH2Pool:
 
 
 async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> None:
+    observation = getattr(ctx, "observation", None)
+    if observation is not None:
+        observation.connected()
+
     async def write_native(data):
         try:
             writer.write(ctx.clt_enc.update(data))
@@ -958,6 +962,8 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
                 body, quick = await _read_packet(reader, ctx.clt_dec, tag)
             except OSError as exc:
                 raise _NativeDeliveryError(str(exc)) from exc
+            if observation is not None:
+                observation.requested()
             await channel.send(body, quick)
 
     async def download() -> None:
@@ -973,6 +979,8 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
             channel.down += len(body)
             stats.bytes_down += len(body)
             stats.received(len(body), "HTTP/2")
+            if observation is not None:
+                observation.delivered(len(body))
             channel.last_progress = time.monotonic()
             channel._wake_receiver()
 
@@ -986,6 +994,8 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         if channel.transport_error is not None:
+            if observation is not None:
+                observation.upstream_closed()
             await write_native(_encode_reply(struct.pack('<i', channel.transport_error), tag))
             channel.down += 4
             stats.bytes_down += 4
@@ -997,6 +1007,8 @@ async def bridge_h2(reader, writer, channel: _HttpChannel, ctx, tag: bytes) -> N
     except _NativeDeliveryError as exc:
         log.debug('[%s] H2 channel=%d native closed: %s', channel.label, channel.channel_id, exc)
     except (httpx.HTTPError, OSError, ValueError, BufferError, asyncio.TimeoutError) as exc:
+        if observation is not None:
+            observation.upstream_closed()
         if not channel.closed:
             log.warning('[%s] H2 channel=%d bridge ended: %s: %s',
                         channel.label, channel.channel_id, type(exc).__name__, exc)

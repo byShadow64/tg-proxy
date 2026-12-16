@@ -458,6 +458,32 @@ if _NATIVE_MODE:
             self.assertEqual({key: saved[key] for key in _HELPER_FIELDS}, retained)
             self.show_error.assert_not_called()
 
+        def test_automatic_routes_are_opt_in_and_reserve_is_tls_only(self):
+            _, widgets, _, _, _ = self.form(self.configured(enabled=True))
+            automatic = next(widget for widget in descendants(widgets.helper_fields)
+                             if isinstance(widget, self.ctk.CTkSwitch)
+                             and widget.cget("variable") is widgets.helper_auto_var)
+            backup = next(widget for widget in descendants(widgets.helper_fields)
+                          if isinstance(widget, self.ctk.CTkEntry)
+                          and widget.cget("textvariable") is widgets.helper_backup_var)
+            self.assertTrue(automatic.winfo_viewable())
+            self.assertFalse(backup.winfo_viewable())
+            automatic.toggle()
+            self.pump()
+            self.assertTrue(backup.winfo_viewable())
+            widgets.helper_backup_var.set("localhost")
+            self.assertEqual(self.validate(widgets), t("helper.bad_backup"))
+            widgets.helper_backup_var.set(" 1.1.1.1 ")
+            result = self.validate(widgets)
+            self.assertIs(result["helper_auto"], True)
+            self.assertEqual(result["helper_backup"], "1.1.1.1")
+            widgets.helper_mode_var.set("legacy")
+            self.pump()
+            self.assertFalse(automatic.winfo_viewable())
+            self.assertFalse(backup.winfo_viewable())
+            self.assertIs(self.validate(widgets)["helper_auto"], False)
+            self.dpapi.assert_not_called()
+
         def test_switch_is_visible_at_top_of_routes_and_footer_fits_minimum_window(self):
             for language in ("ru", "en"):
                 for appearance in ("light", "dark"):

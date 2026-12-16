@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -13,7 +14,13 @@ const MAX_PENDING_NAMES: usize = 32;
 
 type Addresses = Arc<[SocketAddr]>;
 type LookupResult = Result<Addresses, Arc<io::Error>>;
-type LookupReceiver = watch::Receiver<Option<LookupResult>>;
+type LookupReceiver = watch::Receiver<LookupState>;
+
+enum LookupState {
+    Queued,
+    Running,
+    Complete(LookupResult),
+}
 
 struct Cached {
     addresses: Addresses,
@@ -62,6 +69,15 @@ impl Resolver {
         }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn saturated(queue_full: bool) -> Self {
+        // Never allow a system lookup, even if a test drops all waiters.
+        Self::with_limits(Arc::new(Limits {
+            submissions: Arc::new(Semaphore::new(usize::from(!queue_full))),
+            workers: Arc::new(Semaphore::new(0)),
+        }))
+    }
+
     pub(crate) fn reset(&self) {
         let mut state = self.0.state.lock().expect("DNS state");
         state.generation = state.generation.wrapping_add(1);
@@ -69,14 +85,33 @@ impl Resolver {
         state.pending.clear();
     }
 
+    #[cfg(test)]
     pub(crate) async fn resolve<F>(&self, domain: &str, lookup: F) -> io::Result<Addresses>
     where
         F: FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
     {
+        self.resolve_for_attempt(domain, None, lookup).await
+    }
+
+    pub(crate) async fn resolve_for_attempt<F>(
+        &self,
+        domain: &str,
+        started: Option<&AtomicBool>,
+        lookup: F,
+    ) -> io::Result<Addresses>
+    where
+        F: FnOnce(&str) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    {
+        let mark_started = || {
+            if let Some(started) = started {
+                started.store(true, Ordering::Relaxed);
+            }
+        };
         let (generation, request) = {
             let mut state = self.0.state.lock().expect("DNS state");
             let now = Instant::now();
             if let Some(cached) = state.cache.get(domain).filter(|entry| now < entry.until) {
+                mark_started();
                 return Ok(Arc::clone(&cached.addresses));
             }
             let generation = state.generation;
@@ -90,7 +125,7 @@ impl Resolver {
                             io::Error::new(io::ErrorKind::WouldBlock, "DNS queue is full")
                         })?;
                     let domain = domain.to_owned();
-                    let (sender, receiver) = watch::channel(None);
+                    let (sender, receiver) = watch::channel(LookupState::Queued);
                     let request = Arc::new(receiver);
                     let key = Arc::downgrade(&request);
                     state.pending.insert(domain.clone(), key.clone());
@@ -106,16 +141,21 @@ impl Resolver {
             (generation, request)
         };
         let mut receiver = request.as_ref().clone();
-        let result = receiver
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| network_changed())?
-            .as_ref()
-            .expect("lookup result")
-            .clone();
+        // Each waiter has its own setup deadline. A full local queue or
+        // waiting for a worker says nothing about the remote route's health.
+        // Joining a running lookup, including one that just finished, counts.
+        let result = loop {
+            match &*receiver.borrow_and_update() {
+                LookupState::Queued => {}
+                LookupState::Running => mark_started(),
+                LookupState::Complete(result) => break result.clone(),
+            }
+            receiver.changed().await.map_err(|_| network_changed())?;
+        };
         if !self.is_current(generation) {
             return Err(network_changed());
         }
+        mark_started();
         result.map_err(|error| match error.raw_os_error() {
             Some(code) => io::Error::from_raw_os_error(code),
             None => io::Error::new(error.kind(), error),
@@ -131,7 +171,7 @@ impl Resolver {
         domain: String,
         generation: u64,
         key: Weak<LookupReceiver>,
-        sender: watch::Sender<Option<LookupResult>>,
+        sender: watch::Sender<LookupState>,
         slot: OwnedSemaphorePermit,
         lookup: F,
     ) where
@@ -142,12 +182,18 @@ impl Resolver {
             _ = sender.closed() => None,
             worker = Arc::clone(&self.0.limits.workers).acquire_owned() => Some(worker.expect("DNS pool")),
         };
+        // While queued the last waiter may cancel this work. Once a worker
+        // starts, keep the same entry joinable through result publication,
+        // even when a faster route temporarily won every waiting session.
+        let running = key.upgrade();
         let result = match worker {
-            Some(worker) if self.is_current(generation) => {
+            Some(worker) if running.is_some() && self.is_current(generation) => {
                 let name = domain.clone();
+                let progress = sender.clone();
                 tokio::task::spawn_blocking(move || {
                     // System DNS isn't cancellable. Keep both permits with the worker.
                     let _permits = (worker, slot);
+                    progress.send_replace(LookupState::Running);
                     lookup(&name).map(Addresses::from)
                 })
                 .await
@@ -188,7 +234,8 @@ impl Resolver {
             }
         }
         drop(state);
-        sender.send_replace(Some(result.map_err(Arc::new)));
+        sender.send_replace(LookupState::Complete(result.map_err(Arc::new)));
+        drop(running);
     }
 }
 
@@ -304,6 +351,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed.as_ref(), [address(10)]);
+    }
+
+    #[tokio::test]
+    async fn a_running_lookup_survives_a_gap_between_waiters() {
+        let resolver = Resolver::with_limits(Limits::new());
+        let name = "media.example.org";
+        let (ready, waiting) = oneshot::channel();
+        let (complete, blocked) = mpsc::channel();
+        let mut first = Box::pin(resolver.resolve(name, move |_| {
+            ready.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(vec![address(8)])
+        }));
+        assert_pending(first.as_mut()).await;
+        waiting.await.unwrap();
+        drop(first); // Another route won, leaving no interested sessions.
+
+        let mut later = Box::pin(resolver.resolve(name, |_| Ok(vec![address(9)])));
+        assert_pending(later.as_mut()).await;
+        let available = resolver.0.limits.submissions.available_permits();
+        let other = resolver
+            .resolve("chat.example.org", |_| Ok(vec![address(7)]))
+            .await;
+        complete.send(()).unwrap();
+        assert_eq!(available, MAX_PENDING_NAMES - 1);
+        assert_eq!(other.unwrap().as_ref(), [address(7)]);
+        assert_eq!(later.await.unwrap().as_ref(), [address(8)]);
+        let started = AtomicBool::new(false);
+        let cached = resolver
+            .resolve_for_attempt(name, Some(&started), |_| panic!("cache miss"))
+            .await
+            .unwrap();
+        assert_eq!(cached.as_ref(), [address(8)]);
+        assert!(started.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_real_dns_failure_counts_for_each_waiter_including_late_joiners() {
+        let resolver = Resolver::with_limits(Limits::new());
+        let name = "relay.example.org";
+        let (ready, waiting) = oneshot::channel();
+        let (complete, blocked) = mpsc::channel();
+        let primary = AtomicBool::new(false);
+        let joined = AtomicBool::new(false);
+        let mut first = Box::pin(
+            resolver.resolve_for_attempt(name, Some(&primary), move |_| {
+                ready.send(()).unwrap();
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                // Same error kind as a full queue, but returned by the real lookup.
+                Err(io::ErrorKind::WouldBlock.into())
+            }),
+        );
+        assert_pending(first.as_mut()).await;
+        assert!(!primary.load(Ordering::Relaxed));
+        waiting.await.unwrap();
+        assert_pending(first.as_mut()).await;
+        let mut later = Box::pin(
+            resolver.resolve_for_attempt(name, Some(&joined), |_| panic!("duplicate lookup")),
+        );
+        assert_pending(later.as_mut()).await;
+        assert!(primary.load(Ordering::Relaxed));
+        assert!(joined.load(Ordering::Relaxed));
+        complete.send(()).unwrap();
+        assert_eq!(first.await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(later.await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 
 /** Public endpoint/action data only. Never retain an Activity, password or credential closure. */
 internal sealed interface ForegroundCommand {
-    data class Start(val action: String, val restartSession: String? = null) : ForegroundCommand
+    data class Start(val action: String, val restartSession: String? = null, val helperTicket: Long? = null) : ForegroundCommand
     data class ConnectHelper(val host: String) : ForegroundCommand
     data class ProbeSsh(val host: String, val port: String, val user: String) : ForegroundCommand
 }

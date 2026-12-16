@@ -49,7 +49,8 @@ _ERRORS = frozenset(("", "proxy_stopped", "invalid_config", "dns", "timeout", "r
 _NETWORK_KEYS = ("host", "port", "secret", "dc_ip", "pool_size", "cfproxy", "h2",
     "cfproxy_user_domain_enabled", "cfproxy_user_domain", "cfproxy_worker_enabled",
     "cfproxy_worker_domain", "force_test_dc", "no_secure", "helper_enabled", "helper_mode",
-    "helper_host", "helper_port", "helper_fingerprint", "helper_token_dpapi", "helper_registry", "proxy_protocol")
+    "helper_host", "helper_port", "helper_fingerprint", "helper_token_dpapi", "helper_registry",
+    "helper_auto", "helper_backup", "proxy_protocol")
 
 
 @dataclass(frozen=True)

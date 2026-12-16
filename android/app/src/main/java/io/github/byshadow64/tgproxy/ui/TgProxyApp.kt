@@ -307,7 +307,7 @@ private fun LinkImportDialog(
     var parsed by remember(purpose, initial) { mutableStateOf<ParsedProxyLink?>(initial) }
     var error by remember(purpose, initial) { mutableStateOf<Int?>(null) }
     val preview = parsed
-    val busy = state.isSaving || state.pairingStatus == PairingStatus.CONNECTING ||
+    val busy = state.isSaving || state.checkingHelper || state.pairingStatus == PairingStatus.CONNECTING ||
         state.status in setOf(ProxyStatus.STARTING, ProxyStatus.STOPPING) ||
         state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.CONFIRM_HOST_KEY,
             SshSetupPhase.READY, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
@@ -495,6 +495,8 @@ private fun Help(
                 showHelperHelp, { showHelperHelp = !showHelperHelp }, "help_helper_toggle") {
                 BodyText(stringResource(R.string.help_routes_body))
                 Spacer(Modifier.height(12.dp))
+                BodyText(stringResource(R.string.connection_saved_helper_help))
+                Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.help_routes_owner_body))
                 Spacer(Modifier.height(8.dp))
                 TextButton(onClick = { onNavigate(1) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_routes")) {
@@ -612,9 +614,16 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                      contentPadding: PaddingValues, editorUnchanged: Boolean) {
     val running = state.status == ProxyStatus.RUNNING
     val waitingForSsh = state.sshSetup.phase in setOf(SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY)
+    val stopped = state.status == ProxyStatus.STOPPED
+    val checkingHelper = (running || stopped) && state.checkingHelper
     val busy = state.status == ProxyStatus.STARTING || state.status == ProxyStatus.STOPPING ||
-        state.isSaving || state.pairingStatus == PairingStatus.CONNECTING ||
+        (state.isSaving && !checkingHelper) || state.pairingStatus == PairingStatus.CONNECTING ||
         state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
+    val canOfferHelper = !busy && !waitingForSsh && editorUnchanged &&
+        state.connection != ConnectionAvailability.OFFLINE && state.settings.helperRegistryManaged && !state.settings.helperEnabled
+    val canStartSavedHelper = stopped && state.hasSavedSettings &&
+        state.settings.helperHost.isNotBlank() && state.settings.helperToken.isEmpty()
+    val recovery = state.helperRecoveryId?.takeIf { running && state.metrics.quality.lastReplyAgeSeconds == null }
     LazyColumn(
         Modifier.fillMaxSize().testTag("overview_content"),
         contentPadding = contentPadding,
@@ -652,7 +661,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
             GlassButton(
                 primary = true,
                 onClick = if (running) actions.onStop else actions.onStart,
-                enabled = !busy && !waitingForSsh,
+                enabled = !busy && !waitingForSsh && (running || !state.checkingHelper),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("proxy_action"),
             ) {
                 if (busy) {
@@ -669,22 +678,39 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
             }
         }
         state.statusMessage?.let { message -> item { Notice(message, state.status == ProxyStatus.ERROR) } }
-        val recovery = state.helperRecoveryId
-        if (recovery != null && running && !busy && !waitingForSsh && editorUnchanged &&
-            state.connection != ConnectionAvailability.OFFLINE && state.metrics.quality.lastReplyAgeSeconds == null &&
-            state.settings.helperRegistryManaged && !state.settings.helperEnabled) {
+        if (checkingHelper) {
             item(key = "saved_helper_recovery") {
                 AppCard {
-                    BodyText(stringResource(R.string.connection_helper_recovery_body))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp))
+                        BodyText(stringResource(R.string.connection_helper_checking))
+                    }
                     Spacer(Modifier.height(10.dp))
-                    GlassButton(onClick = { actions.onUseSavedHelper(recovery) },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("use_saved_helper")) {
-                        Text(stringResource(R.string.connection_use_saved_helper))
+                    TextButton(onClick = actions.onCancelSavedHelper,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("cancel_saved_helper")) {
+                        Text(stringResource(R.string.connection_cancel_helper_check))
+                    }
+                }
+            }
+        } else if (canOfferHelper && (canStartSavedHelper || recovery != null)) {
+            item(key = "saved_helper_recovery") {
+                AppCard {
+                    BodyText(stringResource(if (stopped) R.string.connection_start_helper_body else R.string.connection_helper_recovery_body))
+                    Spacer(Modifier.height(10.dp))
+                    GlassButton(
+                        onClick = {
+                            if (recovery != null) actions.onUseSavedHelper(recovery) else actions.onStartSavedHelper()
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .testTag(if (stopped) "start_saved_helper" else "use_saved_helper"),
+                    ) {
+                        Text(stringResource(if (stopped) R.string.connection_start_saved_helper else R.string.connection_use_saved_helper))
                     }
                 }
             }
         }
-        item { TelegramConnectionCard(running, !busy && !waitingForSsh, actions) }
+        item { TelegramConnectionCard(running, !busy && !waitingForSsh && !checkingHelper, actions) }
         item {
             Column(Modifier.testTag("session_metrics"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 NetworkSpeedCard(state.metrics)
@@ -863,7 +889,7 @@ private fun Routes(
 ) {
     val running = state.status == ProxyStatus.RUNNING
     val busy = state.status == ProxyStatus.STARTING || state.status == ProxyStatus.STOPPING ||
-        state.isSaving || state.pairingStatus == PairingStatus.CONNECTING ||
+        state.isSaving || state.checkingHelper || state.pairingStatus == PairingStatus.CONNECTING ||
         state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.CONFIRM_HOST_KEY,
             SshSetupPhase.READY, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
     val dirty = draft != state.settings
@@ -897,7 +923,8 @@ private fun Routes(
             RegistryHelperCard(state, helperIp, onHelperIpChange, actions)
         }
         item {
-            GlassButton(onClick = onImportLink, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
+            GlassButton(onClick = onImportLink, enabled = !state.checkingHelper,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
                 Text(stringResource(R.string.link_open))
             }
         }
@@ -943,8 +970,32 @@ private fun Routes(
                     val toggleLabel = stringResource(R.string.ui_helper_toggle)
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(toggleLabel, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                        Switch(checked = draft.helperEnabled, onCheckedChange = { onDraftChange(draft.copy(helperEnabled = it)) },
+                        Switch(checked = draft.helperEnabled, onCheckedChange = {
+                            onDraftChange(draft.copy(helperEnabled = it, backupHelperHost = state.settings.backupHelperHost))
+                        },
                             enabled = !busy, modifier = Modifier.testTag("helper_toggle").semantics { contentDescription = toggleLabel })
+                    }
+                    if (draft.helperEnabled) {
+                        val autoLabel = stringResource(R.string.routes_auto_label)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(autoLabel, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                            Switch(checked = draft.automaticHelper, onCheckedChange = {
+                                onDraftChange(draft.copy(automaticHelper = it, backupHelperHost = state.settings.backupHelperHost))
+                            }, enabled = !busy, modifier = Modifier.testTag("automatic_helper").semantics { contentDescription = autoLabel })
+                        }
+                        BodyText(stringResource(R.string.routes_auto_description))
+                        if (draft.automaticHelper && draft.helperRegistryManaged) {
+                            Spacer(Modifier.height(16.dp))
+                            SettingsField(
+                                value = draft.backupHelperHost,
+                                onValueChange = { onDraftChange(draft.copy(backupHelperHost = it.take(45))) },
+                                label = stringResource(R.string.routes_backup_label),
+                                field = SettingsFields.BACKUP_HOST,
+                                hint = stringResource(R.string.routes_backup_hint),
+                                error = state.validationErrors[SettingsFields.BACKUP_HOST],
+                                keyboardType = KeyboardType.Uri, enabled = !busy,
+                            )
+                        }
                     }
                 }
             }
@@ -994,7 +1045,7 @@ private fun RegistryHelperCard(
     val connecting = state.pairingStatus == PairingStatus.CONNECTING
     val stopped = state.status == ProxyStatus.STOPPED || state.status == ProxyStatus.ERROR
     val sshLocked = state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
-    val enabled = stopped && !connecting && !state.isSaving && !sshLocked
+    val enabled = stopped && !connecting && !state.isSaving && !state.checkingHelper && !sshLocked
     AppCard {
         CardHeading(AppIcon.LOCK, stringResource(R.string.routes_ip_title))
         BodyText(stringResource(R.string.routes_ip_body))

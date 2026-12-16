@@ -48,8 +48,7 @@ class MainActivity : ComponentActivity() {
         if (UpdatePolicy.isLauncherStart(intent.action, intent.hasCategory(Intent.CATEGORY_LAUNCHER), savedInstanceState != null)) {
             UpdateManager.startup()
         }
-        acceptUpdateIntent(intent)
-        acceptHelperLink(intent)
+        acceptLaunchIntent(intent)
         setContent {
             val updateState = UpdateManager.state.collectAsStateWithLifecycle().value
             val connection = connectionMonitor.state.collectAsStateWithLifecycle().value
@@ -69,11 +68,18 @@ class MainActivity : ComponentActivity() {
                 onInstallUpdate = { openUpdateInstaller() },
                 onUpdateOptions = { auto, wifi -> UpdateManager.options(auto, wifi) },
                 onStart = { requestStart(ProxyService.ACTION_START) },
+                onStartSavedHelper = ::startSavedHelper,
                 onUseSavedHelper = { offer ->
                     if (connectionMonitor.state.value != ConnectionAvailability.OFFLINE &&
-                        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
-                        AppRuntime.useSavedHelper(offer, ::restartSavedSession)
+                        lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        try {
+                            startService(Intent(this, ProxyService::class.java)
+                                .setAction(ProxyService.ACTION_CHECK_HELPER)
+                                .putExtra(ProxyService.EXTRA_HELPER_OFFER, offer))
+                        } catch (_: Exception) { AppRuntime.showMessage(R.string.service_helper_check_failed) }
+                    }
                 },
+                onCancelSavedHelper = AppRuntime::cancelSavedHelper,
                 onReconnect = {
                     if (AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.RUNNING)
                         requestStart(ProxyService.ACTION_RECONNECT)
@@ -114,14 +120,29 @@ class MainActivity : ComponentActivity() {
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        acceptUpdateIntent(intent)
-        acceptHelperLink(intent)
+        acceptLaunchIntent(intent)
     }
     override fun onResume() {
         super.onResume()
         if (UpdateManager.state.value.phase == UpdatePhase.CONFIRM) openUpdateInstaller(automatic = true)
     }
-    private fun acceptUpdateIntent(request: Intent?) {
+    private fun acceptLaunchIntent(request: Intent?) {
+        if (request?.action == Intent.ACTION_VIEW) {
+            // External senders may repeat a private link in extras, ClipData or a
+            // selector. Retain no part of that payload, even when parsing fails.
+            // A singleTop delivery must not replace the original launcher intent.
+            if (intent.action == Intent.ACTION_VIEW) {
+                setIntent(Intent(Intent.ACTION_VIEW).setComponent(componentName))
+            }
+            val parsed = request.dataString?.let { value ->
+                try { ProxyLinkParser.parse(value) } catch (_: IllegalArgumentException) { null }
+            }
+            if (parsed is HelperIpLink) {
+                outgoingProxyLink = null
+                incomingHelperLink = parsed
+            }
+            return
+        }
         if (request?.getBooleanExtra("show_updates", false) == true) {
             updatesRequest++
             request.removeExtra("show_updates")
@@ -149,22 +170,16 @@ class MainActivity : ComponentActivity() {
             catch (_: Exception) { UpdateManager.confirmationUnavailable() }
         } else UpdateManager.install()
     }
-    private fun acceptHelperLink(request: Intent?) {
-        if (request?.action != Intent.ACTION_VIEW) return
-        val parsed = request.dataString?.let { value -> try { ProxyLinkParser.parse(value) } catch (_: Exception) { null } }
-        if (parsed is HelperIpLink) {
-            outgoingProxyLink = null
-            incomingHelperLink = parsed
-        }
-        // Input only opens a RAM-only preview. Do not reapply an old link on activity recreation.
-        // Keep the original launcher identity while removing an incoming URI. This also
-        // preserves lifecycle observers across singleTop handoffs and prevents replay.
-        setIntent(Intent(intent).setData(null))
-    }
     private fun restartSavedSession(session: String?) {
         if (AppRuntime.canRestart(session) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
             requestStart(ProxyService.ACTION_RESTART, session)
         else AppRuntime.showMessage(R.string.service_saved_restart)
+    }
+    internal fun startSavedHelper() {
+        if (connectionMonitor.state.value == ConnectionAvailability.OFFLINE ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val ticket = AppRuntime.prepareHelperStart() ?: return
+        requestForegroundPermission(ForegroundCommand.Start(ProxyService.ACTION_START_HELPER, helperTicket = ticket))
     }
     private fun requestStart(action: String, restartSession: String? = null) {
         if (!AppRuntime.canStart()) return
@@ -182,16 +197,17 @@ class MainActivity : ComponentActivity() {
         when (command) {
             is ForegroundCommand.Start -> if (AppRuntime.canStart() &&
                 (command.action != ProxyService.ACTION_RESTART || AppRuntime.canRestart(command.restartSession))) {
-                launchService(command.action, command.restartSession)
+                launchService(command.action, command.restartSession, command.helperTicket)
             }
             is ForegroundCommand.ConnectHelper -> AppRuntime.connectHelperIp(command.host)
             is ForegroundCommand.ProbeSsh -> AppRuntime.probeHelperSsh(command.host, command.port, command.user)
         }
     }
-    private fun launchService(action: String, restartSession: String? = null) {
+    private fun launchService(action: String, restartSession: String? = null, helperTicket: Long? = null) {
         try {
             val intent = Intent(this, ProxyService::class.java).setAction(action)
             if (restartSession != null) intent.putExtra(ProxyService.EXTRA_RESTART_SESSION, restartSession)
+            if (helperTicket != null) intent.putExtra(ProxyService.EXTRA_HELPER_OFFER, helperTicket)
             if (action == ProxyService.ACTION_STOP) startService(intent) else ContextCompat.startForegroundService(this, intent)
         } catch (_: Exception) { AppRuntime.showMessage(R.string.service_start_error) }
     }

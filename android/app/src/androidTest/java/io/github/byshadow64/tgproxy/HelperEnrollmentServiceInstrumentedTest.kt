@@ -53,7 +53,12 @@ class HelperEnrollmentServiceInstrumentedTest {
     private fun foreground(scenario: ActivityScenario<MainActivity>) {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(
             "am start -n ${context.packageName}/.MainActivity")).use { it.readBytes() }
-        waitFor("EXPLICIT_REOPEN_RESUMED") { scenario.state == Lifecycle.State.RESUMED }
+        // The intermediate RESTARTED stage has no ActivityScenario.state mapping.
+        waitFor("EXPLICIT_REOPEN_RESUMED") {
+            var resumed = false
+            scenario.onActivity { resumed = it.lifecycle.currentState == Lifecycle.State.RESUMED }
+            resumed
+        }
     }
     private fun withRegistry(test: (ActivityScenario<MainActivity>, SignedRegistry) -> Unit) {
         if (Build.VERSION.SDK_INT >= 33) instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)

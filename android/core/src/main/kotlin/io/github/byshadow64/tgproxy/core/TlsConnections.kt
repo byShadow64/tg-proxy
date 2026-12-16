@@ -35,8 +35,18 @@ internal object BoundedDns {
 
     internal fun preferIpv4(addresses: List<InetAddress>): List<InetAddress> {
         val unique = addresses.distinctBy { it.hostAddress }
-        if (unique.isEmpty()) throw java.net.UnknownHostException()
-        return unique.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
+        if (unique.isEmpty()) throw UnknownHostException()
+        // Alternate before applying the dial limit so a long A answer cannot crowd out AAAA.
+        val (v4, v6) = unique.partition { it is java.net.Inet4Address }
+        val limit = minOf(8, unique.size)
+        return buildList(limit) {
+            for (index in 0 until limit) {
+                v4.getOrNull(index)?.let { add(it) }
+                if (size == limit) break
+                v6.getOrNull(index)?.let { add(it) }
+                if (size == limit) break
+            }
+        }
     }
 
     internal fun ipv4Literal(host: String): InetAddress? {
@@ -106,8 +116,7 @@ internal fun connectResolvedAddresses(
     nowNanos: () -> Long = System::nanoTime,
     socketFactory: () -> Socket = ::Socket,
 ): Socket {
-    val candidates = addresses.distinctBy { it.hostAddress }.take(8)
-    if (candidates.isEmpty()) throw UnknownHostException()
+    val candidates = BoundedDns.preferIpv4(addresses)
     var lastFailure: java.io.IOException? = null
     for ((index, address) in candidates.withIndex()) {
         val remaining = remainingConnectMillis(deadline, io, nowNanos)

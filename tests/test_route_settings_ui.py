@@ -1,4 +1,5 @@
 """Native settings route probes use cancellation and never touch the network."""
+import gc
 import subprocess
 import sys
 import threading
@@ -137,6 +138,9 @@ if _NATIVE:
             window.deiconify()
             self.pump(50)
             self.assertEqual((window.winfo_width(), window.winfo_height()), (860, 640))
+            # This fixture pumps Tk without mainloop(). Finalize retired Tk
+            # variables on the UI thread before the next probe allocates objects.
+            gc.collect()
             return window, widgets, config
 
         def test_button_cancel_cleanup_repeat_and_close_in_both_languages_and_themes(self):

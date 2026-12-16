@@ -136,6 +136,8 @@ class ProxyConfig:
     helper_fingerprint: str = ''
     helper_token: str = ''
     helper_registry: bool = False
+    helper_auto: bool = False
+    helper_backup: str = ''
 
     @property
     def h2_enabled(self) -> bool:

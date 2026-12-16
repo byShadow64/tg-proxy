@@ -17,7 +17,8 @@ class RustProxyEngine(
 
     @Synchronized override fun start() {
         if (generation != 0L) throw EngineException(EngineFailureCode.ALREADY_RUNNING)
-        if (config.helper != null) throw EngineException(EngineFailureCode.RUST_UNSUPPORTED_HELPER)
+        if (config.helper != null || config.automaticHelper || config.backupHelper != null || config.backupHelperProvider != null)
+            throw EngineException(EngineFailureCode.RUST_UNSUPPORTED_HELPER)
         if (config.port !in 1..65535 || config.maxConnections !in 1..64) {
             throw EngineException(EngineFailureCode.INVALID_CONFIGURATION)
         }

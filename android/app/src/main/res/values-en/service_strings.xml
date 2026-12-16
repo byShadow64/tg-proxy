@@ -46,4 +46,7 @@
     <string name="service_pair_failed">Server not verified. Check the code or issue a new one over SSH.</string>
     <string name="service_pair_success">Helper connected. You can start the proxy.</string>
     <string name="event_route_attempt_failed">One route is unavailable. Trying other options.</string>
+    <string name="service_helper_check_failed">Couldn’t connect to Helper. Direct mode is still selected.</string>
+    <string name="service_helper_network_changed">The network changed during the check. Try starting with Helper again.</string>
+    <string name="service_helper_access_verified">Helper access confirmed.</string>
 </resources>

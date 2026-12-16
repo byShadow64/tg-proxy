@@ -178,6 +178,54 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun checkingSavedHelperCanBeCancelledOrStoppedWithoutAnotherRouteChange() {
+        val running = TgProxyUiState(status = ProxyStatus.RUNNING, runningPort = 1443,
+            settings = ProxySettingsUi(helperHost = "192.0.2.10", helperCertificateSha256 = "ab".repeat(32),
+                helperRegistryManaged = true), hasSavedSettings = true, helperRecoveryId = 29L)
+        var state by mutableStateOf(running)
+        val requests = mutableListOf<Long>()
+        var cancels = 0
+        var stops = 0
+        compose.setContent {
+            TgProxyApp(state, TgProxyActions(
+                onUseSavedHelper = { requests += it; state = state.copy(checkingHelper = true) },
+                onCancelSavedHelper = { cancels++; state = running },
+                onStop = { stops++ },
+            ))
+        }
+        scrollTo("overview_content", "use_saved_helper")
+        compose.onNodeWithTag("use_saved_helper").performClick()
+        scrollTo("overview_content", "cancel_saved_helper")
+        compose.onNodeWithText(text(R.string.connection_helper_checking)).assertIsDisplayed()
+        compose.onNodeWithTag("use_saved_helper").assertDoesNotExist()
+        scrollTo("overview_content", "reconnect_proxy")
+        compose.onNodeWithTag("reconnect_proxy").assertIsNotEnabled()
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "helper_toggle")
+        compose.onNodeWithTag("helper_toggle").assertIsOff().assertIsNotEnabled()
+        scrollTo("routes_content", "field_localPort")
+        compose.onNodeWithTag("field_localPort").assertIsNotEnabled()
+        compose.onNodeWithTag("nav_0").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(29L), requests)
+            state = state.copy(helperRecoveryId = null)
+        }
+        scrollTo("overview_content", "cancel_saved_helper")
+        compose.onNodeWithTag("cancel_saved_helper").assertIsEnabled().performClick()
+        scrollTo("overview_content", "use_saved_helper")
+        compose.onNodeWithTag("cancel_saved_helper").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(1, cancels); assertEquals(0, stops) }
+        compose.onNodeWithTag("use_saved_helper").performClick()
+        scrollTo("overview_content", "proxy_action")
+        compose.onNodeWithTag("proxy_action").assertTextContains(text(R.string.ui_stop)).assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(29L, 29L), requests)
+            assertEquals(1, cancels)
+            assertEquals(1, stops)
+        }
+    }
+
+    @Test
     fun journalShowsKnownReplyRoutesOnly() {
         val quality = ConnectionQuality(lastReplyAgeSeconds = 10, chatRoute = RouteKind.DIRECT_WSS, mediaRoute = RouteKind.RELAY_WSS)
         var state by mutableStateOf(TgProxyUiState(status = ProxyStatus.RUNNING, metrics = UiMetrics(quality = quality)))

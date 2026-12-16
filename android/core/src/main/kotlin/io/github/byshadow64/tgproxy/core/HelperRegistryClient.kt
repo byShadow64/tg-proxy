@@ -59,9 +59,9 @@ class HttpsRegistryTransport(
         }, 0, 50, TimeUnit.MILLISECONDS)
         try {
             val host = base.host.removePrefix("[").removeSuffix("]"); val port = if (base.port == -1) 443 else base.port
-            val address = BoundedDns.resolve(host, io)
-            val raw = io.track(java.net.Socket())
-            io.operation("registry-connect", 4_000, raw) { raw.connect(java.net.InetSocketAddress(address, port), 4_000) }
+            // Only retry TCP establishment. Never replay a challenge, proof or registration POST.
+            val until = minOf(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(4))
+            val raw = connectResolvedAddresses(BoundedDns.resolveAll(host, io, 4_000), port, io, until)
             val socket = io.track(factory.createSocket(raw, host, port, true), raw) as javax.net.ssl.SSLSocket
             socket.enabledProtocols = socket.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
             socket.sslParameters = socket.sslParameters.apply {
@@ -151,10 +151,14 @@ class HelperRegistryClient(
     private val deviceId = RegistryCrypto.hex(device)
     private val lock = ReentrantLock()
     private var registered = false
-    private var cached: RegisteredHelperLease? = null
+    // Keep at most the primary and backup leases in RAM. Alternating between them
+    // must not request new credentials for every socket. All access is under lock.
+    private val cached = object : LinkedHashMap<String, RegisteredHelperLease>(2, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RegisteredHelperLease>?) = size > 2
+    }
     private var nextRecoveryNanos: Long? = null
     private val networkEpoch = AtomicLong()
-    private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long) {
+    private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long, val enforced: Boolean) {
         fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 && when (code) {
             RegistryFailureCode.TIMEOUT, RegistryFailureCode.NETWORK_UNAVAILABLE -> epoch == currentEpoch
             else -> true
@@ -180,7 +184,11 @@ class HelperRegistryClient(
     fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean): HelperSettings? {
         val target = numericIp(used.host)
         return withLeaseLock(cancelled) {
-            val current = cached?.takeIf { it.ip == target } ?: return@withLeaseLock null
+            val current = cached[target] ?: run {
+                // A concurrent denial may have retired this lease before the socket replied.
+                checkCooldown(target, networkEpoch.get(), forceRefresh = false)
+                return@withLeaseLock null
+            }
             val now = clockSeconds()
             if (current.token != used.token) {
                 return@withLeaseLock current.takeIf { it.expiresAt - now >= 30 && now >= it.issuedAt - 30 }?.settings()
@@ -189,7 +197,7 @@ class HelperRegistryClient(
             val nanos = monotonicNanos()
             if (nextRecoveryNanos?.let { it - nanos > 0 } == true) return@withLeaseLock null
             nextRecoveryNanos = nanos + TimeUnit.SECONDS.toNanos(60)
-            cached = null
+            cached.remove(target)
             // Never use forceRefresh here. A denial, Retry-After or service outage still applies.
             leaseLocked(target, false, cancelled, used.token).settings()
         }
@@ -205,19 +213,23 @@ class HelperRegistryClient(
         } finally { lock.unlock() }
     }
 
+    private fun checkCooldown(target: String, epoch: Long, forceRefresh: Boolean) {
+        val now = monotonicNanos()
+        val negative = serviceNegative?.takeIf { it.active(now, epoch) }
+            ?: negatives[target]?.takeIf { it.active(now, epoch) } ?: return
+        // Explicit enrollment after SSH can retry a missing Helper, but cannot bypass a server pause.
+        if (!forceRefresh || negative.enforced) throw RegistryException(negative.code)
+    }
+
     private fun leaseLocked(target: String, forceRefresh: Boolean, cancelled: () -> Boolean, rejectedToken: String? = null): RegisteredHelperLease {
         val epoch = networkEpoch.get()
-        var negativeHit = false
-        try {
-            checkCancelled(cancelled)
+        checkCancelled(cancelled)
+        if (!forceRefresh) {
             val now = clockSeconds()
-            if (!forceRefresh) {
-                cached?.let { if (it.ip == target && it.expiresAt - now >= 30 && now >= it.issuedAt - 30) return it }
-                val nowNanos = monotonicNanos()
-                val negative = serviceNegative?.takeIf { it.active(nowNanos, epoch) }
-                    ?: negatives[target]?.takeIf { it.active(nowNanos, epoch) }
-                if (negative != null) { negativeHit = true; throw RegistryException(negative.code) }
-            }
+            cached[target]?.let { if (it.expiresAt - now >= 30 && now >= it.issuedAt - 30) return it }
+        }
+        checkCooldown(target, epoch, forceRefresh)
+        try {
             if (!registered) register(cancelled)
             val response = try { prove("lease", target, cancelled) }
             catch (failure: RegistryException) {
@@ -231,11 +243,11 @@ class HelperRegistryClient(
             val result = verifyLease(response, target)
             checkCancelled(cancelled)
             if (result.token == rejectedToken) throw RegistryException(RegistryFailureCode.REJECTED)
-            cached = result
+            cached[target] = result
             negatives.remove(target); serviceNegative = null
             return result
         } catch (e: RegistryException) {
-            if (!negativeHit && e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS)) rememberFailure(target, e, epoch)
+            if (e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS)) rememberFailure(target, e, epoch)
             throw e
         }
         catch (_: Exception) {
@@ -244,9 +256,14 @@ class HelperRegistryClient(
     }
 
     private fun rememberFailure(target: String, failure: RegistryException, epoch: Long) {
-        val seconds = if (failure.code in setOf(RegistryFailureCode.DEVICE_DENIED, RegistryFailureCode.RATE_LIMITED))
-            maxOf(60, failure.cooldownSeconds ?: 60).coerceAtMost(300) else 15
-        val negative = Negative(failure.code, monotonicNanos() + TimeUnit.SECONDS.toNanos(seconds), epoch)
+        // A device denial covers this installation key across all targets. A missing Helper is IP-specific.
+        val denied = failure.code == RegistryFailureCode.DEVICE_DENIED
+        if (denied) cached.clear()
+        else if (failure.code == RegistryFailureCode.UNKNOWN_HELPER) cached.remove(target)
+        val restricted = denied || failure.code == RegistryFailureCode.RATE_LIMITED
+        val seconds = maxOf(if (restricted) 60L else 15L, failure.cooldownSeconds ?: 0L).coerceAtMost(300)
+        val negative = Negative(failure.code, monotonicNanos() + TimeUnit.SECONDS.toNanos(seconds), epoch,
+            enforced = restricted || failure.cooldownSeconds != null)
         negatives[target] = negative
         if (failure.code != RegistryFailureCode.UNKNOWN_HELPER) serviceNegative = negative
     }
@@ -273,7 +290,9 @@ class HelperRegistryClient(
                 e.status == 429 -> RegistryFailureCode.RATE_LIMITED
                 else -> RegistryFailureCode.REJECTED
             }
-            throw RegistryException(code, if (code == RegistryFailureCode.RATE_LIMITED) e.retryAfterSeconds else null)
+            val retryAfter = if (code == RegistryFailureCode.RATE_LIMITED || code == RegistryFailureCode.DEVICE_DENIED ||
+                e.status == 503) e.retryAfterSeconds else null
+            throw RegistryException(code, retryAfter)
         }
     }
 

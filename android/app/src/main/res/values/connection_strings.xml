@@ -12,7 +12,12 @@
     <string name="connection_check_link">Не удалось распознать подключение. Если Telegram не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
     <string name="connection_helper_retry">Helper занят. Повторяем подключение.</string>
     <string name="connection_use_saved_helper">Подключить сохранённый Helper</string>
-    <string name="connection_helper_recovery_body">Прямой маршрут пока не ответил. Вы можете включить Helper и перезапустить прокси. Ссылка Telegram останется прежней.</string>
+    <string name="connection_start_saved_helper">Запустить через Helper</string>
+    <string name="connection_start_helper_body">Прокси запустится только после ответа Telegram через сохранённый Helper.</string>
+    <string name="connection_helper_recovery_body">Прямой маршрут пока не ответил. Прокси переключится на Helper только после ответа Telegram через него. Ссылка останется прежней.</string>
+    <string name="connection_helper_checking">Проверяем ответ Telegram через Helper…</string>
+    <string name="connection_saved_helper_help">Если Helper сохранён и выключен, в «Обзоре» нажмите «Запустить через Helper». Если прокси уже работает, но Telegram не отвечает, нажмите «Подключить сохранённый Helper». В обоих случаях сначала проверим ответ Telegram через Helper.</string>
+    <string name="connection_cancel_helper_check">Отменить проверку</string>
     <string name="connection_fallback_dns">Не удалось определить адрес сервера. Пробуем другой маршрут.</string>
     <string name="connection_fallback_connect">Не удалось подключиться к серверу. Пробуем другой маршрут.</string>
     <string name="connection_fallback_tls">Не удалось установить защищённое соединение. Пробуем другой маршрут.</string>

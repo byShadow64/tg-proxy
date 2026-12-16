@@ -1,6 +1,8 @@
 package io.github.byshadow64.tgproxy
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import io.github.byshadow64.tgproxy.core.*
 import io.github.byshadow64.tgproxy.ui.*
@@ -27,6 +29,43 @@ internal fun TgProxyUiState.savedHelperRecovery(applied: AppSettings?, saved: Ap
     return enabled.takeIf { SettingsValidation.parse(enabled, applied).settings != null }
 }
 
+internal fun TgProxyUiState.savedHelperStart(saved: AppSettings?): AppSettings? {
+    if (saved == null || status != ProxyStatus.STOPPED || runningPort != null ||
+        !hasSavedSettings || isSaving || checkingHelper || pairingStatus == PairingStatus.CONNECTING ||
+        sshSetup.phase !in setOf(SshSetupPhase.INPUT, SshSetupPhase.ERROR, SshSetupPhase.CANCELLED, SshSetupPhase.SUCCESS) ||
+        settings.helperEnabled || !settings.helperRegistryManaged || settings.helperToken.isNotEmpty() ||
+        settings != saved.ui()) return null
+    return SettingsValidation.parse(settings.copy(helperEnabled = true), saved).settings
+}
+
+/** A null session denotes a stopped proxy. Only the original profile can be enabled. */
+internal class HelperAttempt(
+    val offer: Long, val session: String?, val original: AppSettings, val enabled: AppSettings,
+) {
+    fun current(state: TgProxyUiState, activeSession: String?, saved: AppSettings?) =
+        state.checkingHelper && state.helperRecoveryId == offer && session == activeSession &&
+            (if (session == null) state.status == ProxyStatus.STOPPED && state.runningPort == null
+             else state.status == ProxyStatus.RUNNING && state.metrics.quality.lastReplyAgeSeconds == null) &&
+            original === saved && state.settings == original.ui() && !state.isSaving
+
+    fun persist(saveResume: (AppSettings) -> Unit, saveProfile: (AppSettings) -> Unit, clearResume: () -> Unit) {
+        // A failed SharedPreferences commit may already have changed the in-memory value.
+        try {
+            saveResume(enabled)
+            try {
+                saveProfile(enabled)
+            } catch (failure: Exception) {
+                runCatching { saveProfile(original) }.onFailure(failure::addSuppressed)
+                throw failure
+            }
+        } catch (failure: Exception) {
+            runCatching { if (session == null) clearResume() else saveResume(original) }
+                .onFailure(failure::addSuppressed)
+            throw failure
+        }
+    }
+}
+
 internal fun EngineEvent.failedUpstream() = code == EventCode.UPSTREAM_UNAVAILABLE ||
     (code == EventCode.TIMEOUT && stage in setOf(EngineStage.DNS, EngineStage.CONNECT, EngineStage.TLS,
         EngineStage.WEBSOCKET_HANDSHAKE, EngineStage.FIRST_REPLY))
@@ -47,6 +86,8 @@ object AppRuntime {
     private val ids = AtomicLong()
     private val feedbackIds = AtomicLong()
     private val trafficSampler = ProxyTrafficSampler()
+    // Permission prompts and service dispatch can outlive the displayed profile.
+    private var preparedHelperStart: Pair<Long, AppSettings>? = null
     private lateinit var context: Context
     private lateinit var store: SecureSettingsStore
     @Volatile private var saved: AppSettings? = null
@@ -183,9 +224,25 @@ object AppRuntime {
     /** Called for each new Helper socket; existing transports keep their established connection. */
     fun helperConnectionProvider(snapshot: AppSettings): HelperConnectionProvider? {
         if (!snapshot.helperEnabled || !snapshot.helperRegistryManaged) return null
+        return registeredProvider(snapshot.helperHost)
+    }
+
+    internal fun networkClass(): NetworkClass = try {
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork)
+        when {
+            caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> NetworkClass.UNKNOWN
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> NetworkClass.WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkClass.CELLULAR
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> NetworkClass.ETHERNET
+            else -> NetworkClass.UNKNOWN
+        }
+    } catch (_: Exception) { NetworkClass.UNKNOWN }
+
+    internal fun registeredProvider(host: String): HelperConnectionProvider {
         return object : HelperConnectionProvider {
             override fun settings(cancelled: () -> Boolean) = withRegistryErrors {
-                registryClient().lease(snapshot.helperHost, cancelled = cancelled).settings()
+                registryClient().lease(host, cancelled = cancelled).settings()
             }
 
             override fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean) = withRegistryErrors {
@@ -240,12 +297,13 @@ object AppRuntime {
     private fun text(id: Int) = context.getString(id)
     suspend fun settings(): AppSettings { ready.await(); return saved ?: throw StoreException() }
     fun setStatus(status: ProxyStatus, message: String? = null) = synchronized(trafficSampler) {
+        preparedHelperStart = null
         if (status != ProxyStatus.RUNNING) trafficSampler.reset()
         mutable.update {
             it.copy(
                 status = status,
                 statusMessage = message,
-                helperRecoveryId = null,
+                helperRecoveryId = null, checkingHelper = false,
                 runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null,
                 metrics = if (status == ProxyStatus.RUNNING) it.metrics else it.metrics.copy(
                     trafficHistory = emptyList(), quality = ConnectionQuality()),
@@ -265,15 +323,16 @@ object AppRuntime {
         trafficSampler.reset()
         mutable.update {
             it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics(),
-                helperRecoveryId = null)
+                helperRecoveryId = null, checkingHelper = false)
         }
     }
     fun stopped() = synchronized(trafficSampler) {
+        preparedHelperStart = null
         applied = null
         appliedSession = null
         trafficSampler.reset()
         mutable.update {
-            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null,
+            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null, checkingHelper = false,
                 metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList(), quality = ConnectionQuality()))
         }
     }
@@ -287,7 +346,8 @@ object AppRuntime {
                 quality.firstReplyDelayed && it.savedHelperRecovery(applied, saved) != null -> ids.incrementAndGet()
                 else -> null
             }
-            it.copy(helperRecoveryId = recovery, metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
+            it.copy(helperRecoveryId = recovery, checkingHelper = it.checkingHelper && recovery != null,
+                metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
                 s.directConnections + s.relayConnections, s.helperConnections, history, quality))
         }
     }
@@ -335,7 +395,12 @@ object AppRuntime {
             }
             EventCode.CONNECTION_CLOSED -> R.string.event_connection_closed
             EventCode.CONNECTION_LIMIT -> R.string.event_connection_limit
-            EventCode.INVALID_HANDSHAKE -> if (e.handshakeFailure == null) R.string.connection_check_link else R.string.event_invalid_handshake
+            EventCode.INVALID_HANDSHAKE -> when (e.handshakeFailure) {
+                null -> R.string.connection_check_link
+                HandshakeFailure.SECRET_OR_PROTOCOL -> if (mutable.value.metrics.quality.lastReplyAgeSeconds?.let { it < 30 } == true)
+                    R.string.event_handshake_active else R.string.event_invalid_handshake
+                else -> R.string.event_invalid_handshake
+            }
             EventCode.UNSUPPORTED_DC -> R.string.event_unsupported_dc
             EventCode.ROUTE_ATTEMPT_FAILED -> when (e.stage) {
                 EngineStage.DNS -> R.string.connection_fallback_dns
@@ -368,12 +433,13 @@ object AppRuntime {
             EventCode.CONNECTION_LIMIT, EventCode.INVALID_HANDSHAKE, EventCode.UNSUPPORTED_DC, EventCode.UPSTREAM_UNAVAILABLE, EventCode.TIMEOUT -> LogLevel.WARNING
             else -> LogLevel.INFO
         }
-        val handshakeDetail = e.handshakeFailure?.let { reason -> text(when (reason) {
-            HandshakeFailure.INVALID_LENGTH -> R.string.event_handshake_length
-            HandshakeFailure.SECRET_OR_PROTOCOL -> R.string.event_handshake_secret
-            HandshakeFailure.ZERO_DC -> R.string.event_handshake_zero_dc
-            HandshakeFailure.RESERVED_DC -> R.string.event_handshake_reserved_dc
-        }) } ?: ""
+        val handshakeDetail = when (e.handshakeFailure) {
+            null -> ""
+            HandshakeFailure.SECRET_OR_PROTOCOL -> if (id == R.string.event_handshake_active) "" else " " + text(R.string.event_handshake_secret)
+            HandshakeFailure.INVALID_LENGTH -> text(R.string.event_handshake_length)
+            HandshakeFailure.ZERO_DC -> text(R.string.event_handshake_zero_dc)
+            HandshakeFailure.RESERVED_DC -> text(R.string.event_handshake_reserved_dc)
+        }
         // The native aggregate event has no DC or traffic class. Do not label it as chat.
         val trafficClass = if (e.dc == null) "" else text(if (e.media) R.string.connection_media else R.string.connection_chats) + " · "
         val routeDetail = e.routeStrategy?.let {
@@ -381,28 +447,103 @@ object AppRuntime {
         } ?: ""
         append(level, trafficClass + text(id) + handshakeDetail + (e.dc?.let { " · DC $it" } ?: "") + routeDetail + (e.stage?.let { " · $it" } ?: ""))
     }
-    @Synchronized internal fun useSavedHelper(offer: Long, onSaved: (String) -> Unit) {
+    internal fun prepareHelperStart(): Long? = synchronized(trafficSampler) {
+        val previous = saved ?: return null
+        mutable.value.savedHelperStart(previous) ?: return null
+        ids.incrementAndGet().also { preparedHelperStart = it to previous }
+    }
+
+    internal fun beginHelperStart(ticket: Long): HelperAttempt? = synchronized(trafficSampler) {
+        val request = preparedHelperStart ?: return null
+        if (request.first != ticket) return null
+        preparedHelperStart = null
+        val previous = request.second
+        if (saved !== previous || applied != null) return null
+        val state = mutable.value
+        val enabled = state.savedHelperStart(previous) ?: return null
+        if (!mutable.compareAndSet(state, state.copy(checkingHelper = true, helperRecoveryId = ticket))) return null
+        HelperAttempt(ticket, null, previous, enabled)
+    }
+
+    @Synchronized internal fun beginHelperCheck(offer: Long): HelperAttempt? {
         val current = mutable.value
-        if (offer != current.helperRecoveryId || !canStart()) return
-        val session = runningSession() ?: return
-        val enabled = current.savedHelperRecovery(applied, saved) ?: return
-        save(enabled) { onSaved(session) }
+        if (offer != current.helperRecoveryId || !canStart()) return null
+        val session = runningSession() ?: return null
+        val previous = saved ?: return null
+        val ui = current.savedHelperRecovery(applied, previous) ?: return null
+        val enabled = SettingsValidation.parse(ui, previous).settings ?: return null
+        mutable.update { if (it.helperRecoveryId == offer) it.copy(checkingHelper = true) else it }
+        return HelperAttempt(offer, session, previous, enabled).takeIf(::checking)
+    }
+
+    internal fun checking(attempt: HelperAttempt) =
+        attempt.current(mutable.value, runningSession(), saved)
+
+    internal fun cancelSavedHelper() {
+        // Rotate the offer even on Cancel so a late callback cannot complete a second tap.
+        mutable.update {
+            if (it.checkingHelper) it.copy(checkingHelper = false,
+                helperRecoveryId = if (it.status == ProxyStatus.RUNNING) ids.incrementAndGet() else null)
+            else it
+        }
+    }
+
+    internal fun helperCheckFailed(attempt: HelperAttempt, failure: Exception) {
+        if (!checking(attempt)) return
+        cancelSavedHelper()
+        val reason = when (failure) {
+            is RegistryException -> registryMessage(failure.code)
+            is SavedHelperProbeException -> text(when (failure.code) {
+                EventCode.HELPER_PIN_MISMATCH -> R.string.event_pin_mismatch
+                EventCode.HELPER_BUSY -> R.string.event_helper_busy
+                EventCode.HELPER_REJECTED -> R.string.event_helper_rejected
+                EventCode.HELPER_ROUTE_REJECTED -> R.string.event_helper_route_rejected
+                else -> R.string.service_helper_check_failed
+            })
+            else -> text(R.string.service_helper_check_failed)
+        }
+        if (failure !is RegistryException) append(LogLevel.WARNING, reason)
+        showMessage(R.string.service_helper_check_failed)
+    }
+
+    /** Called only by the live service after the replacement listener has bound its port. */
+    internal suspend fun saveCheckedHelper(attempt: HelperAttempt, resume: SecureSettingsStore,
+                                            stillCurrent: () -> Boolean) = saveMutex.withLock {
+        check(saved === attempt.original && mutable.value.status == ProxyStatus.STARTING)
+        check(stillCurrent())
+        attempt.persist(resume::save, { settings ->
+            if (settings === attempt.enabled) check(stillCurrent())
+            store.save(settings)
+            if (settings === attempt.enabled) check(stillCurrent())
+        }, resume::clear)
+        saved = attempt.enabled
+        mutable.update { it.copy(settings = attempt.enabled.ui(), validationErrors = emptyMap(),
+            pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.service_helper_access_verified)) }
     }
 
     @Synchronized fun save(ui: ProxySettingsUi, onRestart: (() -> Unit)? = null) {
-        if (!canStart()) return
+        if (!canStart() || mutable.value.status in setOf(ProxyStatus.STARTING, ProxyStatus.STOPPING)) return
         mutable.update { it.copy(isSaving = true) }
         scope.launch {
             var persisted = false
             try {
                 saveMutex.withLock {
                     val previous = settings()
-                    val validation = SettingsValidation.parse(ui, previous)
+                    val validation = try {
+                        SettingsValidation.forSave(ui, previous) { ip ->
+                            registryClient().lease(ip, forceRefresh = true)
+                        }
+                    } catch (error: RegistryException) {
+                        mutable.update { it.copy(validationErrors = mapOf(SettingsFields.BACKUP_HOST to registryMessage(error.code))) }
+                        showMessage(R.string.routes_backup_failed)
+                        return@withLock
+                    }
                     if (validation.settings == null) {
                         val errors = validation.errors.mapValues { (_, code) -> text(when (code) {
                             "port" -> R.string.service_validation_port
                             "host" -> R.string.service_validation_host
                             "pin" -> R.string.service_validation_pin
+                            "backup" -> R.string.routes_backup_invalid
                             else -> R.string.service_validation_token
                         }) }
                         mutable.update { it.copy(validationErrors = errors) }
@@ -449,8 +590,7 @@ object AppRuntime {
                     val verified = registryClient().lease(host, forceRefresh = true) { cancel.get() }
                     if (cancel.get()) throw RegistryException(RegistryFailureCode.CANCELLED)
                     // Persist only the verified endpoint and a mode flag, never a bearer lease.
-                    val next = AppSettings(previous.port, previous.secretHex, true, verified.ip, verified.port,
-                        verified.fingerprintHex, "", helperRegistryManaged = true)
+                    val next = previous.withRegisteredHelper(verified)
                     store.save(next)
                     saved = next
                     mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(),
@@ -543,7 +683,7 @@ object AppRuntime {
                 saveMutex.withLock {
                     if (run != sshGeneration.get() || cancel.get()) throw SshException(SshFailureCode.CANCELLED)
                     val previous = settings()
-                    val next = AppSettings(previous.port, previous.secretHex, true, verified.ip, verified.port, verified.fingerprintHex, "", true)
+                    val next = previous.withRegisteredHelper(verified)
                     store.save(next); saved = next
                     mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(), registrySetupRequired = false,
                         pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.ssh_success), pairingValidationErrors = emptyMap(),
@@ -626,7 +766,7 @@ object AppRuntime {
             }
         }
     }
-    fun canStart(): Boolean = mutable.value.let { !it.isSaving && it.pairingStatus != PairingStatus.CONNECTING &&
+    fun canStart(): Boolean = mutable.value.let { !it.isSaving && !it.checkingHelper && it.pairingStatus != PairingStatus.CONNECTING &&
         it.sshSetup.phase !in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING) }
     /** Reconnect the current listener without applying a different saved profile. */
     internal fun runningSettings(): AppSettings? = applied?.takeIf { mutable.value.status == ProxyStatus.RUNNING }

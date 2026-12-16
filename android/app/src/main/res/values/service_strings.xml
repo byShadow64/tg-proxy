@@ -46,4 +46,7 @@
     <string name="service_pair_failed">Сервер не подтверждён. Проверьте код или получите новый через SSH.</string>
     <string name="service_pair_success">Helper подключён. Можно запускать прокси.</string>
     <string name="event_route_attempt_failed">Один из маршрутов недоступен. Пробуем другие варианты.</string>
+    <string name="service_helper_check_failed">Не удалось подключиться к Helper. Прямой режим сохранён.</string>
+    <string name="service_helper_network_changed">Сеть изменилась во время проверки. Запустите Helper ещё раз.</string>
+    <string name="service_helper_access_verified">Доступ к Helper подтверждён.</string>
 </resources>
