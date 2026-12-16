@@ -3,9 +3,11 @@ package io.github.byshadow64.tgproxy.core
 import io.github.byshadow64.tgproxy.core.AutomaticRoutePlanner.Path
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.EOFException
 import java.net.ConnectException
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
@@ -110,6 +112,70 @@ class AutomaticRoutePlannerTest {
         assertNotEquals(Path.BACKUP, sample(chat, 25))
     }
 
+    @Test fun resolverFailureDuringDirectSetupFallsBackToHelperOnce() {
+        val dials = mutableListOf<Path>()
+        SharedHostResolver({ throw UnknownHostException() }).use { resolver ->
+            DirectRoutePlanner({ route, child ->
+                resolver.resolveAll(route.host, child)
+                error("Unexpected DNS success")
+            }, useRelays = false).use { direct ->
+                SessionIo().use { io ->
+                    val flow = planner.connect(chat, io) { path, attempt, budget ->
+                        dials += path
+                        if (path == Path.DIRECT) direct.connect(chat, attempt, budget.toLong()) else Idle()
+                    }
+                    assertEquals(Path.PRIMARY, flow.path)
+                    assertEquals(listOf(Path.DIRECT, Path.PRIMARY), dials)
+                    assertFalse(io.closed)
+                }
+            }
+        }
+    }
+
+    @Test fun replacingTheNetworkAbortsPendingFallback() {
+        val dials = mutableListOf<Path>()
+        SessionIo().use { io ->
+            assertThrows(EOFException::class.java) {
+                planner.connect(chat, io) { path, _, _ ->
+                    dials += path
+                    planner.networkChanged()
+                    throw ConnectException()
+                }
+            }
+            assertEquals(listOf(Path.DIRECT), dials)
+        }
+    }
+
+    @Test fun repeatedSoftRefreshKeepsTheOriginalDeadlineAndDoesNotReplayDials() {
+        val dials = mutableListOf<Path>()
+        SessionIo().use { io ->
+            val chosen = planner.connect(chat, io) { path, _, budget ->
+                dials += path
+                assertTrue(time / 1_000_000 + budget <= 8_000)
+                if (path == Path.BACKUP) Idle() else {
+                    advance(budget.toLong())
+                    planner.networkChanged(replaced = false)
+                    throw SocketTimeoutException()
+                }
+            }
+            assertEquals(Path.BACKUP, chosen.path)
+            assertEquals(listOf(Path.DIRECT, Path.PRIMARY, Path.BACKUP), dials)
+        }
+    }
+
+    @Test fun replacingTheNetworkRetiresALateSuccessBeforePublishingIt() {
+        val late = Idle()
+        SessionIo().use { io ->
+            assertThrows(EOFException::class.java) {
+                planner.connect(chat, io) { _, _, _ ->
+                    planner.networkChanged()
+                    late
+                }
+            }
+            assertTrue(late.closed)
+        }
+    }
+
     @Test fun lostFirstReplyOnlyChangesTheNextConnectionAndNeverReplaysTheRequest() {
         val dials = mutableListOf<Path>()
         val sent = mutableListOf<ByteArray>()
@@ -211,6 +277,14 @@ class AutomaticRoutePlannerTest {
     }
 
     @Test fun unavailableDirectAndPrimaryUseOnlyBackupLeaseAndReportRealHelperReply() {
+        verifyBackup(refreshDuringDirectSetup = false)
+    }
+
+    @Test fun softRouteRefreshDuringDirectSetupKeepsBackupAvailable() {
+        verifyBackup(refreshDuringDirectSetup = true)
+    }
+
+    private fun verifyBackup(refreshDuringDirectSetup: Boolean) {
         val secret = "78".repeat(16)
         val token = "local-backup-token-".repeat(3)
         val dials = AtomicInteger()
@@ -231,7 +305,13 @@ class AutomaticRoutePlannerTest {
                     leases.incrementAndGet()
                     HelperSettings("127.0.0.1", server.port, TlsFixture.pin, token)
                 })
-            ProxyEngine(config, connector = { _, _ -> dials.incrementAndGet(); throw ConnectException() }).use { engine ->
+            lateinit var engine: ProxyEngine
+            engine = ProxyEngine(config, connector = { _, _ ->
+                dials.incrementAndGet()
+                if (refreshDuringDirectSetup) engine.refreshRoutes()
+                throw ConnectException()
+            })
+            engine.use {
                 engine.start()
                 Socket("127.0.0.1", config.port).use { client ->
                     client.soTimeout = 8_500

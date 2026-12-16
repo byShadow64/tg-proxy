@@ -31,28 +31,27 @@ internal class AutomaticRoutePlanner(
     private val hints = mutableMapOf<Pair<NetworkClass, Target>, Hint>()
     private val scores = mutableMapOf<Target, Scores>()
     private var network = currentNetwork()
+    @Volatile private var generation = 0L
 
     private fun currentNetwork() = try { networkClass() } catch (_: Exception) { NetworkClass.UNKNOWN }
 
-    @Synchronized fun networkChanged() {
+    @Synchronized fun networkChanged(replaced: Boolean = true) {
+        if (replaced) generation++
         scores.clear()
         network = currentNetwork()
     }
 
-    @Synchronized private fun state(handshake: ClientHandshake): Scores {
-        TelegramRelayPolicy.requireDc(handshake.dc)
-        val target = Target(handshake.dc, handshake.media)
-        return scores.getOrPut(target) {
-            val hint = hints[network to target]?.takeIf { it.expires - now() > 0 }
-            Scores(target, hint?.path ?: Path.DIRECT)
-        }
-    }
-
     /** Give the other path one real connection on cold start and an occasional
      * new sample. The reserve server is used only if both normal paths fail. */
-    @Synchronized private fun choose(state: Scores, remaining: Set<Path>): Pair<Path, Int>? {
-        if (scores[state.target] !== state) throw EOFException()
+    @Synchronized private fun choose(target: Target, expected: Long, remaining: Set<Path>): Triple<Scores, Path, Int>? {
+        if (generation != expected) throw EOFException()
         val at = now()
+        // A DNS or validation refresh invalidates old measurements, not the
+        // pending connection. Keep its original deadline and unused paths.
+        val state = scores.getOrPut(target) {
+            val hint = hints[network to target]?.takeIf { it.expires - at > 0 }
+            Scores(target, hint?.path ?: Path.DIRECT)
+        }
         val choices = remaining.filter { path ->
             state.samples.getValue(path).blockedUntil?.let { it - at > 0 } != true
         }
@@ -72,7 +71,7 @@ internal class AutomaticRoutePlanner(
         }
         if (path == other && preferred in choices) state.lastComparison = at
         state.samples.getValue(path).tried = at
-        return path to choices.size
+        return Triple(state, path, choices.size)
     }
 
     @Synchronized private fun failed(state: Scores, path: Path) {
@@ -112,14 +111,16 @@ internal class AutomaticRoutePlanner(
      * Each dial has its own child so an expired dial never closes the client. */
     fun connect(handshake: ClientHandshake, io: SessionIo,
                 open: (Path, SessionIo, Int) -> BinaryTransport): Flow {
-        val state = state(handshake)
+        TelegramRelayPolicy.requireDc(handshake.dc)
+        val target = Target(handshake.dc, handshake.media)
+        val expected = generation
         val deadline = now() + SETUP_NS
         val remaining = mutableSetOf(Path.DIRECT, Path.PRIMARY)
         if (backup) remaining += Path.BACKUP
         var last: Exception = ConnectException()
         while (remaining.isNotEmpty()) {
             if (io.closed || Thread.currentThread().isInterrupted) throw EOFException()
-            val (path, count) = choose(state, remaining) ?: break
+            val (state, path, count) = choose(target, expected, remaining) ?: break
             remaining.remove(path)
             val start = now()
             val left = (deadline - start) / NS_PER_MS
@@ -130,9 +131,10 @@ internal class AutomaticRoutePlanner(
             try {
                 val transport = open(path, attempt, budget.toInt())
                 val elapsed = now() - start
-                if (io.closed || attempt.closed || elapsed >= budget * NS_PER_MS) {
+                if (generation != expected || io.closed || attempt.closed || elapsed >= budget * NS_PER_MS) {
                     attempt.close()
                     try { transport.close() } catch (_: Exception) {}
+                    if (generation != expected) throw EOFException()
                     throw SocketTimeoutException()
                 }
                 attempt.activateTransfer()

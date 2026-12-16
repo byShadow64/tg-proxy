@@ -117,9 +117,17 @@ internal class SessionIo(
             // A native call can still return normally after the watchdog has
             // retired this individual socket. Only the owner of the deadline
             // can publish a successful attempt, even before abort() completes.
-            if (abortSocket != null && !deadlines.remove(name, deadline)) {
-                if (closed && !deadline.fired.get()) throw EOFException()
-                throw java.net.SocketTimeoutException()
+            if (abortSocket != null) {
+                if (!deadlines.remove(name, deadline)) {
+                    if (closed && !deadline.fired.get()) throw EOFException()
+                    throw SocketTimeoutException()
+                }
+                // A completed native call can beat the next watchdog tick but
+                // still miss its deadline. Leave the other routes usable.
+                if (deadline.until - nanoTime() <= 0) {
+                    abort(abortSocket)
+                    throw SocketTimeoutException()
+                }
             }
             return result
         }

@@ -58,13 +58,42 @@ impl Packets {
         }
     }
 
+    // Grow from bytes actually received, never the length in a packet header.
+    // Charge spare space too, but don't force a switch to streaming if only
+    // the exact amount (without spare capacity) fits the shared budget.
+    fn reserve_fragment(&mut self, len: usize) -> bool {
+        let capacity = self.buffered.capacity();
+        let required = self.buffered.len() + len;
+        if required <= capacity {
+            return true;
+        }
+        let exact = required - capacity;
+        // A known boundary can only reduce spare space. Until a complete
+        // header arrives, request just the bytes in the current read.
+        let boundary = packet_len(self.transport, &self.buffered).unwrap_or_default();
+        let step = capacity.min(COPY_BUFFER_SIZE);
+        let preferred = step.min(boundary.saturating_sub(capacity)).max(exact);
+        let growth = if self.budget.reserve(preferred) {
+            preferred
+        } else if preferred > exact && self.budget.reserve(exact) {
+            exact
+        } else {
+            return false;
+        };
+        let additional = capacity + growth - self.buffered.len();
+        if self.buffered.try_reserve_exact(additional).is_err() {
+            self.budget.release(growth);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
-        if self.stream || data.len() > COPY_BUFFER_SIZE || !self.budget.reserve(data.len()) {
+        if self.stream || data.len() > COPY_BUFFER_SIZE || !self.reserve_fragment(data.len()) {
             self.stream = true;
             let previous = self.take();
             return chunks(&previous).chain(chunks(data)).collect();
         }
-        self.buffered.reserve_exact(data.len());
         self.buffered.extend_from_slice(data);
 
         let mut consumed = 0;
@@ -78,19 +107,23 @@ impl Packets {
                     self.stream = true;
                 }
                 Some(packet_len) if packet_len <= tail.len() => {
-                    output.push(tail[..packet_len].to_vec());
-                    consumed += packet_len;
                     #[cfg(feature = "websocket")]
                     {
                         self.completed = true;
                     }
+                    if consumed == 0 && packet_len == tail.len() {
+                        return vec![self.take()];
+                    }
+                    output.push(tail[..packet_len].to_vec());
+                    consumed += packet_len;
                 }
                 _ => break,
             }
         }
         if consumed != 0 {
+            let capacity = self.buffered.capacity();
             self.buffered = self.buffered.split_off(consumed);
-            self.budget.release(consumed);
+            self.budget.release(capacity - self.buffered.capacity());
         }
         output
     }
@@ -102,14 +135,14 @@ impl Packets {
 
     pub(crate) fn take(&mut self) -> Vec<u8> {
         let data = mem::take(&mut self.buffered);
-        self.budget.release(data.len());
+        self.budget.release(data.capacity());
         data
     }
 }
 
 impl Drop for Packets {
     fn drop(&mut self) {
-        self.budget.release(self.buffered.len());
+        self.budget.release(self.buffered.capacity());
     }
 }
 
@@ -167,6 +200,73 @@ mod tests {
         assert!(splitter.push(&[0xff]).is_empty());
         assert_eq!(splitter.push(&[0, 0, 255, 7]), [vec![0xff, 0, 0, 255, 7]]);
         assert_eq!(splitter.push(&[3, 4]), [vec![3, 4]]);
+        assert_eq!(budget.0.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn fragmented_upload_grows_in_steps_and_hands_off_the_original_buffer() {
+        let budget = Arc::new(BufferBudget::default());
+        let mut splitter = Packets::new(Transport::Intermediate, budget.clone());
+        let mut packet = vec![7; 128 * 1024];
+        let size = (packet.len() - 4) as u32;
+        packet[..4].copy_from_slice(&size.to_le_bytes());
+        let (prefix, last) = packet.split_at(packet.len() - 1);
+        let mut growths = 0;
+        for data in prefix.chunks(256) {
+            let before = splitter.buffered.capacity();
+            assert!(splitter.push(data).is_empty());
+            let capacity = splitter.buffered.capacity();
+            growths += usize::from(capacity > before);
+            assert_eq!(budget.0.load(Relaxed), capacity);
+            assert!(capacity - splitter.buffered.len() <= COPY_BUFFER_SIZE);
+        }
+        assert!(growths <= 16, "{growths} buffer expansions");
+        let allocation = splitter.buffered.as_ptr();
+        let output = splitter.push(last);
+        assert_eq!(output, [packet]);
+        assert_eq!(output[0].as_ptr(), allocation);
+        assert_eq!(budget.0.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tight_budget_allows_exact_growth_then_streams_without_losing_bytes() {
+        let budget = Arc::new(BufferBudget(AtomicUsize::default(), 15));
+        let mut first = Packets::new(Transport::Intermediate, budget.clone());
+        let mut second = Packets::new(Transport::Intermediate, budget.clone());
+        assert!(first.push(&[8, 0, 0, 0, 1]).is_empty());
+        assert!(first.push(&[2]).is_empty());
+        assert_eq!(budget.0.load(Relaxed), 10);
+        assert!(second.push(&[8, 0, 0, 0]).is_empty());
+        assert!(second.push(&[3]).is_empty());
+        assert_eq!(budget.0.load(Relaxed), 15);
+        assert_eq!(second.push(&[4]).concat(), [8, 0, 0, 0, 3, 4]);
+        assert_eq!(budget.0.load(Relaxed), 10);
+        drop(first);
+        assert_eq!(budget.0.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn declared_size_caps_growth_but_cannot_trigger_an_allocation() {
+        let budget = Arc::new(BufferBudget::default());
+        let mut splitter = Packets::new(Transport::Intermediate, budget.clone());
+        assert!(splitter.push(&[7, 0, 0, 0]).is_empty());
+        assert_eq!(budget.0.load(Relaxed), 4);
+        assert!(splitter.push(&[1, 2, 3, 4]).is_empty());
+        assert!(splitter.push(&[5]).is_empty());
+        assert_eq!(budget.0.load(Relaxed), 11);
+        let packet = splitter.push(&[6, 7]);
+        assert_eq!(packet[0].capacity(), packet[0].len());
+        assert_eq!(budget.0.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn coalesced_tail_charges_only_the_remaining_bytes() {
+        let budget = Arc::new(BufferBudget::default());
+        let mut splitter = Packets::new(Transport::Intermediate, budget.clone());
+        assert!(splitter.push(&[1, 0, 0, 0]).is_empty());
+        assert_eq!(splitter.push(&[9, 8, 0]), [vec![1, 0, 0, 0, 9]]);
+        assert_eq!(budget.0.load(Relaxed), 2);
+        assert_eq!(splitter.take(), [8, 0]);
         assert_eq!(budget.0.load(Relaxed), 0);
     }
 

@@ -9,6 +9,7 @@ import ssl
 import struct
 import threading
 import time
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from .raw_websocket import drain_relay, enable_tcp_keepalive
@@ -68,10 +69,9 @@ class HelperConnection:
             return await cls.connect_v2(host, lease.port, lease.fingerprint, lease.token, domain)
 
         try:
-            lease = await asyncio.to_thread(discover_helper, host, cancel_event=cancelled)
-            # One retry at most, within the same handshake budget. The caller
-            # sends the first relay bytes only after this method has returned.
+            # Discovery, connection and at most one retry share one deadline.
             async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+                lease = await asyncio.to_thread(discover_helper, host, cancel_event=cancelled)
                 try:
                     return await connect(lease)
                 except HelperBusy:
@@ -82,6 +82,27 @@ class HelperConnection:
                 return await connect(lease)
         finally:
             cancelled.set()
+
+    @classmethod
+    @asynccontextmanager
+    async def _handshake(cls, host, port, domain, **options):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HANDSHAKE_TIMEOUT
+        async with asyncio.timeout_at(deadline):
+            reader, writer = await asyncio.open_connection(host, port, **options)
+            conn = cls(reader, writer, domain, host, port)
+            try:
+                yield conn
+                # Buffered writes and reads can finish without yielding to the timer.
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                # Waiting for TLS shutdown here would consume the reserve's time.
+                conn._abort()
+                raise
+            except BaseException:
+                await conn.close()
+                raise
 
     @classmethod
     async def connect_v2(cls, host: str, port: int, fingerprint: str,
@@ -95,20 +116,19 @@ class HelperConnection:
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=context, server_hostname=None),
-            timeout=HANDSHAKE_TIMEOUT,
-        )
-        conn = cls(reader, writer, domain, host, port)
-        try:
-            ssl_obj = writer.get_extra_info("ssl_object")
+        async with cls._handshake(host, port, domain, ssl=context, server_hostname=None) as conn:
+            ssl_obj = conn.writer.get_extra_info("ssl_object")
             certificate = ssl_obj.getpeercert(binary_form=True) if ssl_obj else None
             actual = hashlib.sha256(certificate or b"").hexdigest()
             if not certificate or not hmac.compare_digest(actual, expected):
                 raise ssl.SSLError("Helper certificate fingerprint mismatch")
-            await conn._write_frame(token.encode("utf-8"), HANDSHAKE_TIMEOUT)
-            await conn._write_frame(domain.encode("ascii"), HANDSHAKE_TIMEOUT)
-            response = await conn._read_frame(HANDSHAKE_TIMEOUT, auth_reply=True)
+            await conn._write_handshake_frame(token.encode("utf-8"))
+            await conn._write_handshake_frame(domain.encode("ascii"))
+            # All authorization replies are exactly two bytes. Reject other
+            # lengths before buffering an untrusted body.
+            if _HEADER.unpack(await conn.reader.readexactly(4))[0] != 2:
+                raise PermissionError("Invalid Helper authorization reply")
+            response = await conn.reader.readexactly(2)
             if response == b"BZ":
                 raise HelperBusy("Helper connection quota exhausted")
             if response == b"EX":
@@ -118,41 +138,28 @@ class HelperConnection:
             if response != b"OK":
                 raise PermissionError("Helper rejected authorization or route")
             return conn
-        except BaseException:
-            await conn.close()
-            raise
 
     @classmethod
     async def connect_legacy(cls, host: str, port: int,
                              domain: str) -> "HelperConnection":
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port), timeout=HANDSHAKE_TIMEOUT)
-        conn = cls(reader, writer, domain, host, port)
-        try:
-            await conn._write_frame(domain.encode("ascii"), HANDSHAKE_TIMEOUT)
-        except BaseException:
-            await conn.close()
-            raise
-        return conn
+        async with cls._handshake(host, port, domain) as conn:
+            await conn._write_handshake_frame(domain.encode("ascii"))
+            return conn
 
-    async def _write_frame(self, data: bytes, timeout: float) -> None:
+    async def _write_handshake_frame(self, data: bytes) -> None:
         if len(data) > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
         self.writer.write(_HEADER.pack(len(data)) + data)
-        await asyncio.wait_for(self.writer.drain(), timeout=timeout)
+        await self.writer.drain()
 
     async def _read_frame(self, timeout: float = FRAME_TIMEOUT, *,
-                          allow_idle: bool = False, auth_reply: bool = False) -> Optional[bytes]:
+                          allow_idle: bool = False) -> Optional[bytes]:
         if allow_idle:
             first = await self.reader.readexactly(1)
             header = first + await asyncio.wait_for(self.reader.readexactly(3), timeout=timeout)
         else:
             header = await asyncio.wait_for(self.reader.readexactly(4), timeout=timeout)
         size = _HEADER.unpack(header)[0]
-        # Both the original OK/NO and the more specific replies are two
-        # bytes. Reject other sizes before buffering an untrusted body.
-        if auth_reply and size != 2:
-            raise PermissionError("Invalid Helper authorization reply")
         if size > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
         if allow_idle:

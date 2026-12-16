@@ -13,6 +13,7 @@ from proxy import registry_protocol as protocol, tg_ws_proxy
 from proxy.config import ProxyConfig
 from proxy.helper_conn import (HelperBusy, HelperConnection, HelperLeaseExpired,
                                HelperRouteUnsupported)
+from proxy.helper_routes import HelperRoutes
 from tests.test_telegram_only import SECRET, client_init
 from utils import helper_registry as registry
 from utils.device_identity import DeviceIdentity
@@ -40,6 +41,91 @@ def peer(data):
 
 
 class HelperRecoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_helper_setup_does_not_restart_the_budget_after_each_step(self):
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        for legacy in (False, True):
+            elapsed = 0
+            reader, writer = peer(struct.pack(">I2s", 2, b"OK"))
+
+            async def dial(*args, **kwargs):
+                nonlocal elapsed
+                elapsed += 9
+                return reader, writer
+
+            async def drain():
+                nonlocal elapsed
+                elapsed += 7
+
+            writer.drain.side_effect = drain
+            with (self.subTest(legacy=legacy), patch.object(loop, "time", lambda: clock() + elapsed),
+                  patch("asyncio.open_connection", dial), patch("proxy.helper_conn.HANDSHAKE_TIMEOUT", 15)):
+                with self.assertRaises(asyncio.TimeoutError):
+                    if legacy:
+                        await HelperConnection.connect_legacy(HOST, 8443, DOMAIN)
+                    else:
+                        await HelperConnection.connect_v2(HOST, 8444, PIN, "test", DOMAIN)
+                writer.wait_closed.assert_not_awaited()
+                writer.transport.abort.assert_called_once()
+
+    async def test_cancel_during_authorization_does_not_wait_for_tls_shutdown(self):
+        _, writer = peer(b"")
+        waiting = asyncio.Event()
+
+        async def blocked(size):
+            waiting.set()
+            await asyncio.Future()
+
+        reader = Mock(readexactly=blocked)
+        with patch("asyncio.open_connection", return_value=(reader, writer)):
+            task = asyncio.create_task(HelperConnection.connect_v2(HOST, 8444, PIN, "test", DOMAIN))
+            await asyncio.wait_for(waiting.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        writer.wait_closed.assert_not_awaited()
+        writer.transport.abort.assert_called_once()
+
+    async def test_stalled_primary_tls_shutdown_cannot_use_up_the_backup_slot(self):
+        config = ProxyConfig(helper_mode="tls-pin", helper_auto=True, helper_host=HOST,
+                             helper_port=8444, helper_fingerprint=PIN, helper_token="test",
+                             helper_backup="192.0.2.11")
+        local = asyncio.StreamReader()
+        local.feed_data(client_init())
+        client = Mock(wait_closed=AsyncMock())
+        client.get_extra_info.return_value = None
+        _, primary = peer(b"")
+        primary.wait_closed.side_effect = asyncio.Event().wait
+        backup = Mock(send=AsyncMock(), close=AsyncMock())
+        with (patch.object(tg_ws_proxy, "proxy_config", config),
+              patch.object(tg_ws_proxy, "set_sock_opts"),
+              patch.object(tg_ws_proxy, "AUTO_HELPER_TIMEOUT", .6),
+              patch.object(tg_ws_proxy, "bridge_ws_reencrypt") as bridge,
+              patch.object(tg_ws_proxy.ws_pool, "get") as pool,
+              patch("asyncio.open_connection", return_value=(asyncio.StreamReader(), primary)),
+              patch.object(HelperConnection, "connect_registered", return_value=backup) as reserve):
+            routes = HelperRoutes(network=lambda dc: 1)
+            await asyncio.wait_for(tg_ws_proxy._handle_client(local, client, SECRET, helper_routes=routes), 2)
+        primary.wait_closed.assert_not_awaited()
+        primary.transport.abort.assert_called_once()
+        reserve.assert_awaited_once_with(config.helper_backup, DOMAIN)
+        backup.send.assert_awaited_once()
+        bridge.assert_awaited_once()
+        pool.assert_not_awaited()
+
+    async def test_timing_out_lease_discovery_signals_worker_without_dialing(self):
+        async def stalled_worker(*args, **kwargs):
+            await asyncio.Future()
+
+        with (patch("proxy.helper_conn.HANDSHAKE_TIMEOUT", .1),
+              patch("asyncio.to_thread", side_effect=stalled_worker) as worker,
+              patch.object(HelperConnection, "connect_v2") as dial):
+            async with asyncio.timeout(2):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await HelperConnection.connect_registered(HOST, DOMAIN)
+        self.assertTrue(worker.call_args.kwargs["cancel_event"].is_set())
+        dial.assert_not_awaited()
+
     async def test_pinned_replies_are_classified_without_echoing_server_data(self):
         for reply, error in ((b"BZ", HelperBusy), (b"EX", HelperLeaseExpired),
                              (b"RT", HelperRouteUnsupported), (b"NO", PermissionError),

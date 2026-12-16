@@ -5,6 +5,7 @@ import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -77,6 +78,10 @@ internal class SharedHostResolver(
                 if (remaining <= 0) throw SocketTimeoutException()
                 try {
                     return@operation lookup.task.get(minOf(remaining, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS)
+                } catch (failure: ExecutionException) {
+                    // Preserve DNS errors for the route planner and registry. A failed
+                    // host lookup is a network failure, not a bad registry response.
+                    throw (failure.cause as? Exception ?: failure)
                 } catch (_: java.util.concurrent.TimeoutException) {
                     if (System.nanoTime() >= deadline) throw SocketTimeoutException()
                 }

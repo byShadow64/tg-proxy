@@ -10,6 +10,26 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 class IdleAndRoutingTest {
+    @Test fun setupCannotSucceedBetweenItsDeadlineAndTheNextWatchdogTick() {
+        val now = AtomicLong()
+        SessionIo(nanoTime = now::get).use { io ->
+            val late = io.track(Socket())
+            assertThrows(java.net.SocketTimeoutException::class.java) {
+                io.operation("tls", 30, late) { now.addAndGet(TimeUnit.MILLISECONDS.toNanos(30)) }
+            }
+            assertTrue(late.isClosed)
+            assertEquals(EngineStage.TLS, io.failureStage)
+            assertFalse(io.closed)
+            assertFalse(io.timedOut)
+            assertTrue(deadlines(io).isEmpty())
+            io.clearSetupFailure()
+            val next = io.track(Socket())
+            io.operation("tls", 30, next) { now.addAndGet(TimeUnit.MILLISECONDS.toNanos(29)) }
+            assertFalse(next.isClosed)
+            assertNull(io.failureStage)
+        }
+    }
+
     @Test fun websocketCanIdleWithoutDeadlineButPartialFrameStillTimesOut() {
         for (partial in listOf(false, true)) {
             val ready = CountDownLatch(1); val release = CountDownLatch(1)
