@@ -845,7 +845,7 @@ def connection_config(cfg: dict) -> dict:
     if active is not None and proxy_running():
         return dict(cfg, host=active.host, port=active.port, secret=active.secret,
                     helper_enabled=active.helper_mode != "direct", helper_mode=active.helper_mode,
-                    helper_auto=active.helper_auto)
+                    helper_auto=getattr(active, "helper_auto", False))
     return cfg
 
 
