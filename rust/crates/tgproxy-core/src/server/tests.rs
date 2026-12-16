@@ -453,6 +453,68 @@ async fn rejects_wrong_secret_and_unsupported_dc_without_upstream() {
     .unwrap();
 }
 
+#[cfg(feature = "websocket")]
+#[tokio::test]
+async fn android_rejects_foreign_protocols_before_websocket_setup() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut config = ProxyConfig::telegram_direct("127.0.0.1:0".parse().unwrap(), SECRET)
+        .unwrap()
+        .with_android_websocket();
+    assert!(!config.routes.allows_direct_tcp());
+    let opens = Arc::new(AtomicUsize::default());
+    config.websocket.as_mut().unwrap().offline_opens = Some(Arc::clone(&opens));
+    let stats = ProxyStats::default();
+    let dialer = Dialer::default();
+    let mut invalid = Vec::new();
+    for prefix in [
+        b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n".as_slice(),
+        b"CONNECT example.org:443 HTTP/1.1\r\n\r\n",
+        b"\x05\x01\x00",
+        b"\x16\x03\x01\x02",
+        b"\x13BitTorrent protocol",
+    ] {
+        let mut frame = [0; INIT_LEN];
+        frame[..prefix.len()].copy_from_slice(prefix);
+        invalid.push(frame);
+    }
+    invalid.push(client_init(&[0xff; 16], 2).0);
+    for dc in [0, 6, -6, 204, -10_000, 10_004, i16::MIN, i16::MAX] {
+        invalid.push(client_init(&SECRET, dc).0);
+    }
+    for capacity in [INIT_LEN, 7] {
+        for frame in &invalid {
+            let (mut client, mut peer) = tokio::io::duplex(capacity);
+            let (init, sent) = tokio::join!(
+                read_client_init(&mut client, Instant::now() + HANDSHAKE_TIMEOUT),
+                peer.write_all(frame),
+            );
+            sent.unwrap();
+            relay_client(client, init.unwrap().unwrap(), &config, &dialer, &stats)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(opens.load(Relaxed), 0);
+    assert_eq!(
+        stats.snapshot().invalid_handshakes,
+        2 * invalid.len() as u64
+    );
+    assert_eq!(stats.snapshot().upstream_failures, 0);
+
+    // Both positive controls must reach the same interception point.
+    for dc in [2, -2] {
+        let (client, _peer) = tokio::io::duplex(INIT_LEN);
+        let init = client_init(&SECRET, dc).0;
+        relay_client(client, init, &config, &dialer, &stats)
+            .await
+            .unwrap();
+    }
+    assert_eq!(opens.load(Relaxed), 2);
+    assert_eq!(stats.snapshot().upstream_failures, 2);
+    assert_eq!(stats.snapshot().tcp_connections, 0);
+}
+
 #[tokio::test]
 async fn closes_unfinished_handshake_when_controller_is_dropped() {
     timeout(TEST_LIMIT, async {

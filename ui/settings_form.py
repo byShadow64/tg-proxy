@@ -88,6 +88,8 @@ class TrayConfigFormWidgets:
     helper_fingerprint_var: Optional[Any] = None
     helper_token_var: Optional[Any] = None
     helper_registry_var: Optional[Any] = None
+    helper_auto_var: Optional[Any] = None
+    helper_backup_var: Optional[Any] = None
     helper_mode_var: Optional[Any] = None
     helper_fields: Optional[Any] = None
     helper_busy_var: Optional[Any] = None
@@ -214,6 +216,7 @@ def install_tray_config_form(
         helper_host_var=helper.host, helper_port_var=helper.port,
         helper_fingerprint_var=helper.fingerprint, helper_token_var=helper.token,
         helper_registry_var=helper.registry,
+        helper_auto_var=helper.auto, helper_backup_var=helper.backup,
         helper_mode_var=helper.mode, helper_fields=helper.fields,
         helper_busy_var=helper.busy_var,
         select_page=navigate,
@@ -835,6 +838,8 @@ def validate_config_form(
             port=widgets.helper_port_var.get(), fingerprint=widgets.helper_fingerprint_var.get(),
             token=widgets.helper_token_var.get(),
             registry=bool(widgets.helper_registry_var.get()) if widgets.helper_registry_var is not None else False,
+            automatic=bool(widgets.helper_auto_var.get()) if widgets.helper_auto_var is not None else False,
+            backup=widgets.helper_backup_var.get() if widgets.helper_backup_var is not None else "",
         )
         if isinstance(helper_values, str):
             return helper_values

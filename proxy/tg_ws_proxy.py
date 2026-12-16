@@ -30,6 +30,7 @@ from .fake_tls import verify_client_hello, build_server_hello, FakeTlsStream, TL
 from .balancer import balancer
 from .pool import ws_pool, cf_worker_pool
 from .helper_conn import HelperConnection
+from .helper_routes import HelperRoutes
 from .cf_h2 import CfH2Pool
 from .network_debug import log_ws_flow
 from .event_loop import install_self_pipe_guard
@@ -42,6 +43,7 @@ LISTENER_CHECK_INTERVAL = 5.0
 LISTENER_RESTART_DELAY = 1.0
 CLIENT_INIT_TIMEOUT = 10.0
 RELAY_INIT_TIMEOUT = 10.0
+AUTO_HELPER_TIMEOUT = 8.0
 MAX_CLIENT_CONNECTIONS = 256
 MAX_CLIENT_CONNECTIONS_PER_IP = 64
 cf_h2_pool: Optional[CfH2Pool] = None
@@ -256,7 +258,22 @@ def _build_crypto_ctx(client_dec_prekey_iv, secret, relay_init):
     return CryptoCtx(clt_decryptor, clt_encryptor, tg_encryptor, tg_decryptor)
 
 
-async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
+async def _open_helper(mode, domain, backup):
+    if backup:
+        # The reserve is always registered separately. Never forward private
+        # credentials, or reuse another endpoint's port or certificate pin.
+        return await HelperConnection.connect_registered(proxy_config.helper_backup, domain)
+    if mode == "tls-pin":
+        if proxy_config.helper_registry:
+            return await HelperConnection.connect_registered(proxy_config.helper_host, domain)
+        return await HelperConnection.connect_v2(
+            proxy_config.helper_host, proxy_config.helper_port,
+            proxy_config.helper_fingerprint, proxy_config.helper_token, domain)
+    return await HelperConnection.connect_legacy(
+        proxy_config.helper_host, proxy_config.helper_port, domain)
+
+
+async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None, helper_routes=None):
     stats.connections_total += 1
     stats.connections_active += 1
     peer = writer.get_extra_info('peername')
@@ -315,35 +332,43 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
         media_tag = " media" if is_media else ""
         ws = None
         route = "WebSocket"
+        observation = None
         helper_mode = proxy_config.helper_mode
         if (helper_mode in ("tls-pin", "legacy") and proxy_config.helper_host
                 and not is_test_dc):
             from .utils import ws_domains
             route_domain = ws_domains(dc, is_media)[0]
-            try:
-                if helper_mode == "tls-pin" and proxy_config.helper_registry:
-                    ws = await HelperConnection.connect_registered(proxy_config.helper_host, route_domain)
-                elif helper_mode == "tls-pin":
-                    ws = await HelperConnection.connect_v2(
-                        proxy_config.helper_host, proxy_config.helper_port,
-                        proxy_config.helper_fingerprint, proxy_config.helper_token,
-                        route_domain,
-                    )
-                else:
-                    ws = await HelperConnection.connect_legacy(
-                        proxy_config.helper_host, proxy_config.helper_port,
-                        route_domain,
-                    )
+            candidates = [(False, None)]
+            automatic = helper_routes is not None and helper_mode == "tls-pin"
+            if automatic:
+                candidates, direct = helper_routes.select(dc, is_media, bool(proxy_config.helper_backup))
+                deadline = asyncio.get_running_loop().time() + AUTO_HELPER_TIMEOUT
+            for index, (backup, candidate) in enumerate(candidates):
+                try:
+                    if automatic:
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            break
+                        observation = helper_routes.observe(candidate, is_media)
+                        async with asyncio.timeout(remaining / (len(candidates) - index)):
+                            ws = await _open_helper(helper_mode, route_domain, backup)
+                    else:
+                        ws = await _open_helper(helper_mode, route_domain, False)
+                except Exception as exc:
+                    if observation is not None:
+                        observation.failed()
+                    log.warning("[%s] %s helper connection failed (%s)",
+                                label, "backup" if backup else helper_mode, type(exc).__name__)
+                    continue
                 stats.connections_helper = getattr(stats, "connections_helper", 0) + 1
                 route = "Helper"
-                log.info("[%s] DC%d%s -> helper %s:%d (%s)",
-                         label, dc, media_tag, proxy_config.helper_host,
-                         proxy_config.helper_port, helper_mode)
-            except Exception as exc:
-                # No secure-to-legacy downgrade is attempted. A failed v2
-                # helper simply lets the normal upstream routing path recover.
-                log.warning("[%s] helper %s connection failed (%s); using upstream route",
-                            label, helper_mode, type(exc).__name__)
+                log.info("[%s] DC%d%s -> helper (%s)",
+                         label, dc, media_tag, "backup" if backup else helper_mode)
+                break
+            if automatic and ws is None:
+                observation = helper_routes.observe(direct, is_media)
+            if observation is not None:
+                ctx.observation = observation
         if ws is None:
             ws = await ws_pool.get(dc, is_media, is_test_dc=is_test_dc)
         if ws is None:
@@ -354,13 +379,20 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
                 splitter_fb = MsgSplitter(proto_int)
             except Exception:
                 pass
-            ok = await do_fallback(
-                clt_reader, clt_writer, relay_init, label,
-                dc, is_test_dc, is_media, media_tag,
-                ctx, splitter=splitter_fb, h2_pool=cf_h2_pool, proto_tag=proto_tag)
+            try:
+                ok = await do_fallback(
+                    clt_reader, clt_writer, relay_init, label,
+                    dc, is_test_dc, is_media, media_tag,
+                    ctx, splitter=splitter_fb, h2_pool=cf_h2_pool, proto_tag=proto_tag)
+            except Exception:
+                if observation is not None:
+                    observation.failed()
+                raise
             if ok:
                 log.info("[%s] DC%d%s fallback closed", label, dc, media_tag)
             else:
+                if observation is not None:
+                    observation.failed()
                 log.warning("[%s] DC%d%s no fallback available", label, dc, media_tag)
             return
 
@@ -376,7 +408,12 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None):
         except Exception:
             pass
 
-        await send_relay_init(ws, relay_init, RELAY_INIT_TIMEOUT)
+        try:
+            await send_relay_init(ws, relay_init, RELAY_INIT_TIMEOUT)
+        except Exception:
+            if observation is not None:
+                observation.failed()
+            raise
 
         await bridge_ws_reencrypt(clt_reader, clt_writer, ws, label, ctx,
                                    dc=dc, is_media=is_media,
@@ -438,6 +475,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
             return await asyncio.to_thread(client_owner, peer, listener)
 
     client_allowed = check_client_owner if client_owner is not None else None
+    helper_routes = HelperRoutes() if proxy_config.helper_auto and proxy_config.helper_mode == "tls-pin" else None
 
     def client_cb(r, w):
         peer = w.get_extra_info('peername')
@@ -448,7 +486,8 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
             w.close()
             return
         connections_per_ip[ip] = connections_per_ip.get(ip, 0) + 1
-        task = asyncio.create_task(_handle_client(r, w, secret_bytes, client_allowed=client_allowed))
+        task = asyncio.create_task(_handle_client(
+            r, w, secret_bytes, client_allowed=client_allowed, helper_routes=helper_routes))
         _client_tasks.add(task)
 
         def release_client(done):

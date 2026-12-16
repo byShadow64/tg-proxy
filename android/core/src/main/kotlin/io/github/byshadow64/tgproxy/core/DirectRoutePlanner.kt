@@ -2,7 +2,9 @@ package io.github.byshadow64.tgproxy.core
 
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.FutureTask
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -57,11 +59,12 @@ internal class DirectRoutePlanner(
         lateinit var task: FutureTask<Attempt>
     }
 
-    fun connect(handshake: ClientHandshake, io: SessionIo): RoutedTransport = io.operation("route-setup", setupTimeoutMillis.toInt()) {
+    fun connect(handshake: ClientHandshake, io: SessionIo, budgetMillis: Long = setupTimeoutMillis): RoutedTransport =
+        io.operation("route-setup", minOf(budgetMillis, setupTimeoutMillis).toInt()) {
         val (generation, routes) = synchronized(this) { networkGeneration to plan(handshake).take(4) }
         val completed = ArrayBlockingQueue<FutureTask<Attempt>>(4)
         val attempts = mutableListOf<Attempt>()
-        val deadline = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(setupTimeoutMillis)
+        val deadline = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(minOf(budgetMillis, setupTimeoutMillis))
         var next = 0; var running = 0; var nextLaunch = 0L
         var selected: Attempt? = null
         var setupTimedOut = false
@@ -84,21 +87,28 @@ internal class DirectRoutePlanner(
                     val attempt = Attempt(routes[next++], io.child())
                     attempt.task = object : FutureTask<Attempt>(Callable {
                         try {
-                            // Another session may have received HTTP 429 while this
-                            // candidate was queued. Skips must not extend the pause.
-                            if (attempt.route.strategy == DirectStrategy.RELAY_WSS && synchronized(this@DirectRoutePlanner) {
-                                    (relayLimitedUntil[attempt.route.host] ?: Long.MIN_VALUE) > now()
-                                }) throw java.net.ConnectException()
-                            attempt.started = true
+                            // Another session can cool this route or its relay host while
+                            // we wait. A skipped or expired queue entry must not extend the pause.
+                            synchronized(this@DirectRoutePlanner) {
+                                if (io.closed || attempt.io.closed) throw java.io.EOFException()
+                                if (deadline - setupNowNanos() <= 0) throw java.net.SocketTimeoutException()
+                                if (coolingDown(attempt.route, now())) throw java.net.ConnectException()
+                                attempt.started = true
+                            }
                             val connected = connectRoute(attempt.route, attempt.io)
                             attempt.transport.set(connected)
                             if (io.closed || attempt.io.closed) { connected.close(); throw java.io.EOFException() }
                             attempt
-                        } catch (failure: Exception) { attempt.io.close(); throw failure }
+                        } catch (failure: Exception) {
+                            // A full or retired local DNS queue says nothing about the remote endpoint.
+                            if (failure is RejectedExecutionException || failure is CancellationException) attempt.started = false
+                            attempt.io.close()
+                            throw failure
+                        }
                     }) { override fun done() { completed.offer(this) } }
                     attempts += attempt
                     try { executor.execute(attempt.task); running++ }
-                    catch (failure: java.util.concurrent.RejectedExecutionException) { attempt.io.close(); last = failure }
+                    catch (failure: RejectedExecutionException) { attempt.io.close(); last = failure }
                     nextLaunch = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(hedgeMillis)
                 }
                 if (running == 0 && next == routes.size) throw last
@@ -150,6 +160,10 @@ internal class DirectRoutePlanner(
         if (rateLimited && route.strategy == DirectStrategy.RELAY_WSS) relayLimitedUntil[route.host] = retryAt
         if (preferred[route.dc to route.media] == route) preferred.remove(route.dc to route.media)
     }
+    private fun coolingDown(route: DirectRoute, current: Long) =
+        (failedUntil[route] ?: Long.MIN_VALUE) > current ||
+            (route.strategy == DirectStrategy.RELAY_WSS && (relayLimitedUntil[route.host] ?: Long.MIN_VALUE) > current)
+
     @Synchronized fun plan(handshake: ClientHandshake): List<DirectRoute> {
         // Repeat admission at this boundary: no caller may construct arbitrary DC hostnames.
         val domain = TelegramRelayPolicy.officialDomain(handshake.dc, handshake.media)
@@ -175,9 +189,7 @@ internal class DirectRoutePlanner(
         failedUntil.entries.removeIf { it.value <= current }
         relayLimitedUntil.entries.removeIf { it.value <= current }
         // An empty healthy set is a failure, not permission to bypass every endpoint's cooldown.
-        return candidates.distinct().filter {
-            it !in failedUntil && (it.strategy != DirectStrategy.RELAY_WSS || it.host !in relayLimitedUntil)
-        }.take(4)
+        return candidates.distinct().filterNot { coolingDown(it, current) }.take(4)
     }
 
     override fun close() { executor.shutdownNow() }

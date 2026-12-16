@@ -22,6 +22,38 @@ import javax.net.ssl.SSLSocketFactory
 class TlsAddressFallbackTest {
     private fun address(last: Int) = InetAddress.getByAddress(byteArrayOf(127, 0, 0, last.toByte()))
 
+    @Test fun dualStackKeepsBothFamiliesInsideTheEightAddressLimitAndOneDeadline() {
+        val v4 = (1..10).map(::address)
+        val firstV6 = InetAddress.getByName("2001:db8::1")
+        val secondV6 = InetAddress.getByName("2001:db8::2")
+        val answer = v4 + v4 + listOf(firstV6, firstV6, secondV6)
+        assertEquals(listOf(v4[0], firstV6, v4[1], secondV6) + v4.subList(2, 6), BoundedDns.preferIpv4(answer))
+        assertEquals(listOf(firstV6, secondV6), BoundedDns.preferIpv4(listOf(firstV6, firstV6, secondV6)))
+
+        var now = 0L
+        val attempts = mutableListOf<Pair<InetAddress, Int>>()
+        val sockets = mutableListOf<Socket>()
+        SessionIo(nanoTime = { now }).use { io ->
+            val connected = connectResolvedAddresses(answer, 443, io, TimeUnit.SECONDS.toNanos(2), nowNanos = { now }) {
+                object : Socket() {
+                    override fun connect(endpoint: SocketAddress, timeout: Int) {
+                        val address = (endpoint as InetSocketAddress).address
+                        attempts += address to timeout
+                        if (address != firstV6) {
+                            now += TimeUnit.MILLISECONDS.toNanos(timeout.toLong())
+                            throw SocketTimeoutException()
+                        }
+                    }
+                }.also { sockets += it }
+            }
+            assertEquals(listOf(v4.first() to 1_500, firstV6 to 500), attempts)
+            assertTrue(sockets.first().isClosed)
+            assertSame(sockets.last(), connected)
+            assertFalse(connected.isClosed)
+        }
+        assertTrue(sockets.all { it.isClosed })
+    }
+
     @Test fun watchdogAbortedAddressCannotWinByReturningNormallyBeforeTheSharedDeadline() {
         var now = 0L
         val sockets = mutableListOf<Socket>()

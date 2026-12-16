@@ -22,6 +22,7 @@ class HelperRegistryClientTest {
         override fun sign(message: ByteArray): ByteArray { proofs++; return Signature.getInstance("SHA256withECDSA").run { initSign(key.private); update(message); sign() } }
     }
     private inner class Registry : RegistryTransport {
+        val targets = mutableSetOf(ip)
         val signer = pair(); val identity = Identity(); var now = 1_900_000_000L
         val device = MessageDigest.getInstance("SHA-256").digest(identity.publicKeySpki())
         val helper = ByteArray(16) { 17 }; val pin = ByteArray(32) { 34 }
@@ -57,8 +58,8 @@ class HelperRegistryClientTest {
                 assertEquals("register", purpose); assertEquals("", target)
                 RegistryJson.canonical(mapOf("v" to 1L, "device_id" to RegistryCrypto.hex(device), "access" to "registered-device-public"))
             } else {
-                assertEquals("/v1/lease", path); assertEquals("lease", purpose); assertEquals(ip, target)
-                RegistryJson.canonical(response())
+                assertEquals("/v1/lease", path); assertEquals("lease", purpose); assertTrue(target in targets)
+                RegistryJson.canonical(response(mapOf("ip" to target)))
             }
         }
     }
@@ -90,6 +91,25 @@ class HelperRegistryClientTest {
         assertNotEquals(first.token, refreshed.token); assertEquals(3, registry.identity.proofs)
         assertEquals(1, registry.paths.count { it == "/v1/register" }); assertEquals(2, registry.paths.count { it == "/v1/lease" })
         for (body in registry.requests) assertFalse(String(body).contains(first.token))
+    }
+
+    @Test fun primaryAndBackupLeasesAreBoundToTheirOwnIpAndCacheIsBounded() {
+        val registry = Registry()
+        val backup = "192.0.2.11"
+        val replacement = "192.0.2.12"
+        registry.targets.addAll(listOf(backup, replacement))
+        val client = registry.client()
+        val first = client.lease(ip)
+        val second = client.lease(backup)
+        assertEquals(backup, second.ip)
+        assertNotEquals(first.token, second.token)
+        assertSame(first, client.lease(ip))
+        assertSame(second, client.lease(backup))
+        assertEquals(1, registry.paths.count { it == "/v1/register" })
+        assertEquals(2, registry.paths.count { it == "/v1/lease" })
+        client.lease(replacement)
+        assertSame(second, client.lease(backup))
+        assertNotSame(first, client.lease(ip))
     }
 
     @Test fun legacyRejectionRenewsOnlyAnAgingLeaseAndConcurrentSessionsShareIt() {
@@ -161,6 +181,87 @@ class HelperRegistryClientTest {
             }.code)
             assertEquals(expected, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
             assertEquals(requests, server.paths.size)
+        }
+    }
+
+    @Test fun deniedDeviceRetiresEvenAnotherTargetsLeaseAndCannotResurrectItAfterCooldown() {
+        val server = Registry()
+        var nanos = 0L
+        var denied = false
+        var requests = 0
+        val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+            requests++
+            if (denied) throw RegistryHttpException(403, "denied", 120)
+            server.post(path, body, cancel)
+        }, server.signer.public.encoded, server.identity, { nanos }) { server.now }
+        val first = client.lease(ip)
+        denied = true
+        assertEquals(RegistryFailureCode.DEVICE_DENIED, assertThrows(RegistryException::class.java) {
+            client.lease("192.0.2.11", forceRefresh = true)
+        }.code)
+        denied = false
+        val before = requests
+        client.networkChanged()
+        nanos = TimeUnit.SECONDS.toNanos(119)
+        for (force in listOf(false, true)) {
+            assertEquals(RegistryFailureCode.DEVICE_DENIED, assertThrows(RegistryException::class.java) {
+                client.lease(ip, forceRefresh = force)
+            }.code)
+        }
+        assertEquals(before, requests)
+        nanos = TimeUnit.SECONDS.toNanos(120)
+        assertNotEquals(first.token, client.lease(ip).token)
+        assertEquals(before + 2, requests)
+        assertEquals(1, server.paths.count { it == "/v1/register" })
+    }
+
+    @Test fun missingHelperRetiresOnlyItsOwnLeaseAndAllowsExplicitRefreshAfterSsh() {
+        val server = Registry()
+        var missing = false
+        val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+            if (missing) throw RegistryHttpException(404, "not_found")
+            server.post(path, body, cancel)
+        }, server.signer.public.encoded, server.identity, { 0L }) { server.now }
+        val first = client.lease(ip)
+        missing = true
+        for (target in listOf("192.0.2.11", ip)) {
+            assertEquals(RegistryFailureCode.UNKNOWN_HELPER, assertThrows(RegistryException::class.java) {
+                client.lease(target, forceRefresh = true)
+            }.code)
+            if (target != ip) assertSame(first, client.lease(ip))
+        }
+        missing = false
+        assertEquals(RegistryFailureCode.UNKNOWN_HELPER, assertThrows(RegistryException::class.java) {
+            client.lease(ip)
+        }.code)
+        val replacement = client.lease(ip, forceRefresh = true)
+        assertNotEquals(first.token, replacement.token)
+        assertSame(replacement, client.lease(ip))
+        assertEquals(2, server.paths.count { it == "/v1/lease" })
+    }
+
+    @Test fun retryAfterBlocksForcedRefreshAcrossNetworksWithoutExtendingThePause() {
+        for ((status, expected) in listOf(429 to RegistryFailureCode.RATE_LIMITED, 503 to RegistryFailureCode.REJECTED)) {
+            val server = Registry()
+            var requests = 0
+            var nanos = 0L
+            val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+                if (++requests == 1) throw RegistryHttpException(status, retryAfterSeconds = 120)
+                server.post(path, body, cancel)
+            }, server.signer.public.encoded, server.identity, { nanos }) { server.now }
+            assertEquals(expected, assertThrows(RegistryException::class.java) { client.lease(ip) }.code)
+            client.networkChanged()
+            server.now += 3_600
+            nanos = TimeUnit.SECONDS.toNanos(120) - 1
+            for (target in listOf(ip, "192.0.2.11")) {
+                assertEquals(expected, assertThrows(RegistryException::class.java) {
+                    client.lease(target, forceRefresh = true)
+                }.code)
+            }
+            assertEquals(1, requests)
+            nanos++
+            assertEquals(ip, client.lease(ip, forceRefresh = true).ip)
+            assertEquals(5, requests)
         }
     }
 

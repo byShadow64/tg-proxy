@@ -49,9 +49,10 @@ internal class HelperTransport private constructor(private val socket: Socket, p
 
         /** One setup budget and at most one retry, before the engine publishes or writes the relay. */
         fun open(configured: HelperSettings, provider: HelperConnectionProvider?, domain: String, io: SessionIo,
-                 onBusyRetry: () -> Unit = {}): HelperTransport =
-            io.operation("helper-setup", SETUP_TIMEOUT_MS) {
-                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SETUP_TIMEOUT_MS.toLong())
+                 budgetMillis: Int = SETUP_TIMEOUT_MS, onBusyRetry: () -> Unit = {}): HelperTransport =
+            io.operation("helper-setup", minOf(budgetMillis, SETUP_TIMEOUT_MS)) {
+                TelegramRelayPolicy.requireHelperDomain(domain)
+                val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(minOf(budgetMillis, SETUP_TIMEOUT_MS).toLong())
                 val owner = Thread.currentThread()
                 val cancelled = { io.closed || owner.isInterrupted }
                 fun checkReady() {
@@ -70,7 +71,7 @@ internal class HelperTransport private constructor(private val socket: Socket, p
                     return connected
                 }
 
-                val first = if (provider == null) configured else io.operation("helper-lease", SETUP_TIMEOUT_MS) {
+                val first = if (provider == null) configured else io.operation("helper-lease", minOf(budgetMillis, SETUP_TIMEOUT_MS)) {
                     provider.settings(cancelled)
                 }
                 try {
@@ -93,7 +94,7 @@ internal class HelperTransport private constructor(private val socket: Socket, p
                             first
                         }
                         EventCode.HELPER_LEASE_EXPIRED, EventCode.HELPER_REJECTED -> {
-                            val replacement = io.operation("helper-lease", SETUP_TIMEOUT_MS) {
+                            val replacement = io.operation("helper-lease", minOf(budgetMillis, SETUP_TIMEOUT_MS)) {
                                 provider.refreshRejected(first, failure.code == EventCode.HELPER_LEASE_EXPIRED, cancelled)
                             }
                             replacement?.takeIf { it.token != first.token } ?: throw failure

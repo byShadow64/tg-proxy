@@ -7,6 +7,7 @@
   <string name="update_intro">Обновления проверяются один раз при запуске.</string>
   <string name="update_checking">Проверка обновлений…</string>
   <string name="update_current">Установлена актуальная версия.</string>
+  <string name="update_wait_for_stable">У вас установлена Dev-версия. Переход на стабильный канал станет доступен с выходом более новой сборки.</string>
   <string name="update_available">Доступна версия %1$s</string>
   <string name="update_downloading">Загрузка: %1$d%%</string>
   <string name="update_verifying">Проверка файла и подписи…</string>

@@ -359,6 +359,48 @@ mod tests {
     }
 
     #[test]
+    fn android_chat_and_media_routes_stay_in_the_telegram_catalog() {
+        let mut routes = DirectRoutes::telegram();
+        routes.enable_android();
+        assert!(!routes.allows_direct_tcp());
+        for test in [false, true] {
+            for id in [1, 2, 3, 4, 5, 203] {
+                for media in [false, true] {
+                    let dc = DataCenter { id, test, media };
+                    if test && id > 3 {
+                        assert!(routes.endpoint(dc).is_none());
+                        continue;
+                    }
+                    let official_id = if id == 203 { 2 } else { id };
+                    let suffix = if media { "-1" } else { "" };
+                    let official = format!("kws{official_id}{suffix}.web.telegram.org");
+                    let groups = routes.websocket_groups(dc, 0);
+                    assert_eq!(groups.len(), 1);
+                    let group = &groups[0];
+                    assert!(group.iter().any(|d| d.kind == WebSocketKind::Direct));
+                    for target in group {
+                        assert_eq!(target.path, if test { "/apiws_test" } else { "/apiws" });
+                        match target.kind {
+                            WebSocketKind::Direct => {
+                                assert_eq!(target.domain, official);
+                                assert!(matches!(target.address, None | Some(WEB_ENDPOINT)));
+                            }
+                            WebSocketKind::Relay => {
+                                assert!(!test);
+                                assert!(target.address.is_none());
+                                assert!(ANDROID_RELAY_DOMAINS.iter().any(|suffix| {
+                                    target.domain == format!("kws{id}.{suffix}")
+                                }));
+                            }
+                            WebSocketKind::Worker => panic!("unexpected Android worker"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn android_dc_two_and_four_include_official_dns_before_fronted_ipv4() {
         let mut config = DirectRoutes::telegram();
         config.enable_android();

@@ -194,6 +194,8 @@ pub(crate) struct WebSocketRoute {
     resolver: Resolver,
     state: Mutex<RouteState>,
     rotation: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) offline_opens: Option<Arc<AtomicUsize>>,
 }
 
 impl WebSocketRoute {
@@ -250,6 +252,8 @@ impl WebSocketRoute {
             resolver: Resolver::new(),
             state: Mutex::default(),
             rotation: AtomicUsize::default(),
+            #[cfg(test)]
+            offline_opens: None,
         }
     }
 
@@ -262,6 +266,12 @@ impl WebSocketRoute {
         destinations: &[Destination],
         relay_init: &[u8; INIT_LEN],
     ) -> io::Result<Option<OpenWebSocket>> {
+        // Admission tests must never resolve or contact an actual destination.
+        #[cfg(test)]
+        if let Some(opens) = &self.offline_opens {
+            opens.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
         let started_at = Instant::now();
         let deadline = started_at + SETUP_TIMEOUT;
         let generation = self.generation();
@@ -471,10 +481,14 @@ impl WebSocketRoute {
         {
             return None;
         }
-        connecting.store(true, Ordering::Relaxed);
-        let result = self.connect(target, mode.streaming(), media_slots).await;
-        connecting.store(false, Ordering::Relaxed);
-        Some((target, result))
+        let result = self
+            .connect(target, mode.streaming(), media_slots, &connecting)
+            .await;
+        // A rejected DNS submission never left the local queue. Like a
+        // skipped dial it should advance the race without cooling the route.
+        connecting
+            .swap(false, Ordering::Relaxed)
+            .then_some((target, result))
     }
 
     async fn connect(
@@ -482,8 +496,11 @@ impl WebSocketRoute {
         destination: &Destination,
         streaming: bool,
         media_slots: Option<&Semaphore>,
+        connecting: &AtomicBool,
     ) -> io::Result<Socket> {
-        let peer = self.connect_address(destination, media_slots).await?;
+        let peer = self
+            .connect_address(destination, media_slots, connecting)
+            .await?;
         peer.set_nodelay(true)?;
         if destination.kind == WebSocketKind::Direct {
             // Some Telegram API endpoints close the socket on a client Ping.
@@ -554,8 +571,10 @@ impl WebSocketRoute {
         &self,
         destination: &Destination,
         media_slots: Option<&Semaphore>,
+        connecting: &AtomicBool,
     ) -> io::Result<TcpStream> {
         if let Some(address) = destination.address {
+            connecting.store(true, Ordering::Relaxed);
             return TcpStream::connect(address).await;
         }
         connect_dns(
@@ -563,6 +582,7 @@ impl WebSocketRoute {
             &destination.domain,
             &self.dial_slots,
             media_slots,
+            Some(connecting),
         )
         .await
     }
@@ -573,9 +593,10 @@ pub(crate) async fn connect_dns(
     domain: &str,
     spare_slots: &Semaphore,
     media_slots: Option<&Semaphore>,
+    connecting: Option<&AtomicBool>,
 ) -> io::Result<TcpStream> {
     let addresses = resolver
-        .resolve(domain, |name| {
+        .resolve_for_attempt(domain, connecting, |name| {
             let source = (name, 443).to_socket_addrs()?;
             Ok(preferred_addresses(source))
         })
@@ -1690,6 +1711,40 @@ mod tests {
                 "[2606:4700::1]:443".parse().unwrap()
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_dns_saturation_never_cools_down_a_route() {
+        let routes = [Destination::dns(
+            "relay.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        )];
+        for queue_full in [false, true] {
+            let mut dialer = WebSocketRoute::telegram();
+            dialer.resolver = Resolver::saturated(queue_full);
+            let mode = WebSocketMode::Android(DataCenter {
+                id: 2,
+                test: false,
+                media: true,
+            });
+            let before = Instant::now();
+            let winner = dialer
+                .race(mode, &routes, before + SETUP_TIMEOUT, dialer.generation())
+                .await;
+            assert!(winner.is_none());
+            assert_eq!(
+                before.elapsed(),
+                if queue_full {
+                    Duration::ZERO
+                } else {
+                    SETUP_TIMEOUT
+                }
+            );
+            assert_eq!(dialer.candidates(mode, &routes), vec![&routes[0]]);
+            assert_eq!(dialer.dial_slots.available_permits(), MAX_DIALS);
+            assert_eq!(dialer.media_slots.available_permits(), MAX_DIALS - 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]

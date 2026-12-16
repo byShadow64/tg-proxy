@@ -9,7 +9,7 @@ from ui.ctk_controls import create_config_section, create_entry, create_label
 from ui.i18n import t
 from ui.helper_pairing import HelperPairing
 from ui.ssh_setup import SSHSetup
-from utils.helper_config import helper_is_enabled
+from utils.helper_config import backup_helper_ip, helper_is_enabled
 from utils.secure_storage import protect_token
 
 
@@ -42,6 +42,26 @@ class HelperForm:
             size=11, wraplength=360, justify="left",
         ).pack(fill="x", pady=(7, 0))
         self.fields = ctk.CTkFrame(self.section, fg_color="transparent")
+        self.auto = ctk.BooleanVar(master=parent, value=config.get("helper_auto") is True)
+        self.backup = ctk.StringVar(master=parent, value=config.get("helper_backup", ""))
+        self.routing = ctk.CTkFrame(self.fields, fg_color="transparent")
+        self.auto_switch = ctk.CTkSwitch(
+            self.routing, text=t("helper.auto"), variable=self.auto,
+            font=(theme.ui_font_family, 13), text_color=theme.text_primary,
+            fg_color=(theme.glass_edge[0], theme.field_border[1]),
+            progress_color=("#3FCAA9", theme.accent[1]),
+            button_color=(theme.text_primary[0], theme.text_secondary[1]),
+            button_hover_color=(theme.accent_hover[0], theme.text_primary[1]),
+            switch_width=42, switch_height=24, height=30,
+        )
+        self.auto_switch.pack(anchor="w")
+        create_label(ctk, self.routing, theme, t("helper.auto_hint"), size=11,
+                     wraplength=360, justify="left").pack(fill="x", pady=(5, 0))
+        self.reserve = ctk.CTkFrame(self.routing, fg_color="transparent")
+        create_label(ctk, self.reserve, theme, t("helper.backup"), size=11,
+                     wraplength=360, justify="left").pack(fill="x", pady=(0, 4))
+        self.backup_entry = create_entry(ctk, self.reserve, theme, var=self.backup, height=36)
+        self.backup_entry.pack(fill="x")
         self.advanced = ctk.CTkFrame(self.fields, fg_color="transparent")
         self._advanced_expanded = False
         mode_label = create_label(ctk, self.advanced, theme, t("helper.mode"), size=11)
@@ -101,6 +121,7 @@ class HelperForm:
         self.advanced_button.pack(fill="x")
         self._enabled_trace = self.enabled.trace_add("write", self._sync_visibility)
         self._mode_trace = self.mode.trace_add("write", self._sync_mode)
+        self._auto_trace = self.auto.trace_add("write", self._sync_mode)
         Misc.bind(self.section, "<Destroy>", self._destroy, add="+")
         self._sync_mode()
         self._sync_visibility()
@@ -168,6 +189,16 @@ class HelperForm:
             elif selected == "legacy" and self.port.get() == "8444":
                 self.port.set("8443")
         self._last_mode = selected
+        if selected == "tls-pin":
+            self.routing.pack(fill="x", pady=(0, 16), after=self.pairing.frame)
+        else:
+            self.routing.pack_forget()
+        if self.auto.get():
+            self.reserve.pack(fill="x", pady=(10, 0))
+        else:
+            self.reserve.pack_forget()
+        for control in (self.auto_switch, self.backup_entry):
+            control.configure(state="disabled" if self.busy_var.get() else "normal")
         self.mode_menu.set(t(f"helper.mode.{selected}"))
         for entry in self.tls_entries:
             entry.configure(state="normal" if selected == "tls-pin" and not self.busy_var.get() else "disabled")
@@ -177,14 +208,16 @@ class HelperForm:
 
     def _destroy(self, event):
         if event.widget is self.section:
-            for variable, trace in ((self.enabled, self._enabled_trace), (self.mode, self._mode_trace)):
+            for variable, trace in ((self.enabled, self._enabled_trace), (self.mode, self._mode_trace),
+                                    (self.auto, self._auto_trace)):
                 try:
                     variable.trace_remove("write", trace)
                 except TclError:
                     pass
 
 
-def validate_helper_values(current, *, enabled, mode, host, port, fingerprint, token, registry=False):
+def validate_helper_values(current, *, enabled, mode, host, port, fingerprint, token, registry=False,
+                           automatic=False, backup=""):
     if not enabled:
         return {"helper_enabled": False}
     mode = mode if mode in ("tls-pin", "legacy") else "tls-pin"
@@ -198,6 +231,13 @@ def validate_helper_values(current, *, enabled, mode, host, port, fingerprint, t
     if not 1 <= port <= 65535:
         return t("validation.bad_port")
     values = {"helper_enabled": True, "helper_mode": mode, "helper_host": host, "helper_port": port}
+    if automatic or current.get("helper_auto") is True:
+        values["helper_auto"] = mode == "tls-pin" and automatic is True
+        if values["helper_auto"]:
+            try:
+                values["helper_backup"] = backup_helper_ip(backup, host)
+            except ValueError:
+                return t("helper.bad_backup")
     managed = registry is True and mode == "tls-pin" and not token.strip()
     if managed or current.get("helper_registry") is True:
         values["helper_registry"] = managed

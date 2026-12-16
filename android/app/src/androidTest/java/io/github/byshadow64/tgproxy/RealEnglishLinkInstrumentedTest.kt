@@ -38,20 +38,19 @@ class RealEnglishLinkInstrumentedTest {
         val queue = java.util.ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        var found = false
         val safeLabels = linkedSetOf<String>()
-        val allowed = setOf("TG Proxy", "Helper by IP", "Connect by link", "Connect", "Cancel", "9.9.9.9")
+        val allowed = setOf("TG Proxy", "Helper link", "Connect by link", "Connect", "Cancel", "9.9.9.9")
         while (queue.isNotEmpty() && visited++ < 1024) {
             val node = queue.removeFirst()
             val text = node.text?.toString().orEmpty()
             if (text in allowed) safeLabels.add(text)
-            if (owner == instrumentation.targetContext.packageName && text.contains("Helper by IP")) found = true
             repeat(node.childCount.coerceAtMost(64)) { index -> node.getChild(index)?.let(queue::addLast) }
             node.recycle()
         }
         while (queue.isNotEmpty()) queue.removeFirst().recycle()
         safeWindowDiagnostic = "owner=$owner; labels=${safeLabels.joinToString()}; visited=$visited"
-        return found
+        return owner == instrumentation.targetContext.packageName &&
+            "Helper link" in safeLabels && "9.9.9.9" in safeLabels
     }
 
     @Test fun actualEnglishHelperIntentOnlyPreviewsWithoutApplyingSettings() {

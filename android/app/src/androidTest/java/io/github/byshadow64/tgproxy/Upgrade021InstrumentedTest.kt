@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy
 import android.content.Context
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -11,15 +12,46 @@ import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.security.KeyStore
 import java.security.MessageDigest
+import javax.crypto.SecretKey
 
-/** Verify a signed in-place upgrade retains ciphertext, settings and the installation key. */
+/** Verify signed in-place upgrades preserve the profile and key. Only the opt-in TGP3 case rewrites ciphertext. */
 @RunWith(AndroidJUnit4::class)
 class Upgrade021InstrumentedTest {
-    private data class Baseline(val id: String, val code: Long, val name: String, val nextName: String, val sha256: String)
+    private data class Baseline(val id: String, val code: Long, val name: String, val nextName: String,
+                                val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable110Phase") -> Baseline(
+            "stable110", 42L, "1.0.0", "1.1.0",
+            "2cc644392e5c3333cde00b9c58bc717c828a87310fad7c21d91704ffbc41651f", nextCode = 47,
+        )
+        args.containsKey("devToStable110Phase") -> Baseline(
+            "devToStable110", 46L, "0.1.43-dev", "1.1.0",
+            "4707a36c639cc2cbebdc560ff0da8b512ba4ed3285b787f7ff9c090bd7527ae3", nextCode = 47,
+        )
+        args.containsKey("upgrade043Phase") -> Baseline(
+            "upgrade043", 45L, "0.1.42-dev", "0.1.43-dev",
+            "70bd88245a259d1f0481b69a2c787c788db54a2bd97854b98e4d59c5969ee757",
+        )
+        args.containsKey("upgrade042Phase") -> Baseline(
+            "upgrade042", 44L, "0.1.41-dev", "0.1.42-dev",
+            "cd84ab47c107c8e8403e691bd5f98e597a0fda6d84944ce9f45923fb3cd4506e", nextCode = 45,
+        )
+        args.containsKey("upgrade041Phase") || args.containsKey("upgrade041LegacyPhase") -> Baseline(
+            if (args.containsKey("upgrade041LegacyPhase")) "upgrade041Legacy" else "upgrade041",
+            43L, "0.1.40-dev", "0.1.41-dev",
+            "664df708e2d84b49c051db98a043db84058078a03a0f08ce717f3fd69394131a", nextCode = 44,
+        )
+        args.containsKey("upgrade040Phase") -> Baseline(
+            "upgrade040", 41L, "0.1.39-dev", "0.1.40-dev",
+            "0718516bcadbf62b391e10d6f6e78533bb4dd480c91d2d3dc504ce151939393e", nextCode = 43,
+        )
         args.containsKey("upgradeStablePhase") -> Baseline(
             "upgradeStable", 41L, "0.1.39-dev", "1.0.0",
             requireNotNull(args.getString("expectedDevApkSha256")).also { require(it.matches(Regex("[0-9a-f]{64}"))) },
@@ -78,6 +110,10 @@ class Upgrade021InstrumentedTest {
         )
     }
     private val testId get() = release.id
+    private val legacy041 get() = testId == "upgrade041Legacy"
+    private val upgrade041 get() = testId == "upgrade041" || legacy041
+    private val stable110 get() = testId == "stable110" || testId == "devToStable110"
+    private val checkSavedHelper get() = testId == "upgrade042" || testId == "upgrade043" || stable110
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -93,9 +129,73 @@ class Upgrade021InstrumentedTest {
         }
         return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
     }
+    private fun ciphertext(context: Context) =
+        context.getSharedPreferences("tgproxy.private.settings", 0).getString("encrypted_v1", null)!!
+
+    // Both APKs expose the codec API. The AppSettings constructor differs between releases.
+    private fun fixture041(secret: String, localPort: Int, legacy: Boolean) = ByteArrayOutputStream().also { bytes ->
+        DataOutputStream(bytes).use { out ->
+            out.writeInt(if (legacy) 0x54475033 else 0x54475032)
+            out.writeInt(localPort); out.writeUTF(secret)
+            out.writeBoolean(false); out.writeUTF("192.0.2.10"); out.writeInt(8444)
+            out.writeUTF("ab".repeat(32)); out.writeUTF(""); out.writeBoolean(true)
+            if (legacy) { out.writeUTF("10.0.2.2"); out.writeInt(3128) }
+        }
+    }.toByteArray()
+
+    // Inspect the persisted bytes with the emulator's non-exportable key. Re-encoding a
+    // decoded object alone would also pass if the old ciphertext had never been migrated.
+    private fun assertStored041(context: Context, expected: ByteArray, magic: Int) {
+        val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val key = keys.getKey("tgproxy.android.settings.v1", null) as SecretKey
+        val plain = SettingsEncryption.decrypt(Base64.decode(ciphertext(context), Base64.NO_WRAP), key)
+        try {
+            assertEquals("UPGRADE_STORED_MAGIC", magic, ByteBuffer.wrap(plain).int)
+            assertTrue("UPGRADE_STORED_PAYLOAD", expected.contentEquals(plain))
+        } finally { plain.fill(0) }
+    }
+
+    private fun awaitStoppedProfile() {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+        while (!AppRuntime.state.value.hasSavedSettings && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
+        assertTrue("UPGRADE_PROFILE_NOT_READY", AppRuntime.state.value.hasSavedSettings)
+        assertTrue("UPGRADE_LISTENER_UNEXPECTED", AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPED)
+    }
+
+    private fun prepareHelperProfile(context: Context, legacy: Boolean): String {
+        val store = SecureSettingsStore(context)
+        val original = checkNotNull(store.load())
+        val port = if (original.port == 2443) 3443 else 2443
+        val old = fixture041(original.secretHex, port, legacy)
+        val expected = fixture041(original.secretHex, port, legacy = false)
+        try {
+            store.save(SettingsCodec.decode(old))
+            assertStored041(context, old, if (legacy) 0x54475033 else 0x54475032)
+            val saved = checkNotNull(store.load())
+            assertTrue("UPGRADE_PREPARED_PROFILE", saved.secretHex == original.secretHex && saved.port == port &&
+                saved.helperRegistryManaged && !saved.helperEnabled && saved.helperToken.isEmpty())
+            return hash(expected)
+        } finally { old.fill(0); expected.fill(0) }
+    }
+
+    private fun verifySavedHelper(context: Context, settings: AppSettings) {
+        val state = AppRuntime.state.value
+        assertTrue("UPGRADE_SAVED_HELPER_MISSING", state.hasSavedSettings && state.settings == settings.ui() &&
+            settings.helperRegistryManaged && !settings.helperEnabled && settings.helperToken.isEmpty() &&
+            settings.helperHost == "192.0.2.10" && settings.helperPort == 8444 && settings.helperFingerprint == "ab".repeat(32))
+        // Check the prospective mode switch in memory only. Do not start a listener or request a lease.
+        val enabled = state.settings.copy(helperEnabled = true)
+        val candidate = state.savedHelperStart(settings)
+        assertTrue("UPGRADE_SAVED_HELPER_UNUSABLE", candidate != null && candidate.ui() == enabled &&
+            candidate.secretHex == settings.secretHex && candidate.port == settings.port)
+        val expected = fixture041(settings.secretHex, settings.port, legacy = false)
+        try { assertStored041(context, expected, 0x54475032) } finally { expected.fill(0) }
+        assertTrue("UPGRADE_UNEXPECTED_START", AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPED)
+    }
+
     private fun snapshot(context: Context): JSONObject {
         val settings = SecureSettingsStore(context).load()!!
-        val ciphertext = context.getSharedPreferences("tgproxy.private.settings", 0).getString("encrypted_v1", null)!!
+        val ciphertext = ciphertext(context)
         val encoded = SettingsCodec.encode(settings)
         return try {
             JSONObject().put("versionCode", version(context))
@@ -125,10 +225,12 @@ class Upgrade021InstrumentedTest {
         File(context.filesDir, "$testId-update-policy.json").writeText(policy.toString())
         assertTrue(updates.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
         ActivityScenario.launch(MainActivity::class.java).use {
-            Thread.sleep(500)
+            if (upgrade041 || checkSavedHelper) awaitStoppedProfile() else Thread.sleep(500)
             assertNotNull("UPGRADE_PROFILE_REQUIRED", SecureSettingsStore(context).load())
+            val expectedTgp2 = if (legacy041 || checkSavedHelper) prepareHelperProfile(context, legacy041) else null
             val baseline = snapshot(context).put("originalApkSha256", release.sha256)
                 .put("devFloor", updates.getLong("highest_code", 0))
+            if (expectedTgp2 != null) baseline.put("expectedTgp2Sha256", expectedTgp2)
             File(context.filesDir, "$testId-baseline.json").writeText(baseline.toString())
             emit("$testId-baseline", baseline)
         }
@@ -137,7 +239,7 @@ class Upgrade021InstrumentedTest {
         assumeTrue(phase == "verify")
         assumeTrue("Owned emulator only", Build.HARDWARE in setOf("ranchu", "goldfish"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("UPGRADE_REQUIRES_NEXT_VERSION_CODE", release.code + 1, version(context))
+        assertEquals("UPGRADE_REQUIRES_NEXT_VERSION_CODE", release.nextCode, version(context))
         assertEquals(release.nextName, context.packageManager.getPackageInfo(context.packageName, 0).versionName)
         val finalHash = InstrumentationRegistry.getArguments().getString("expectedFinalApkSha256")!!
         assertTrue("UPGRADE_EXACT_FINAL_HASH_REQUIRED", finalHash.matches(Regex("[0-9a-f]{64}")))
@@ -147,20 +249,44 @@ class Upgrade021InstrumentedTest {
         assertEquals("UPGRADE_REQUIRES_ORIGINAL_BASELINE", release.sha256, baseline.getString("originalApkSha256"))
         assertFalse("UPGRADE_AUTO_CHECK_MUST_STAY_DISABLED_DURING_TESTS", context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE).getBoolean("automatic", true))
         ActivityScenario.launch(MainActivity::class.java).use {
-            if (testId == "upgradeStable" || testId == "upgrade039") {
+            if (upgrade041 || checkSavedHelper) awaitStoppedProfile()
+            if (upgrade041 || checkSavedHelper || testId in setOf("upgradeStable", "upgrade039", "upgrade040")) {
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
                 assertTrue(UpdateManager.isInitializedReady)
-                assertEquals(testId == "upgradeStable", UpdateManager.state.value.stableChannel)
+                assertEquals(testId == "upgradeStable" || stable110, UpdateManager.state.value.stableChannel)
                 val updates = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
-                assertEquals(testId == "upgradeStable", updates.getBoolean("stable_channel", false))
+                assertEquals(testId == "upgradeStable" || stable110, updates.getBoolean("stable_channel", false))
                 assertEquals(baseline.optLong("devFloor", 0), updates.getLong("highest_code", 0))
             }
+            val afterLaunch = if (legacy041) hash(ciphertext(context).toByteArray()) else null
             val now = snapshot(context)
-            for (field in listOf("ciphertextSha256", "settingsSha256", "secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
+            for (field in listOf("secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
                 assertEquals("UPGRADE_CHANGED_$field", baseline.get(field), now.get(field))
             val settings = SecureSettingsStore(context).load()!!
             if (settings.helperRegistryManaged) assertTrue("UPGRADE_BEARER_PERSISTED", settings.helperToken.isEmpty())
+            if (legacy041) {
+                assertNotEquals("UPGRADE_LEGACY_NOT_REWRITTEN", baseline.getString("ciphertextSha256"), afterLaunch)
+                assertEquals("UPGRADE_REPEATED_REWRITE", afterLaunch, now.getString("ciphertextSha256"))
+                assertEquals("UPGRADE_CANONICAL_TGP2", baseline.getString("expectedTgp2Sha256"), now.getString("settingsSha256"))
+                assertTrue("UPGRADE_CHANGED_HELPER", settings.helperRegistryManaged && !settings.helperEnabled &&
+                    settings.helperHost == "192.0.2.10" && settings.helperPort == 8444 &&
+                    settings.helperFingerprint == "ab".repeat(32) && settings.helperToken.isEmpty())
+                val expected = fixture041(settings.secretHex, baseline.getInt("localPort"), legacy = false)
+                try { assertStored041(context, expected, 0x54475032) } finally { expected.fill(0) }
+                val again = snapshot(context)
+                for (field in listOf("ciphertextSha256", "settingsSha256", "secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
+                    assertEquals("UPGRADE_REREAD_$field", now.get(field), again.get(field))
+                now.put("legacyTgp3MigratedToTgp2", true)
+            } else {
+                for (field in listOf("ciphertextSha256", "settingsSha256"))
+                    assertEquals("UPGRADE_CHANGED_$field", baseline.get(field), now.get(field))
+                if (checkSavedHelper) {
+                    assertEquals("UPGRADE_CANONICAL_TGP2", baseline.getString("expectedTgp2Sha256"), now.getString("settingsSha256"))
+                    verifySavedHelper(context, settings)
+                    now.put("disabledRegisteredHelperPreserved", true).put("savedHelperStartReady", true)
+                }
+            }
             now.put("preserved", true).put("originalPreviousRelease", true).put("privateFixture", false)
             emit("$testId-verified", now)
         }

@@ -22,7 +22,7 @@ from proxy.utils import SensitiveDataFormatter
 from proxy.config import RESOURCE_LIMITS, resource_value
 from proxy.tg_ws_proxy import _run
 from utils.default_config import default_tray_config
-from utils.helper_config import effective_helper_mode, helper_is_enabled
+from utils.helper_config import backup_helper_ip, effective_helper_mode, helper_is_enabled
 from utils.diagnostics import diagnose_listen_error
 from utils.logging_setup import (
     LOG_HANDLER_ROLE, apply_logging_verbosity, build_log_handler, log_size_limit,
@@ -636,6 +636,14 @@ def apply_proxy_config(cfg: dict) -> bool:
     pc.disable_secure = cfg.get("no_secure", DEFAULT_CONFIG["no_secure"])
     pc.helper_mode = effective_helper_mode(cfg)
     pc.helper_host = str(cfg.get("helper_host", "")).strip()
+    pc.helper_auto = (pc.helper_mode == "tls-pin" and bool(pc.helper_host)
+                      and cfg.get("helper_auto") is True)
+    pc.helper_backup = ""
+    if pc.helper_auto:
+        try:
+            pc.helper_backup = backup_helper_ip(cfg.get("helper_backup", ""), pc.helper_host)
+        except ValueError:
+            log.warning("Invalid backup Helper address ignored")
     try:
         helper_port = int(cfg.get("helper_port", 8444) or 8444)
     except (TypeError, ValueError):
@@ -836,7 +844,8 @@ def connection_config(cfg: dict) -> dict:
     _, active = _proxy_diagnostics_state
     if active is not None and proxy_running():
         return dict(cfg, host=active.host, port=active.port, secret=active.secret,
-                    helper_enabled=active.helper_mode != "direct", helper_mode=active.helper_mode)
+                    helper_enabled=active.helper_mode != "direct", helper_mode=active.helper_mode,
+                    helper_auto=active.helper_auto)
     return cfg
 
 

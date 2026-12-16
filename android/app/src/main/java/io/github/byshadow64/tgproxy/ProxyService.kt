@@ -24,6 +24,7 @@ class ProxyService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val operations = Mutex()
     private val generation = AtomicInteger()
+    private val networkEpoch = AtomicInteger()
     private val engine = AtomicReference<ProxyEngineController?>(null)
     private var ticker: Job? = null
     @Volatile private var replySampler = ReplySampler(elapsedMillis = SystemClock::elapsedRealtime)
@@ -42,6 +43,7 @@ class ProxyService : Service() {
     private val pendingNetworkChange = AtomicReference<PendingNetworkChange?>(null)
     private val networkChanges = Channel<Unit>(Channel.CONFLATED)
     private val networkMonitor by lazy { ServiceNetworkMonitor(this) { change ->
+        if (change == NetworkChange.RECONNECT_SESSIONS) networkEpoch.incrementAndGet()
         engine.get()?.let { target ->
             val next = PendingNetworkChange(generation.get(), target, change)
             // A later DNS/validation update must not hide a pending disconnect for this run.
@@ -91,6 +93,17 @@ class ProxyService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         val action = intent?.action
+        if (action == ACTION_HELPER_RUNNING) {
+            // Only a completed start may opt back into Android's null-intent restoration.
+            if (restartRequested) return START_STICKY
+            if (generation.get() == 0) stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        if (action == ACTION_CHECK_HELPER) {
+            if (restartRequested) checkSavedHelper(intent.getLongExtra(EXTRA_HELPER_OFFER, -1))
+            else if (generation.get() == 0) stopSelfResult(startId)
+            return if (restartRequested) START_STICKY else START_NOT_STICKY
+        }
         val afterUpdate = action == ACTION_RESTORE_AFTER_UPDATE
         val restoring = intent == null || afterUpdate
         val notificationReconnect = action == ACTION_RECONNECT && intent.hasExtra(EXTRA_NOTIFICATION_SESSION)
@@ -114,6 +127,22 @@ class ProxyService : Service() {
                 restartRequested = false
                 AppRuntime.failure(null); stopSelf(startId); return START_NOT_STICKY
             }
+        }
+        if (action == ACTION_START_HELPER) {
+            if (restartRequested || engine.get() != null) return START_STICKY
+            val attempt = AppRuntime.beginHelperStart(intent.getLongExtra(EXTRA_HELPER_OFFER, -1))
+            if (attempt != null) {
+                startWithSavedHelper(generation.incrementAndGet(), attempt)
+            } else if (!AppRuntime.state.value.checkingHelper &&
+                AppRuntime.state.value.status != ProxyStatus.STOPPING) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(startId)
+            }
+            // Never restore a previous session after a process death during the probe.
+            return START_NOT_STICKY
+        }
+        if (AppRuntime.state.value.checkingHelper && !restartRequested && action != ACTION_STOP) {
+            return START_NOT_STICKY
         }
         // Stop may have been delivered after the UI queued Apply, even if a
         // different listener with the same port and secret is already running.
@@ -152,6 +181,92 @@ class ProxyService : Service() {
             } }
             return START_NOT_STICKY
         }
+        launchEngine(run, restoring, afterUpdate, reconnectSettings, notificationReconnect)
+        return START_STICKY
+    }
+
+    private fun startWithSavedHelper(run: Int, attempt: HelperAttempt) {
+        val epoch = networkEpoch.get()
+        scope.launch {
+            val job = coroutineContext.job
+            val cancelled = {
+                !job.isActive || generation.get() != run || networkEpoch.get() != epoch ||
+                    !AppRuntime.checking(attempt)
+            }
+            val failure = try {
+                operations.withLock {
+                    if (cancelled()) return@withLock
+                    resumeSettings.clear()
+                }
+                SavedHelperProbe.verifyTelegram(checkNotNull(AppRuntime.helperConnectionProvider(attempt.enabled)),
+                    checkNotNull(attempt.enabled.engine().helper), cancelled)
+                null
+            } catch (e: Exception) { e }
+            withContext(Dispatchers.Main.immediate) {
+                if (generation.get() != run) return@withContext
+                if (failure == null && !cancelled()) {
+                    launchEngine(generation.incrementAndGet(), false, false, null, false, attempt, epoch)
+                } else {
+                    if (AppRuntime.checking(attempt)) {
+                        if (networkEpoch.get() != epoch) {
+                            AppRuntime.helperNetworkChanged()
+                            AppRuntime.cancelSavedHelper()
+                            AppRuntime.showMessage(R.string.service_helper_network_changed)
+                        } else if (failure != null) AppRuntime.helperCheckFailed(attempt, failure)
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelfResult(latestStartId)
+                }
+            }
+        }
+    }
+
+    private fun checkSavedHelper(offer: Long) {
+        val run = generation.get()
+        val target = engine.get() ?: return
+        val replies = replySampler
+        val epoch = networkEpoch.get()
+        val attempt = AppRuntime.beginHelperCheck(offer) ?: return
+        // Keep the live listener and its network monitor free to recover while probing.
+        scope.launch {
+            val job = coroutineContext.job
+            val cancelled = {
+                !job.isActive || generation.get() != run || engine.get() !== target ||
+                    networkEpoch.get() != epoch || replies !== replySampler || !AppRuntime.checking(attempt)
+            }
+            try {
+                SavedHelperProbe.verifyTelegram(checkNotNull(AppRuntime.helperConnectionProvider(attempt.enabled)),
+                    checkNotNull(attempt.enabled.engine().helper), cancelled)
+                operations.withLock {
+                    if (cancelled()) return@withLock
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!restartRequested || cancelled()) return@withContext
+                        // Only sample the live controller, never a pending Stop or a network handoff.
+                        val stats = target.snapshot()
+                        if (stats.state != EngineState.RUNNING || cancelled() ||
+                            pendingNetworkChange.get()?.change == NetworkChange.RECONNECT_SESSIONS) {
+                            AppRuntime.cancelSavedHelper()
+                            return@withContext
+                        }
+                        val latest = replies.sample(stats)
+                        if (latest.lastReplyAgeSeconds != null) {
+                            AppRuntime.metrics(stats, latest)
+                            return@withContext
+                        }
+                        clearReconnectAction()
+                        launchEngine(generation.incrementAndGet(), false, false, null, false, attempt, epoch)
+                    }
+                }
+            } catch (failure: Exception) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (!cancelled()) AppRuntime.helperCheckFailed(attempt, failure)
+                }
+            }
+        }
+    }
+
+    private fun launchEngine(run: Int, restoring: Boolean, afterUpdate: Boolean, reconnectSettings: AppSettings?,
+                             notificationReconnect: Boolean, attempt: HelperAttempt? = null, checkedEpoch: Int? = null) {
         restartRequested = true
         AppRuntime.setStatus(ProxyStatus.STARTING)
         if (notificationReconnect) updateNotification(R.string.ui_status_starting)
@@ -166,11 +281,11 @@ class ProxyService : Service() {
                 // Reconnect reuses the exact applied profile. Keep the existing
                 // recovery record throughout, including if this process is killed.
                 val replacingProfile = !restoring && reconnectSettings == null
-                if (replacingProfile) resumeSettings.clear()
+                if (replacingProfile && attempt == null) resumeSettings.clear()
                 val settings = when {
                     afterUpdate && !ProxyUpdateResume.consume(applicationContext) -> null
                     restoring -> resumeSettings.load()
-                    else -> reconnectSettings ?: savedSettings
+                    else -> attempt?.enabled ?: reconnectSettings ?: savedSettings
                 }
                 if (run != generation.get()) return@withLock
                 if (settings == null) {
@@ -199,12 +314,22 @@ class ProxyService : Service() {
                 engine.set(next)
                 next.start()
                 // Keep the applied profile. Saving new settings without restart must not change this listener.
-                if (replacingProfile && run == generation.get()) runCatching { resumeSettings.save(settings) }
+                if (replacingProfile && run == generation.get()) {
+                    if (attempt != null) AppRuntime.saveCheckedHelper(attempt, resumeSettings) {
+                        run == generation.get() && checkedEpoch == networkEpoch.get()
+                    }
+                    else runCatching { resumeSettings.save(settings) }
+                }
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
                         replySampler = ReplySampler(elapsedMillis = SystemClock::elapsedRealtime)
                         AppRuntime.running(settings)
                         updateNotification(R.string.service_notification)
+                        if (attempt != null && attempt.session == null) {
+                            // Already in the foreground. This command never starts a listener.
+                            runCatching { startService(Intent(this@ProxyService, ProxyService::class.java)
+                                .setAction(ACTION_HELPER_RUNNING)) }
+                        }
                         true
                     }
                 }
@@ -233,16 +358,28 @@ class ProxyService : Service() {
                 } }
             } catch (e: Exception) {
                 stopEngine()
+                if (attempt?.session != null) {
+                    // A failed bind or settings write gets one recovery attempt, never a loop.
+                    withContext(Dispatchers.Main.immediate) {
+                        if (run == generation.get() && restartRequested) {
+                            AppRuntime.showMessage(R.string.service_helper_check_failed)
+                            launchEngine(generation.incrementAndGet(), false, false, attempt.original, false)
+                        }
+                    }
+                    return@withLock
+                }
                 runCatching { resumeSettings.clear() }
                 runCatching { ProxyUpdateResume.cancel(applicationContext) }
                 withContext(Dispatchers.Main.immediate) { if (run == generation.get()) {
                     restartRequested = false
-                    AppRuntime.failure((e as? EngineException)?.code)
+                    if (attempt != null && checkedEpoch != networkEpoch.get()) {
+                        AppRuntime.stopped()
+                        AppRuntime.showMessage(R.string.service_helper_network_changed)
+                    } else AppRuntime.failure((e as? EngineException)?.code)
                     stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(latestStartId)
                 } }
             }
         } }
-        return START_STICKY
     }
     private fun onEngineStopped(run: Int, stopped: ProxyEngineController) {
         scope.launch { operations.withLock {
@@ -339,7 +476,10 @@ class ProxyService : Service() {
     }
     companion object {
         internal fun createEngine(settings: AppSettings, listener: (EngineEvent) -> Unit): ProxyEngineController {
-            val config = settings.engine()
+            val backup = settings.backup?.takeIf { settings.automaticHelper }?.let {
+                AppRuntime.registeredProvider(it.host)
+            }
+            val config = settings.engine(backup, AppRuntime::networkClass)
             // Helper configurations keep the existing pin, credential and lease implementation.
             if (!settings.helperEnabled && BuildConfig.RUST_PROXY && RustProxyEngine.isAvailable()) {
                 return RustProxyEngine(config, listener)
@@ -349,6 +489,10 @@ class ProxyService : Service() {
         }
 
         const val ACTION_START = "io.github.byshadow64.tgproxy.START"
+        internal const val ACTION_START_HELPER = "io.github.byshadow64.tgproxy.START_HELPER"
+        private const val ACTION_HELPER_RUNNING = "io.github.byshadow64.tgproxy.HELPER_RUNNING"
+        internal const val ACTION_CHECK_HELPER = "io.github.byshadow64.tgproxy.CHECK_HELPER"
+        internal const val EXTRA_HELPER_OFFER = "io.github.byshadow64.tgproxy.HELPER_OFFER"
         const val ACTION_RESTART = "io.github.byshadow64.tgproxy.RESTART"
         internal const val EXTRA_RESTART_SESSION = "io.github.byshadow64.tgproxy.RESTART_SESSION"
         const val ACTION_RECONNECT = "io.github.byshadow64.tgproxy.RECONNECT"

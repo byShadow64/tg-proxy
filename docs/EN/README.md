@@ -60,6 +60,8 @@ You can leave the app in the background. Expand the TG Proxy notification to rec
 
 If Telegram keeps disconnecting on a particular network, you can add a route through your own VPS. Install Helper on the server or enter the IP address of an existing Helper. To connect by IP, the server owner must allow access for registered clients.
 
+With a TLS Helper configured, you can enable automatic routing for new connections and enter the IP address of a backup Helper. This mode allows direct connections to Telegram and evaluates chat and media routes separately.
+
 [Helper guide (RU)](../RU/Helper.md) · [SSH setup (RU)](../SSH_SETUP.md)
 
 ## Troubleshooting

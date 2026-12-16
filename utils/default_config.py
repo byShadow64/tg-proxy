@@ -32,6 +32,8 @@ _TRAY_DEFAULTS_COMMON: Dict[str, Any] = {
     # Optional TG WS Helper. New installs use pinned TLS; old helper configs
     # are migrated to the explicitly insecure, temporary legacy mode.
     "helper_enabled": False,
+    "helper_auto": False,
+    "helper_backup": "",
     "helper_mode": "direct",
     "helper_host": "",
     "helper_port": 8444,

@@ -3,7 +3,8 @@
     <string name="enrollment_title">Connecting Helper</string>
     <string name="enrollment_background">Continues in the background. Tap Cancel to cancel.</string>
     <string name="event_handshake_length"> · The client closed the connection before sending the full header.</string>
-    <string name="event_handshake_secret"> · The key may be outdated or the proxy type may be wrong. If Telegram cannot connect, tap “Open in Telegram” on the Overview tab.</string>
+    <string name="event_handshake_secret">The key or format did not match. If Telegram cannot connect, tap “Open in Telegram” on the Overview tab.</string>
+    <string name="event_handshake_active">One local connection was rejected because its MTProto header was not recognized. Other connections recently received replies.</string>
     <string name="event_handshake_zero_dc"> · The client did not specify a DC. Check the proxy entry in Telegram.</string>
     <string name="event_handshake_reserved_dc"> · Unsupported client DC. Check the proxy entry in Telegram.</string>
 </resources>

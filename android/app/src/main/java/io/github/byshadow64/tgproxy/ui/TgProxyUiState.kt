@@ -11,6 +11,8 @@ class ProxySettingsUi(
     val helperCertificateSha256: String = "",
     val helperToken: String = "",
     val helperRegistryManaged: Boolean = false,
+    val automaticHelper: Boolean = false,
+    val backupHelperHost: String = "",
 ) {
     fun copy(
         localPort: String = this.localPort,
@@ -20,14 +22,19 @@ class ProxySettingsUi(
         helperCertificateSha256: String = this.helperCertificateSha256,
         helperToken: String = this.helperToken,
         helperRegistryManaged: Boolean = this.helperRegistryManaged,
-    ) = ProxySettingsUi(localPort, helperEnabled, helperHost, helperPort, helperCertificateSha256, helperToken, helperRegistryManaged)
+        automaticHelper: Boolean = this.automaticHelper && helperEnabled,
+        backupHelperHost: String = this.backupHelperHost,
+    ) = ProxySettingsUi(localPort, helperEnabled, helperHost, helperPort, helperCertificateSha256,
+        helperToken, helperRegistryManaged, automaticHelper, backupHelperHost)
 
     override fun toString() = "ProxySettingsUi(<private>)"
 
     override fun equals(other: Any?): Boolean = other is ProxySettingsUi &&
         localPort == other.localPort && helperEnabled == other.helperEnabled &&
         helperHost == other.helperHost && helperPort == other.helperPort &&
-        helperCertificateSha256 == other.helperCertificateSha256 && helperToken == other.helperToken && helperRegistryManaged == other.helperRegistryManaged
+        helperCertificateSha256 == other.helperCertificateSha256 && helperToken == other.helperToken &&
+        helperRegistryManaged == other.helperRegistryManaged && automaticHelper == other.automaticHelper &&
+        backupHelperHost == other.backupHelperHost
 
     override fun hashCode(): Int {
         var result = localPort.hashCode()
@@ -36,7 +43,9 @@ class ProxySettingsUi(
         result = 31 * result + helperPort.hashCode()
         result = 31 * result + helperCertificateSha256.hashCode()
         result = 31 * result + helperToken.hashCode()
-        return 31 * result + helperRegistryManaged.hashCode()
+        result = 31 * result + helperRegistryManaged.hashCode()
+        result = 31 * result + automaticHelper.hashCode()
+        return 31 * result + backupHelperHost.hashCode()
     }
 }
 
@@ -85,6 +94,7 @@ data class JournalEntry(
 data class UiFeedback(val id: Long, val message: String)
 
 object SettingsFields {
+    const val BACKUP_HOST = "backupHelperHost"
     const val LOCAL_PORT = "localPort"
     const val HELPER_HOST = "helperHost"
     const val HELPER_PORT = "helperPort"
@@ -109,6 +119,7 @@ data class TgProxyUiState(
     val connection: io.github.byshadow64.tgproxy.ConnectionAvailability = io.github.byshadow64.tgproxy.ConnectionAvailability.UNKNOWN,
     val hasSavedSettings: Boolean = false,
     val helperRecoveryId: Long? = null,
+    val checkingHelper: Boolean = false,
     val isSaving: Boolean = false,
     val pairingStatus: PairingStatus = PairingStatus.IDLE,
     val pairingMessage: String? = null,
@@ -129,8 +140,10 @@ data class TgProxyActions(
     val onCancelUpdate: () -> Unit = {},
     val onUpdateOptions: (Boolean, Boolean) -> Unit = { _, _ -> },
     val onStart: () -> Unit = {},
+    val onStartSavedHelper: () -> Unit = {},
     val onReconnect: () -> Unit = {},
     val onUseSavedHelper: (Long) -> Unit = {},
+    val onCancelSavedHelper: () -> Unit = {},
     val onStop: () -> Unit = {},
     val onOpenTelegram: () -> Unit = {},
     val onCopyTelegramLink: () -> Unit = {},

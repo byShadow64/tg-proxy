@@ -1,0 +1,5 @@
+<resources>
+    <string name="tile_name" translatable="false">TG Proxy</string>
+    <string name="tile_open">Открыть приложение</string>
+    <string name="tile_busy">Настройка прокси</string>
+</resources>

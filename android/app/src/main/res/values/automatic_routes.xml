@@ -1,0 +1,8 @@
+<resources>
+    <string name="routes_auto_label">Автовыбор маршрута</string>
+    <string name="routes_auto_description">Разрешить прямое подключение и Helper. Прокси выберет маршрут отдельно для чатов и медиа. Если выключить, соединения пойдут только через Helper.</string>
+    <string name="routes_backup_label">IP резервного Helper</string>
+    <string name="routes_backup_hint">Необязательно. Укажите другой зарегистрированный сервер. Чтобы удалить его, очистите поле и сохраните настройки.</string>
+    <string name="routes_backup_invalid">Укажите IP другого зарегистрированного Helper.</string>
+    <string name="routes_backup_failed">Не удалось проверить резервный Helper. Настройки не изменены.</string>
+</resources>

@@ -30,6 +30,36 @@ class SavedHelperRecoveryTest {
         assertNotNull(AppRuntime.helperConnectionProvider(next))
     }
 
+    @Test fun stoppedShortcutNeedsTheExactDisabledRegisteredProfile() {
+        val saved = profile()
+        val stopped = state(saved).copy(status = ProxyStatus.STOPPED, runningPort = null)
+        val enabled = checkNotNull(stopped.savedHelperStart(saved))
+        assertEquals(saved.ui().copy(helperEnabled = true), enabled.ui())
+        assertEquals(saved.secretHex, enabled.secretHex)
+        assertNull(stopped.savedHelperStart(null))
+        assertNull(stopped.savedHelperStart(profile(host = "192.0.2.11")))
+        assertNull(stopped.copy(isSaving = true).savedHelperStart(saved))
+        assertNull(stopped.copy(checkingHelper = true).savedHelperStart(saved))
+        assertNull(stopped.copy(hasSavedSettings = false).savedHelperStart(saved))
+        assertNull(state(saved).savedHelperStart(saved))
+        for (invalid in listOf(profile(managed = false), profile(enabled = true), profile(host = ""))) {
+            assertNull(stopped.copy(settings = invalid.ui()).savedHelperStart(invalid))
+        }
+    }
+
+    @Test fun stoppedAttemptDoesNotSurviveCancelOrAnotherStart() {
+        val saved = profile()
+        val attempt = HelperAttempt(71, null, saved, profile(enabled = true))
+        val probing = state(saved).copy(status = ProxyStatus.STOPPED, runningPort = null,
+            checkingHelper = true, helperRecoveryId = 71L)
+        assertTrue(attempt.current(probing, null, saved))
+        assertFalse(attempt.current(probing.copy(checkingHelper = false), null, saved))
+        assertFalse(attempt.current(probing.copy(helperRecoveryId = 72L), null, saved))
+        assertFalse(attempt.current(probing.copy(status = ProxyStatus.STARTING), null, saved))
+        assertFalse(attempt.current(probing, "replacement", saved))
+        assertFalse(attempt.current(probing, null, profile()))
+    }
+
     @Test fun noRecoveryForManualMissingEnabledOrMismatchedProfiles() {
         for (saved in listOf(profile(managed = false), profile(enabled = true), profile(host = ""))) {
             assertNull(state(saved).savedHelperRecovery(saved, saved))
@@ -42,6 +72,50 @@ class SavedHelperRecoveryTest {
         assertNull(state(saved).copy(status = ProxyStatus.STOPPED).savedHelperRecovery(saved, saved))
         val idle = state(saved).copy(metrics = UiMetrics(quality = ConnectionQuality(lastReplyAgeSeconds = 36_000)))
         assertNull(idle.savedHelperRecovery(saved, saved))
+    }
+
+    @Test fun onlyTheSameUnansweredListenerCanApplyTheProbedProfile() {
+        val saved = profile()
+        val attempt = HelperAttempt(12, "first", saved, profile(enabled = true))
+        val probing = state(saved).copy(checkingHelper = true, helperRecoveryId = 12L)
+        assertTrue(attempt.current(probing, "first", saved))
+        assertFalse(attempt.current(probing, "second", saved))
+        assertFalse(attempt.current(probing, "first", profile()))
+        assertFalse(attempt.current(probing.copy(helperRecoveryId = 13L), "first", saved))
+        assertFalse(attempt.current(probing.copy(checkingHelper = false), "first", saved))
+        assertFalse(attempt.current(probing.copy(status = ProxyStatus.STOPPING), "first", saved))
+        assertFalse(attempt.current(probing.copy(isSaving = true), "first", saved))
+        val answered = probing.copy(metrics = UiMetrics(quality = ConnectionQuality(lastReplyAgeSeconds = 0)))
+        assertFalse(attempt.current(answered, "first", saved))
+    }
+
+    @Test fun failedCommitAtEitherStoreRestoresBothProfiles() {
+        val initial = profile()
+        val attempt = HelperAttempt(1, "session", initial, profile(enabled = true))
+        for (failAt in listOf(1, 2)) {
+            var resume = initial
+            var user = initial
+            var writes = 0
+            fun record() { if (++writes == failAt) throw StoreException() }
+            assertThrows(StoreException::class.java) {
+                attempt.persist({ resume = it; record() }, { user = it; record() }, { fail("Live profile cleared") })
+            }
+            assertSame(initial, resume)
+            assertSame(initial, user)
+        }
+    }
+
+    @Test fun coldStartRollbackNeverCreatesAnUnrequestedResumeProfile() {
+        val saved = profile()
+        val enabled = profile(enabled = true)
+        val attempt = HelperAttempt(72, null, saved, enabled)
+        var resume: AppSettings? = null
+        var user = saved
+        assertThrows(StoreException::class.java) {
+            attempt.persist({ resume = it }, { user = it; if (it === enabled) throw StoreException() }, { resume = null })
+        }
+        assertNull(resume)
+        assertSame(saved, user)
     }
 
     @Test fun noRecoveryForAnIsolatedRouteCandidateOrMalformedLocalTraffic() {

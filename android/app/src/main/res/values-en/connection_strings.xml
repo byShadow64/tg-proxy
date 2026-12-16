@@ -12,7 +12,12 @@
     <string name="connection_check_link">Unrecognized connection. If Telegram cannot connect, tap “Open in Telegram” on the Overview tab.</string>
     <string name="connection_helper_retry">Helper is busy. Retrying the connection.</string>
     <string name="connection_use_saved_helper">Connect saved Helper</string>
-    <string name="connection_helper_recovery_body">No reply on the direct route yet. You can enable Helper and restart the proxy. Your Telegram link will stay the same.</string>
+    <string name="connection_start_saved_helper">Start via Helper</string>
+    <string name="connection_start_helper_body">The proxy will start only after Telegram replies through your saved Helper.</string>
+    <string name="connection_helper_recovery_body">No direct reply yet. The proxy will switch to Helper only after Telegram replies through it. Your link will stay the same.</string>
+    <string name="connection_helper_checking">Checking for a Telegram reply via Helper…</string>
+    <string name="connection_saved_helper_help">If your saved Helper is off, tap “Start via Helper” on the Overview tab. If the proxy is already running but Telegram is not responding, tap “Connect saved Helper”. Both options first check for a Telegram reply through Helper.</string>
+    <string name="connection_cancel_helper_check">Cancel check</string>
     <string name="connection_fallback_dns">Could not resolve the server address. Trying another route.</string>
     <string name="connection_fallback_connect">Could not reach the server. Trying another route.</string>
     <string name="connection_fallback_tls">Could not establish a secure connection. Trying another route.</string>

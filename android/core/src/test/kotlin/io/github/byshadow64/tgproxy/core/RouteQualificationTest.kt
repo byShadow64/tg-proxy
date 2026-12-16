@@ -87,6 +87,67 @@ class RouteQualificationTest {
         }
     }
 
+    @Test fun plannedFallbackRechecksRouteCooldownWithoutExtendingIt() {
+        val now = AtomicLong()
+        val attempted = CopyOnWriteArrayList<DirectRoute>()
+        val failures = CopyOnWriteArrayList<DirectRoute>()
+        lateinit var planner: DirectRoutePlanner
+        planner = DirectRoutePlanner({ route, _ ->
+            attempted += route
+            if (route.strategy == DirectStrategy.OFFICIAL_DNS) {
+                // A concurrent connection failed on the already planned fallback.
+                planner.fail(planner.plan(media).single { it.strategy == DirectStrategy.FIXED_IP })
+                now.set(TimeUnit.SECONDS.toNanos(10))
+            }
+            throw java.net.ConnectException()
+        }, now = now::get, useRelays = false, hedgeMillis = 60_000,
+            onAttemptFailure = { route, _ -> failures += route })
+        planner.use {
+            val original = planner.plan(media)
+            SessionIo().use { io -> assertThrows(java.net.ConnectException::class.java) { planner.connect(media, io) } }
+            assertEquals(listOf(original.first()), attempted)
+            assertEquals(attempted, failures)
+            assertTrue(planner.plan(media).isEmpty())
+            now.set(TimeUnit.SECONDS.toNanos(30))
+            assertEquals(listOf(original.last()), planner.plan(media))
+        }
+    }
+
+    @Test fun expiredQueueEntryCannotStartOrBlacklistARoute() {
+        val owner = Thread.currentThread()
+        val clock = AtomicLong()
+        val attempted = CopyOnWriteArrayList<DirectRoute>()
+        val failures = CopyOnWriteArrayList<DirectRoute>()
+        DirectRoutePlanner({ route, _ ->
+            attempted += route
+            throw java.net.ConnectException()
+        }, useRelays = false, setupNowNanos = {
+            // The first worker becomes available exactly as the shared budget expires.
+            if (Thread.currentThread() !== owner) clock.set(TimeUnit.SECONDS.toNanos(8))
+            clock.get()
+        }, onAttemptFailure = { route, _ -> failures += route }).use { planner ->
+            val before = planner.plan(media)
+            SessionIo().use { io -> assertThrows(java.net.SocketTimeoutException::class.java) { planner.connect(media, io) } }
+            assertTrue(attempted.isEmpty())
+            assertTrue(failures.isEmpty())
+            assertEquals(before, planner.plan(media))
+        }
+    }
+
+    @Test fun rejectedLocalDnsQueueDoesNotBlacklistRemoteRoutes() {
+        val failures = CopyOnWriteArrayList<DirectRoute>()
+        DirectRoutePlanner({ _, child ->
+            child.operation("dns", 500) { throw java.util.concurrent.RejectedExecutionException() }
+        }, useRelays = false, onAttemptFailure = { route, _ -> failures += route }).use { planner ->
+            val before = planner.plan(media)
+            SessionIo().use { io ->
+                assertThrows(java.util.concurrent.RejectedExecutionException::class.java) { planner.connect(media, io) }
+            }
+            assertTrue(failures.isEmpty())
+            assertEquals(before, planner.plan(media))
+        }
+    }
+
     @Test fun wholeSetupTimeoutCoolsStartedBlackholesButManualCancellationDoesNot() {
         for (cancel in listOf(false, true)) {
             val attempted = CopyOnWriteArrayList<DirectRoute>()

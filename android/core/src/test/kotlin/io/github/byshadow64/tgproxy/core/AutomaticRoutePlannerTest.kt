@@ -1,0 +1,250 @@
+package io.github.byshadow64.tgproxy.core
+
+import io.github.byshadow64.tgproxy.core.AutomaticRoutePlanner.Path
+import org.junit.Assert.*
+import org.junit.Test
+import java.net.ConnectException
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.SSLHandshakeException
+
+class AutomaticRoutePlannerTest {
+    private var time = 0L
+    private var network = NetworkClass.WIFI
+    private val planner = AutomaticRoutePlanner(true, { network }, { time })
+    private val chat = ClientHandshake(2, false, TransportProtocol.INTERMEDIATE, ByteArray(48))
+    private val media = chat.copy(media = true)
+    private fun advance(ms: Long) { time += TimeUnit.MILLISECONDS.toNanos(ms) }
+
+    private class Idle : BinaryTransport {
+        var closed = false
+        override fun close() { closed = true }
+        override fun send(bytes: ByteArray) = error("No speculative client bytes")
+        override fun receive() = error("No speculative probes")
+    }
+
+    private fun sample(target: ClientHandshake, latency: Long, burstMs: Long? = null): Path {
+        SessionIo().use { io ->
+            val flow = planner.connect(target, io) { _, _, _ -> Idle() }
+            flow.sentFirstPacket()
+            advance(latency)
+            flow.delivered(32, 0, time)
+            if (burstMs != null) {
+                repeat(4) {
+                    val start = time
+                    advance(burstMs)
+                    flow.delivered(64 * 1024, start, time)
+                }
+            }
+            return flow.path
+        }
+    }
+
+    @Test fun chatLatencyAndMediaThroughputAreIndependentAcrossDataCenters() {
+        assertEquals(Path.DIRECT, sample(chat, 40))
+        assertEquals(Path.PRIMARY, sample(chat, 100))
+        assertEquals(Path.DIRECT, sample(chat, 35))
+        assertEquals(Path.DIRECT, sample(media, 45, 80))
+        assertEquals(Path.PRIMARY, sample(media, 120, 10))
+        assertEquals(Path.PRIMARY, sample(media, 105))
+        assertEquals(Path.DIRECT, sample(chat, 35))
+        assertEquals(Path.DIRECT, sample(media.copy(dc = 4), 25))
+    }
+
+    @Test fun comparableLatencyKeepsWinnerAndIdleTimeIsNotMeasuredAsMediaTransfer() {
+        assertEquals(Path.DIRECT, sample(media, 100, 1_900))
+        assertEquals(Path.PRIMARY, sample(media, 92, 40))
+        repeat(5) { assertEquals(Path.DIRECT, sample(media, 100)) }
+        advance(120_000)
+        assertEquals(Path.PRIMARY, sample(media, 10))
+        assertEquals(Path.PRIMARY, sample(media, 10))
+    }
+
+    @Test fun onlyRecentHintsCrossNetworkChangesAndStaleSessionsCannotOverwriteThem() {
+        sample(chat, 220)
+        sample(chat, 30)
+        val old = planner.connect(chat, SessionIo()) { _, _, _ -> Idle() }
+        assertEquals(Path.PRIMARY, old.path)
+        network = NetworkClass.CELLULAR
+        planner.networkChanged()
+        old.failedFirstReply()
+        assertEquals(Path.DIRECT, sample(chat, 10))
+        network = NetworkClass.WIFI
+        planner.networkChanged()
+        assertEquals(Path.PRIMARY, sample(chat, 40))
+        advance(610_000)
+        planner.networkChanged()
+        assertEquals(Path.DIRECT, sample(chat, 100))
+        network = NetworkClass.UNKNOWN
+        planner.networkChanged()
+        sample(chat, 300)
+        sample(chat, 10)
+        planner.networkChanged()
+        assertEquals(Path.DIRECT, sample(chat, 50))
+    }
+
+    @Test fun failedSetupsRetireEachSocketBeforeBackupAndAllDialsShareBudget() {
+        val attempts = mutableListOf<Path>()
+        val children = mutableListOf<SessionIo>()
+        SessionIo().use { io ->
+            val winner = planner.connect(chat, io) { path, child, budget ->
+                assertTrue(children.all { it.closed })
+                assertTrue(time / 1_000_000 + budget <= 8_000)
+                attempts += path
+                children += child
+                if (path == Path.BACKUP) Idle() else {
+                    advance(budget.toLong())
+                    throw SocketTimeoutException()
+                }
+            }
+            assertEquals(Path.BACKUP, winner.path)
+            assertFalse(io.closed)
+            assertFalse(children.last().closed)
+            assertEquals(listOf(Path.DIRECT, Path.PRIMARY, Path.BACKUP), attempts)
+        }
+        assertTrue(children.all { it.closed })
+        assertEquals(Path.BACKUP, sample(chat, 5))
+        advance(31_000)
+        assertNotEquals(Path.BACKUP, sample(chat, 25))
+    }
+
+    @Test fun lostFirstReplyOnlyChangesTheNextConnectionAndNeverReplaysTheRequest() {
+        val dials = mutableListOf<Path>()
+        val sent = mutableListOf<ByteArray>()
+        val upstream = object : BinaryTransport {
+            override fun send(bytes: ByteArray) { sent += bytes }
+            override fun receive(): ByteArray? = null
+            override fun close() {}
+        }
+        SessionIo().use { io ->
+            val first = planner.connect(chat, io) { path, _, _ -> dials += path; upstream }
+            first.transport.send(byteArrayOf(1, 2, 3))
+            first.sentFirstPacket()
+            assertNull(first.transport.receive())
+            first.failedFirstReply()
+            assertEquals(listOf(Path.DIRECT), dials)
+        }
+        SessionIo().use { io ->
+            val second = planner.connect(chat, io) { path, _, _ -> dials += path; upstream }
+            assertEquals(Path.PRIMARY, second.path)
+            assertEquals(listOf(Path.DIRECT, Path.PRIMARY), dials)
+            assertArrayEquals(byteArrayOf(1, 2, 3), sent.single())
+        }
+    }
+
+    @Test fun noRetryAfterSecurityRejectionOrCancellationEvenIfBackupAvailable() {
+        for (error in listOf(
+            PinMismatchException(), ProtocolException(), SSLHandshakeException("fixture"),
+            HelperRejectedException(EventCode.HELPER_INVALID_SETTINGS),
+            HelperRejectedException(EventCode.HELPER_REJECTED),
+            HelperRejectedException(EventCode.HELPER_ROUTE_REJECTED),
+            RegistryException(RegistryFailureCode.DEVICE_DENIED),
+            RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY),
+            RegistryException(RegistryFailureCode.CANCELLED),
+            RegistryException(RegistryFailureCode.RATE_LIMITED),
+        )) {
+            val routes = AutomaticRoutePlanner(true, { NetworkClass.UNKNOWN })
+            val dials = mutableListOf<Path>()
+            SessionIo().use { io ->
+                assertSame(error, assertThrows(Exception::class.java) {
+                    routes.connect(chat, io) { path, _, _ ->
+                        dials += path
+                        if (path == Path.DIRECT) throw ConnectException()
+                        throw error
+                    }
+                })
+                assertEquals(listOf(Path.DIRECT, Path.PRIMARY), dials)
+            }
+        }
+        val parent = SessionIo()
+        var calls = 0
+        assertThrows(ConnectException::class.java) {
+            planner.connect(chat, parent) { _, _, _ -> calls++; parent.close(); throw ConnectException() }
+        }
+        assertEquals(1, calls)
+        assertThrows(ProtocolException::class.java) {
+            planner.connect(chat.copy(dc = 6), SessionIo()) { _, _, _ -> error("Invalid DC reached network") }
+        }
+    }
+
+    @Test fun lateSetupResultCannotBePublishedAndColdPathsCannotSpin() {
+        val late = Idle()
+        SessionIo().use { io ->
+            assertThrows(SocketTimeoutException::class.java) {
+                planner.connect(chat, io) { _, _, _ -> advance(8_001); late }
+            }
+            assertTrue(late.closed)
+            assertThrows(ConnectException::class.java) {
+                planner.connect(chat, io) { _, _, _ -> throw ConnectException() }
+            }
+            assertThrows(ConnectException::class.java) {
+                planner.connect(chat, io) { _, _, _ -> error("All routes cooling down") }
+            }
+        }
+    }
+
+    @Test fun invalidAutomaticConfigurationNeverSilentlyStartsDirect() {
+        val helper = HelperSettings("127.0.0.1", 8444, TlsFixture.pin, "")
+        val other = HelperSettings("127.0.0.2", 8444, TlsFixture.pin, "")
+        val primaryV6 = HelperSettings("2001:0db8::1", 8444, TlsFixture.pin, "")
+        val sameV6 = HelperSettings("2001:db8::1", 8444, TlsFixture.pin, "")
+        val provider = HelperConnectionProvider { error("No enrollment at start") }
+        val secret = "37".repeat(16)
+        for (config in listOf(
+            EngineConfig(freePort(), secret, automaticHelper = true),
+            EngineConfig(freePort(), secret, helper, backupHelper = other, backupHelperProvider = provider),
+            EngineConfig(freePort(), secret, helper, automaticHelper = true, backupHelper = other),
+            EngineConfig(freePort(), secret, primaryV6, automaticHelper = true, backupHelper = sameV6, backupHelperProvider = provider),
+            EngineConfig(freePort(), secret, helper, automaticHelper = true, backupHelper = helper, backupHelperProvider = provider)
+        )) {
+            ProxyEngine(config, provider).use { engine ->
+                assertEquals(EngineFailureCode.INVALID_CONFIGURATION, assertThrows(EngineException::class.java) {
+                    engine.start()
+                }.code)
+            }
+            assertEquals(EngineFailureCode.RUST_UNSUPPORTED_HELPER, assertThrows(EngineException::class.java) {
+                RustProxyEngine(config).start()
+            }.code)
+        }
+    }
+
+    @Test fun unavailableDirectAndPrimaryUseOnlyBackupLeaseAndReportRealHelperReply() {
+        val secret = "78".repeat(16)
+        val token = "local-backup-token-".repeat(3)
+        val dials = AtomicInteger()
+        val leases = AtomicInteger()
+        TlsFixture.server { peer ->
+            assertEquals(token, readHelper(peer).toString(Charsets.UTF_8))
+            assertEquals("kws2-1.web.telegram.org", readHelper(peer).toString(Charsets.US_ASCII))
+            writeHelper(peer, "OK".toByteArray())
+            assertEquals(64, readHelper(peer).size)
+            writeHelper(peer, ByteArray(16))
+            try { peer.getInputStream().read() } catch (_: java.net.SocketException) {}
+        }.use { server ->
+            val config = EngineConfig(freePort(), secret,
+                helper = HelperSettings("127.0.0.2", freePort(), TlsFixture.pin, "x".repeat(40)),
+                automaticHelper = true,
+                backupHelper = HelperSettings("127.0.0.1", 8444, TlsFixture.pin, ""),
+                backupHelperProvider = HelperConnectionProvider {
+                    leases.incrementAndGet()
+                    HelperSettings("127.0.0.1", server.port, TlsFixture.pin, token)
+                })
+            ProxyEngine(config, connector = { _, _ -> dials.incrementAndGet(); throw ConnectException() }).use { engine ->
+                engine.start()
+                Socket("127.0.0.1", config.port).use { client ->
+                    client.soTimeout = 8_500
+                    client.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, -2))
+                    assertEquals(16, client.getInputStream().exactly(16).size)
+                    await { engine.snapshot().replies?.media == RouteKind.HELPER_TLS }
+                    assertEquals(1, dials.get())
+                    assertEquals(1, leases.get())
+                    assertEquals(1L, engine.snapshot().helperConnections)
+                    assertEquals(0L, engine.snapshot().directConnections)
+                }
+            }
+            server.assertSuccess()
+        }
+    }
+}

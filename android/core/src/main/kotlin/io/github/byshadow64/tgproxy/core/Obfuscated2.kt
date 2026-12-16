@@ -46,7 +46,11 @@ internal object Obfuscated2 {
         return HandshakeInspection(ClientHandshake(kotlin.math.abs(signed), signed < 0, protocol, prekeyIv))
     }
 
-    fun relayInit(handshake: ClientHandshake, entropy: (Int) -> ByteArray = { ByteArray(it).also(random::nextBytes) }): ByteArray {
+    fun relayInit(handshake: ClientHandshake, entropy: (Int) -> ByteArray = { ByteArray(it).also(random::nextBytes) }): ByteArray =
+        relayInit(if (handshake.media) -handshake.dc else handshake.dc, handshake.protocol, entropy)
+
+    fun relayInit(signedDc: Int, protocol: TransportProtocol,
+                  entropy: (Int) -> ByteArray = { ByteArray(it).also(random::nextBytes) }): ByteArray {
         val init: ByteArray
         while (true) {
             val candidate = entropy(64)
@@ -59,10 +63,9 @@ internal object Obfuscated2 {
         val key = init.copyOfRange(8, 40)
         val iv = init.copyOfRange(40, 56)
         val encrypted = StreamCipher(key, iv).update(init)
-        val dc = if (handshake.media) -handshake.dc else handshake.dc
         val tail = ByteArray(8)
-        for (i in 0..3) tail[i] = handshake.protocol.tag.toByte()
-        tail[4] = dc.toByte(); tail[5] = (dc shr 8).toByte()
+        for (i in 0..3) tail[i] = protocol.tag.toByte()
+        tail[4] = signedDc.toByte(); tail[5] = (signedDc shr 8).toByte()
         val padding = entropy(2)
         require(padding.size == 2)
         tail[6] = padding[0]; tail[7] = padding[1]

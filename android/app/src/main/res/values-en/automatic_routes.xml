@@ -1,0 +1,8 @@
+<resources>
+    <string name="routes_auto_label">Automatic routing</string>
+    <string name="routes_auto_description">Allow both direct and Helper connections. TG Proxy chooses a route separately for chats and media. Turn this off to use Helper only.</string>
+    <string name="routes_backup_label">Backup Helper IP</string>
+    <string name="routes_backup_hint">Optional. Enter another registered server. To remove it, clear the field and save.</string>
+    <string name="routes_backup_invalid">Enter the IP of a different registered Helper.</string>
+    <string name="routes_backup_failed">Could not verify the backup Helper. Your settings are unchanged.</string>
+</resources>

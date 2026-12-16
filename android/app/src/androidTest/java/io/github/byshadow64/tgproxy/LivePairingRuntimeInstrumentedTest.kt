@@ -8,6 +8,9 @@ import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.byshadow64.tgproxy.core.EngineEvent
+import io.github.byshadow64.tgproxy.core.EventCode
+import io.github.byshadow64.tgproxy.core.RouteKind
 import io.github.byshadow64.tgproxy.ui.PairingStatus
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
 import org.json.JSONObject
@@ -33,8 +36,10 @@ import javax.crypto.spec.SecretKeySpec
 @RunWith(AndroidJUnit4::class)
 class LivePairingRuntimeInstrumentedTest {
     @Suppress("DEPRECATION")
-    private fun serviceExists(context: Context) = context.getSystemService(ActivityManager::class.java)
-        .getRunningServices(Int.MAX_VALUE).any { it.service.className == ProxyService::class.java.name }
+    private fun serviceExists(context: Context, foreground: Boolean = false) = context.getSystemService(ActivityManager::class.java)
+        .getRunningServices(Int.MAX_VALUE).any {
+            it.service.className == ProxyService::class.java.name && (!foreground || it.foreground)
+        }
     private fun waitUntil(code: String, condition: () -> Boolean) {
         val deadline = System.nanoTime() + 45_000_000_000L
         while (System.nanoTime() < deadline) { if (condition()) return; Thread.sleep(50) }
@@ -43,16 +48,40 @@ class LivePairingRuntimeInstrumentedTest {
     private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
+    private fun assertRecoveryProfile(context: Context, saved: AppSettings, enabled: Boolean) {
+        val expected = saved.ui().copy(helperEnabled = enabled)
+        val state = AppRuntime.state.value
+        assertTrue("LIVE_RECOVERY_UI_CHANGED", state.runningPort == saved.port && state.settings == expected)
+        // Check the actual listener, user settings and process-restart record without printing any credentials.
+        val profiles = listOf(AppRuntime.runningSettings(), SecureSettingsStore(context).load(),
+            SecureSettingsStore(context, prefsName = "tgproxy.private.running").load())
+        for (profile in profiles) {
+            assertTrue("LIVE_RECOVERY_PROFILE_CHANGED", profile != null && profile.ui() == expected &&
+                profile.port == saved.port && profile.secretHex == saved.secretHex &&
+                profile.helperRegistryManaged && profile.helperToken.isEmpty())
+        }
+    }
+
     @Test fun ownerCodeEnrollsThroughAppRuntimeAndRestoresPreviousSettings() {
         val args = InstrumentationRegistry.getArguments()
         val ownerCode = args.getString("liveOwnerCode") ?: ""
         val registryHost = args.getString("liveRegistryHost") ?: ""
         val registered = registryHost.isNotBlank()
+        val recovery = registered && args.getString("liveRecovery") == "1"
+        val restricted = recovery && args.getString("liveRestricted") == "1"
+        if (restricted) check(android.os.Build.HARDWARE in setOf("ranchu", "goldfish"))
         val background = args.getString("liveBackground") == "1"
+        val coldStart = args.getString("liveColdStart") == "1"
+        check(!coldStart || (restricted && background)) { "LIVE_COLD_START_REQUIRES_REGISTERED_RESTRICTED_BACKGROUND" }
         var backgroundApplied = false
         val host = if (registered) registryHost else args.getString("liveHelperHost") ?: ""
         assumeTrue("Explicit runtime input required", registered || (ownerCode.isNotBlank() && host.isNotBlank()))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        if (coldStart && android.os.Build.VERSION.SDK_INT >= 33) {
+            assertTrue("LIVE_COLD_START_NOTIFICATION_PERMISSION_REQUIRED",
+                ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED)
+        }
         val store = SecureSettingsStore(context)
         val prefs = context.getSharedPreferences("tgproxy.private.settings", 0)
         val before = store.load()
@@ -66,6 +95,9 @@ class LivePairingRuntimeInstrumentedTest {
         var pairingStatus = "NOT_STARTED"
         var pairingReason = "NONE"
         var leaseNotPersisted = !registered
+        var staleOfferIgnored = false
+        var replacementVerified = false
+        var coldStartVerified = false
         var safeJournal = emptyList<String>()
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { it.stopService(Intent(it, ProxyService::class.java)) }
@@ -96,14 +128,70 @@ class LivePairingRuntimeInstrumentedTest {
                 if (registered) {
                     assertTrue("LIVE_REGISTRY_MODE_MISSING", saved.helperRegistryManaged)
                     assertTrue("LIVE_REGISTRY_BEARER_PERSISTED", saved.helperToken.isEmpty())
-                    leaseNotPersisted = true
+                    leaseNotPersisted = !recovery
                 }
                 assertTrue("LIVE_PAIRING_LOCAL_IDENTITY_CHANGED", saved.secretHex == before!!.secretHex && saved.port == before.port)
                 args.getString("expectedPinSha256")?.let { assertTrue("LIVE_PAIRING_PIN_MISMATCH", saved.helperFingerprint == it) }
                 args.getString("expectedTokenSha256")?.let { assertTrue("LIVE_PAIRING_TOKEN_MISMATCH", hash(saved.helperToken) == it) }
                 paired = true
-                scenario.onActivity { ContextCompat.startForegroundService(it, Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START)) }
-                waitUntil("LIVE_HELPER_PROXY_START_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                if (recovery) {
+                    val direct = saved.ui().copy(helperEnabled = false)
+                    scenario.onActivity { AppRuntime.save(direct) }
+                    waitUntil("LIVE_RECOVERY_DIRECT_SAVE_TIMEOUT") {
+                        !AppRuntime.state.value.isSaving && AppRuntime.state.value.settings == direct
+                    }
+                }
+                val disabledCiphertext = if (coldStart) prefs.getString("encrypted_v1", null) else null
+                val initialSession = if (coldStart) {
+                    val disabled = store.load()
+                    assertTrue("LIVE_COLD_START_REQUIRES_STOPPED", AppRuntime.state.value.status == ProxyStatus.STOPPED &&
+                        AppRuntime.runningSession() == null && !serviceExists(context))
+                    assertTrue("LIVE_COLD_START_DISABLED_PROFILE", !disabledCiphertext.isNullOrEmpty() && disabled != null &&
+                        disabled.ui() == saved.ui().copy(helperEnabled = false) && disabled.secretHex == saved.secretHex &&
+                        disabled.helperRegistryManaged && disabled.helperToken.isEmpty())
+                    // Use the Activity command directly. No direct listener, synthetic failure or recovery offer.
+                    scenario.onActivity { activity -> activity.startSavedHelper() }
+                    null
+                } else {
+                    scenario.onActivity { ContextCompat.startForegroundService(it, Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START)) }
+                    waitUntil("LIVE_HELPER_PROXY_START_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.RUNNING }
+                    AppRuntime.runningSession()
+                }
+                if (recovery && !coldStart) {
+                    assertTrue("LIVE_RECOVERY_DIRECT_SESSION_MISSING", initialSession != null)
+                    assertRecoveryProfile(context, saved, enabled = false)
+                    fun command(offer: Long) = Intent(context, ProxyService::class.java)
+                        .setAction(ProxyService.ACTION_CHECK_HELPER).putExtra(ProxyService.EXTRA_HELPER_OFFER, offer)
+                    var currentOffer = -1L
+                    if (restricted) {
+                        // The isolated lab restricts this UID to loopback, registry and Helper.
+                        // A genuine failed attempt must produce the offer without injecting events.
+                        try {
+                            anonymousReqPq(saved.port, saved.secretHex)
+                            error("LIVE_DIRECT_UNEXPECTEDLY_REACHABLE")
+                        } catch (_: java.io.IOException) { /* listener closed or timed out */ }
+                        waitUntil("LIVE_NO_RECOVERY_AFTER_DIRECT_FAILURE") {
+                            AppRuntime.state.value.helperRecoveryId != null
+                        }
+                        assertTrue("LIVE_UNEXPECTED_DIRECT_BYTES", AppRuntime.state.value.metrics.bytesReceived == 0L)
+                    }
+                    scenario.onActivity { activity ->
+                        if (!restricted) AppRuntime.event(EngineEvent(EventCode.UPSTREAM_UNAVAILABLE))
+                        val stale = checkNotNull(AppRuntime.state.value.helperRecoveryId)
+                        checkNotNull(AppRuntime.beginHelperCheck(stale))
+                        AppRuntime.cancelSavedHelper()
+                        currentOffer = checkNotNull(AppRuntime.state.value.helperRecoveryId)
+                        assertTrue("LIVE_RECOVERY_OFFER_NOT_ROTATED", stale != currentOffer)
+                        activity.startService(command(stale))
+                    }
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                    val state = AppRuntime.state.value
+                    assertTrue("LIVE_RECOVERY_STALE_OFFER_ACCEPTED", !state.checkingHelper &&
+                        state.helperRecoveryId == currentOffer && AppRuntime.runningSession() == initialSession)
+                    assertRecoveryProfile(context, saved, enabled = false)
+                    staleOfferIgnored = true
+                    scenario.onActivity { it.startService(command(currentOffer)) }
+                }
                 if (background) {
                     android.os.ParcelFileDescriptor.AutoCloseInputStream(
                         InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand("input keyevent 3")
@@ -111,10 +199,36 @@ class LivePairingRuntimeInstrumentedTest {
                     waitUntil("LIVE_BACKGROUND_ACTIVITY_NOT_STOPPED") { scenario.state == androidx.lifecycle.Lifecycle.State.CREATED }
                     backgroundApplied = true
                 }
+                if (recovery) {
+                    waitUntil(if (coldStart) "LIVE_COLD_START_TIMEOUT" else "LIVE_RECOVERY_REPLACEMENT_TIMEOUT") {
+                        val state = AppRuntime.state.value
+                        state.status == ProxyStatus.RUNNING && !state.checkingHelper && !state.isSaving &&
+                            state.helperRecoveryId == null && state.settings.helperEnabled &&
+                            AppRuntime.runningSession()?.let { it != initialSession } == true
+                    }
+                    assertRecoveryProfile(context, saved, enabled = true)
+                    if (coldStart) {
+                        assertTrue("LIVE_COLD_START_NOT_FOREGROUND", scenario.state == androidx.lifecycle.Lifecycle.State.CREATED &&
+                            serviceExists(context, foreground = true))
+                        val activeCiphertext = prefs.getString("encrypted_v1", null)
+                        assertTrue("LIVE_COLD_START_PROFILE_NOT_COMMITTED", !activeCiphertext.isNullOrEmpty() &&
+                            activeCiphertext != disabledCiphertext)
+                        coldStartVerified = true
+                    } else replacementVerified = true
+                    leaseNotPersisted = true
+                }
                 anonymousReqPq(saved.port, saved.secretHex)
+                if (restricted) anonymousReqPq(saved.port, saved.secretHex, media = true)
                 waitUntil("LIVE_HELPER_DATA_COUNTERS_MISSING") {
                     val metrics = AppRuntime.state.value.metrics
-                    metrics.helperConnections > 0 && metrics.bytesSent > 0 && metrics.bytesReceived > 0
+                    metrics.helperConnections > 0 && metrics.bytesSent > 0 && metrics.bytesReceived > 0 &&
+                        (!coldStart || (metrics.directConnections == 0L && metrics.helperConnections >= 2 &&
+                            metrics.quality.chatRoute == RouteKind.HELPER_TLS && metrics.quality.mediaRoute == RouteKind.HELPER_TLS))
+                }
+                if (coldStart) {
+                    assertTrue("LIVE_COLD_START_SERVICE_LOST", scenario.state == androidx.lifecycle.Lifecycle.State.CREATED &&
+                        serviceExists(context, foreground = true))
+                    assertRecoveryProfile(context, saved, enabled = true)
                 }
                 realRoundTrip = true
             } finally {
@@ -124,7 +238,11 @@ class LivePairingRuntimeInstrumentedTest {
                             "am start -W --activity-single-top -n ${context.packageName}/.MainActivity"
                         )
                     ).use { it.readBytes() }
-                    waitUntil("LIVE_BACKGROUND_CLEANUP_ACTIVITY_NOT_RESUMED") { scenario.state == androidx.lifecycle.Lifecycle.State.RESUMED }
+                    waitUntil("LIVE_BACKGROUND_CLEANUP_ACTIVITY_NOT_RESUMED") {
+                        var resumed = false
+                        scenario.onActivity { resumed = it.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED }
+                        resumed
+                    }
                 }
                 safeJournal = AppRuntime.state.value.journal.takeLast(12).map { it.message }
                 if (serviceExists(context)) scenario.onActivity { it.startService(Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_STOP)) }
@@ -137,6 +255,11 @@ class LivePairingRuntimeInstrumentedTest {
                 val loaded = store.load()
                 assertTrue("LIVE_PAIRING_RESTORE_VALUES_CHANGED", loaded != null && loaded.secretHex == before!!.secretHex && loaded.ui() == before.ui())
                 assertTrue("LIVE_PAIRING_RESTORE_CIPHERTEXT_FAILED", prefs.edit().putString("encrypted_v1", originalCiphertext).commit())
+                if (coldStart) {
+                    assertTrue("LIVE_COLD_START_CIPHERTEXT_CHANGED", prefs.getString("encrypted_v1", null) == originalCiphertext)
+                    assertTrue("LIVE_COLD_START_RESUME_NOT_CLEARED", AppRuntime.runningSession() == null &&
+                        !context.getSharedPreferences("tgproxy.private.running", 0).contains("encrypted_v1"))
+                }
                 restored = true
                 val receipt = JSONObject()
                     .put("runtimeSuccess", paired && realRoundTrip && restored && listenerClosed)
@@ -149,6 +272,14 @@ class LivePairingRuntimeInstrumentedTest {
                     .put("activityStoppedDuringRealData", backgroundApplied)
                     .put("safeJournal", org.json.JSONArray(safeJournal))
                     .put("credentialsLogged", false)
+                if (recovery) receipt.put("liveRecovery", true)
+                if (recovery && !coldStart) receipt.put("staleOfferIgnored", staleOfferIgnored)
+                    .put("helperReplacementVerified", replacementVerified)
+                if (restricted && !coldStart) receipt.put("failedDirectAndRecoveredChatAndMedia", replacementVerified && realRoundTrip)
+                if (coldStart) receipt.put("liveColdStart", true)
+                    .put("savedHelperStartedFromStoppedAfterHome", coldStartVerified)
+                    .put("coldStartHelperChatAndMedia", coldStartVerified && realRoundTrip)
+                    .put("resumeClearedAfterStop", listenerClosed && restored)
                 File(context.filesDir, "live-pairing-result.json").writeText(receipt.toString(2))
                 InstrumentationRegistry.getInstrumentation().sendStatus(0, Bundle().apply {
                     putString("tgproxy_receipt_name", "live-pairing-result")
@@ -195,7 +326,12 @@ class LivePairingRuntimeInstrumentedTest {
     }
     private fun InputStream.exact(size: Int): ByteArray {
         val bytes = ByteArray(size); var offset = 0
-        while (offset < size) { val count = read(bytes, offset, size - offset); check(count > 0); offset += count }
+        while (offset < size) {
+            val count = read(bytes, offset, size - offset)
+            if (count < 0) throw java.io.EOFException()
+            check(count > 0)
+            offset += count
+        }
         return bytes
     }
     private fun sha(value: ByteArray) = MessageDigest.getInstance("SHA-256").digest(value)

@@ -1,0 +1,4 @@
+<resources>
+    <string name="tile_open">Open app</string>
+    <string name="tile_busy">Configuring proxy</string>
+</resources>

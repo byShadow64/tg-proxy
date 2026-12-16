@@ -7,6 +7,7 @@
   <string name="update_intro">We check for updates once when the app starts.</string>
   <string name="update_checking">Checking for updates…</string>
   <string name="update_current">Your version is up to date.</string>
+  <string name="update_wait_for_stable">You’re running a Dev build. You can install the next Stable build with a higher version code.</string>
   <string name="update_available">Version %1$s is available</string>
   <string name="update_downloading">Downloading: %1$d%%</string>
   <string name="update_verifying">Verifying the file and app signature…</string>

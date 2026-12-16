@@ -125,6 +125,21 @@ class TelegramOnlyAdmissionTest {
         }
     }
 
+    @Test fun helperOpenRejectsForeignDomainBeforeLeaseLookup() {
+        val configured = HelperSettings("127.0.0.1", 1, "ab".repeat(32), "")
+        val calls = AtomicInteger()
+        val provider = HelperConnectionProvider {
+            calls.incrementAndGet()
+            configured
+        }
+        SessionIo().use { io ->
+            assertThrows(ProtocolException::class.java) {
+                HelperTransport.open(configured, provider, "youtube.com", io)
+            }
+        }
+        assertEquals(0, calls.get())
+    }
+
     @Test fun helperRejectsNonCatalogRouteBeforeTlsOrCredentials() {
         // Deliberately invalid pin: a route error must occur before even pin parsing / TLS setup.
         val settings = HelperSettings("127.0.0.1", 1, "bad-pin", "fixture-token".repeat(4))

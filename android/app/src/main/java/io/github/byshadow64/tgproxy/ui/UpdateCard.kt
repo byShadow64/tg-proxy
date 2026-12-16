@@ -39,7 +39,8 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
             val text = when (state.phase) {
                 UpdatePhase.IDLE -> stringResource(if (state.automatic) R.string.update_intro else R.string.update_intro_manual)
                 UpdatePhase.CHECKING -> stringResource(R.string.update_checking)
-                UpdatePhase.CURRENT -> stringResource(R.string.update_current)
+                UpdatePhase.CURRENT -> stringResource(if (state.stableChannel && !BuildConfig.STABLE)
+                    R.string.update_wait_for_stable else R.string.update_current)
                 UpdatePhase.AVAILABLE -> stringResource(R.string.update_available, state.version)
                 UpdatePhase.DOWNLOADING -> stringResource(R.string.update_downloading,
                     if (state.total > 0) (state.bytes * 100 / state.total).toInt().coerceIn(0, 100) else 0)
