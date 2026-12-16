@@ -30,6 +30,15 @@ class UpdatePolicyTest {
         assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, true))
     }
 
+    @Test fun explicitDevChoiceSurvivesRestartButNotAManualStableUpgrade() {
+        val installed = BuildConfig.VERSION_CODE
+        assertEquals(AndroidUpdateChannel.DEV, UpdatePolicy.channel(true, false, installed))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, false, installed - 1))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(true, true, installed))
+        assertEquals(AndroidUpdateChannel.DEV, UpdatePolicy.channel(false, false, installed - 1))
+        assertEquals(AndroidUpdateChannel.STABLE, UpdatePolicy.channel(false, true, installed - 1))
+    }
+
     @Test fun freshLauncherActivityIsEligibleButRestoredActivityIsNot() {
         assertTrue(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = false))
         assertFalse(UpdatePolicy.isLauncherStart(Intent.ACTION_MAIN, launcherCategory = true, restoring = true))

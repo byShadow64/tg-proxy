@@ -53,7 +53,7 @@ class UpdateRuntimeInstrumentedTest {
         return AndroidUpdateChannel.entries.single { it.id == requested }
     }
 
-    /** A private dev fixture may opt into stable. Stable fixtures must stay on stable. */
+    /** Keep the legacy download-only private fixture bound to its designated channel. */
     private fun probeChannel(): AndroidUpdateChannel {
         val selected = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
             .getBoolean("stable_channel", false)
@@ -82,6 +82,40 @@ class UpdateRuntimeInstrumentedTest {
             .put("phase", value.phase.name).put("errorResource", errorName)
             .put("bytes", value.bytes).put("total", value.total).put("busy", value.busy)
             .put("observedPhases", phases.joinToString(",")).put("privateFixture", true))
+    }
+
+    /** Run each phase in a separate process on an isolated Stable emulator with older public feeds. */
+    @Test fun stableChannelChoiceSurvivesProcessRestart() {
+        val phase = InstrumentationRegistry.getArguments().getString("stableSwitchPhase")
+        assumeTrue(phase in setOf("selectDev", "restoreDev", "restoreStable"))
+        assumeTrue(BuildConfig.STABLE && android.os.Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val prefs = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
+        val before = prefs.getBoolean("automatic", true) to prefs.getBoolean("wifi", true)
+        val profile = SecureSettingsStore(context).load()?.let { SettingsCodec.encode(it) }
+        try {
+            UpdateManager.initialize(context)
+            waitFor { UpdateManager.isInitializedReady && UpdateManager.state.value.canChangeChannel }
+            val initial = phase != "restoreDev"
+            assertEquals(initial, UpdateManager.state.value.stableChannel)
+            assertEquals(initial, prefs.getBoolean("stable_channel", !initial))
+            if (phase != "restoreStable") {
+                UpdateManager.selectChannel(!initial)
+                waitFor(45000) { UpdateManager.state.value.canChangeChannel }
+                val checked = UpdateManager.state.value
+                assertEquals(!initial, checked.stableChannel)
+                assertEquals(!initial, prefs.getBoolean("stable_channel", initial))
+                assertEquals(UpdatePhase.CURRENT, checked.phase)
+                assertTrue(checked.lastChecked > 0)
+                assertTrue(checked.version.isEmpty() && checked.notes.isEmpty())
+                assertFalse(File(context.noBackupFilesDir, "updates/verified.apk").exists())
+            }
+            assertTrue(prefs.getLong("highest_code", 0) > 0)
+            if (phase != "selectDev") assertTrue(prefs.getLong("stable_highest_code", 0) > 0)
+            assertEquals(before, prefs.getBoolean("automatic", true) to prefs.getBoolean("wifi", true))
+            val after = SecureSettingsStore(context).load()?.let { SettingsCodec.encode(it) }
+            try { assertTrue(profile != null && after != null && profile.contentEquals(after)) }
+            finally { after?.fill(0) }
+        } finally { profile?.fill(0) }
     }
 
     @Test fun automaticPreferenceDoesNotScheduleLegacyJobs() {

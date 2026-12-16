@@ -27,6 +27,10 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable111Phase") -> Baseline(
+            "stable111", 47L, "1.1.0", "1.1.1",
+            "a1d24aa382b0d1d0284257eb2bd48ce5ae693732e5510bc189b7013047263895",
+        )
         args.containsKey("stable110Phase") -> Baseline(
             "stable110", 42L, "1.0.0", "1.1.0",
             "2cc644392e5c3333cde00b9c58bc717c828a87310fad7c21d91704ffbc41651f", nextCode = 47,
@@ -112,8 +116,8 @@ class Upgrade021InstrumentedTest {
     private val testId get() = release.id
     private val legacy041 get() = testId == "upgrade041Legacy"
     private val upgrade041 get() = testId == "upgrade041" || legacy041
-    private val stable110 get() = testId == "stable110" || testId == "devToStable110"
-    private val checkSavedHelper get() = testId == "upgrade042" || testId == "upgrade043" || stable110
+    private val recentStable get() = testId in setOf("stable110", "devToStable110", "stable111")
+    private val checkSavedHelper get() = testId == "upgrade042" || testId == "upgrade043" || recentStable
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -254,9 +258,9 @@ class Upgrade021InstrumentedTest {
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
                 assertTrue(UpdateManager.isInitializedReady)
-                assertEquals(testId == "upgradeStable" || stable110, UpdateManager.state.value.stableChannel)
+                assertEquals(testId == "upgradeStable" || recentStable, UpdateManager.state.value.stableChannel)
                 val updates = context.getSharedPreferences("verified_updates", Context.MODE_PRIVATE)
-                assertEquals(testId == "upgradeStable" || stable110, updates.getBoolean("stable_channel", false))
+                assertEquals(testId == "upgradeStable" || recentStable, updates.getBoolean("stable_channel", false))
                 assertEquals(baseline.optLong("devFloor", 0), updates.getLong("highest_code", 0))
             }
             val afterLaunch = if (legacy041) hash(ciphertext(context).toByteArray()) else null

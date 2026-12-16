@@ -39,8 +39,11 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
             val text = when (state.phase) {
                 UpdatePhase.IDLE -> stringResource(if (state.automatic) R.string.update_intro else R.string.update_intro_manual)
                 UpdatePhase.CHECKING -> stringResource(R.string.update_checking)
-                UpdatePhase.CURRENT -> stringResource(if (state.stableChannel && !BuildConfig.STABLE)
-                    R.string.update_wait_for_stable else R.string.update_current)
+                UpdatePhase.CURRENT -> stringResource(when {
+                    state.stableChannel == BuildConfig.STABLE -> R.string.update_current
+                    state.stableChannel -> R.string.update_wait_for_stable
+                    else -> R.string.update_wait_for_dev
+                })
                 UpdatePhase.AVAILABLE -> stringResource(R.string.update_available, state.version)
                 UpdatePhase.DOWNLOADING -> stringResource(R.string.update_downloading,
                     if (state.total > 0) (state.bytes * 100 / state.total).toInt().coerceIn(0, 100) else 0)
@@ -109,7 +112,12 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 UpdateOption(stringResource(R.string.update_wifi), "update_auto_download", state.wifiDownload) {
                     actions.onUpdateOptions(state.automatic, it)
                 }
-                if (!BuildConfig.STABLE) {
+                if (BuildConfig.STABLE) {
+                    UpdateOption(stringResource(R.string.update_dev), "update_dev",
+                        !state.stableChannel, state.canChangeChannel) { actions.onStableChannel(!it) }
+                    Text(stringResource(R.string.update_dev_hint), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
                     UpdateOption(stringResource(R.string.update_stable), "update_stable",
                         state.stableChannel, state.canChangeChannel, actions.onStableChannel)
                     Text(stringResource(R.string.update_stable_hint), style = MaterialTheme.typography.bodySmall,
