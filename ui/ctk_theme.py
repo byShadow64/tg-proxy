@@ -3,22 +3,51 @@ from __future__ import annotations
 import sys
 import tkinter
 import logging
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Optional, Tuple
 
+from ui.design import DESIGNS as DESIGNS, current_design, normalize_design, set_design as set_design
 from ui.glass import glass
 
 _tk_variable_del_guard_installed = False
 log = logging.getLogger(__name__)
+_icon_windows = weakref.WeakKeyDictionary()
 
 
 def app_icon_path() -> Path:
     """Resolve the data asset from a PyInstaller bundle or the source tree."""
+    from ui.branding import current_icon
     bundle = getattr(sys, "_MEIPASS", None)
     base = Path(bundle) if bundle else Path(__file__).resolve().parents[1]
+    key = current_icon()
+    if key != "emerald":
+        variant = base / "ui" / "assets" / f"tg_proxy_{key}.ico"
+        if variant.is_file():
+            return variant
     return base / "icon.ico"
+
+
+def refresh_window_icons() -> None:
+    """Run on the Tk thread, including the hidden root used by new dialogs."""
+    path = app_icon_path()
+    for window, default in list(_icon_windows.items()):
+        _apply_window_icon(window, path, default)
+
+
+def _apply_window_icon(root: Any, path: Path, default: bool) -> None:
+    try:
+        if root.winfo_exists():
+            if default:
+                root.iconbitmap(default=str(path))
+            else:
+                root.iconbitmap(str(path))
+            from utils.windows_identity import install_native_icons
+            install_native_icons(root, path)
+    except (tkinter.TclError, OSError) as exc:
+        log.warning("Could not set application icon (%s)", type(exc).__name__)
 
 
 def install_window_icon(root: Any, *, default: bool = False) -> None:
@@ -30,25 +59,18 @@ def install_window_icon(root: Any, *, default: bool = False) -> None:
         log.warning("Application icon is missing: %s", path)
         return
 
-    def apply_icon():
-        try:
-            if root.winfo_exists():
-                if default:
-                    root.iconbitmap(default=str(path))
-                else:
-                    root.iconbitmap(str(path))
-                from utils.windows_identity import install_native_icons
-                install_native_icons(root, path)
-        except (tkinter.TclError, OSError) as exc:
-            log.warning("Could not set application icon (%s)", type(exc).__name__)
-
-    apply_icon()
+    _icon_windows[root] = default
+    _apply_window_icon(root, path, default)
     # CTkToplevel unconditionally installs its own icon after 200 ms.
     # Apply ours afterwards for every window, not only the hidden app root.
-    pending = root.after(300, apply_icon)
+    from ui.branding import current_icon
+    initial = current_icon()
+    pending = root.after(300, lambda: _apply_window_icon(
+        root, path if initial == current_icon() else app_icon_path(), default))
 
     def cancel_pending(event):
         if event.widget is root:
+            _icon_windows.pop(root, None)
             try:
                 root.after_cancel(pending)
             except tkinter.TclError:
@@ -87,19 +109,22 @@ class CtkTheme:
     surface_alt: tuple = ("#E4F2FB", "#0B363C")
     sidebar_bg: tuple = ("#F2F9FC", "#092D27")
     field_bg: tuple = ("#EEF4F8", "#092B27")
-    field_border: tuple = ("#6B8494", "#386C64")
-    field_hover: tuple = ("#CFE5EE", "#386C64")
+    field_border: tuple = ("#6B8494", "#47887B")
+    field_hover: tuple = ("#CFE5EE", "#23574F")
     secondary_hover: tuple = ("#D6EAF2", "#0B363C")
     code_bg: tuple = ("#F5F9FC", "#051F1E")
     glass_edge: tuple = ("#A6C3D0", "#28605A")
     glass_glow: tuple = ("#DBF7F1", "#0B3930")
 
+    # Accent ink sits on cards. Filled controls have their own shade so a
+    # saturated button and a luminous chart trace can both remain readable.
     accent: tuple = ("#006A54", "#59F4AD")
+    accent_fill: tuple = ("#006A54", "#59F4AD")
     accent_hover: tuple = ("#004E40", "#86FFCC")
     accent_soft: tuple = ("#BCEFD9", "#085539")
     selected_hover: tuple = ("#AAE6D0", "#0B3930")
     on_accent: tuple = ("#FFFFFF", "#022D20")
-    on_accent_disabled: tuple = ("#BCE3DC", "#A9CCC6")
+    on_accent_disabled: tuple = ("#BCE3DC", "#175844")
     text_primary: tuple = ("#102B3B", "#F2FCF9")
     text_secondary: tuple = ("#304D60", "#CDE9E3")
     text_muted: tuple = ("#486371", "#A9CCC6")
@@ -111,6 +136,14 @@ class CtkTheme:
 
     ui_font_family: str = "Sans"
     mono_font_family: str = "Monospace"
+
+    design: str = "emerald"
+    upload_accent: tuple = ("#00628A", "#6AEFFC")
+    download_fill: tuple = ("#0CC899", "#59F4AD")
+    upload_fill: tuple = ("#16AAE4", "#6AEFFC")
+    ambient_color: tuple = ("#12B6A1", "#129DA5")
+    ambient_wing: tuple = ("#48D8BC", "#D5FFF4")
+    switch_progress: tuple = ("#3FCAA9", "#59F4AD")
 
     @property
     def tg_blue(self) -> tuple:
@@ -126,12 +159,112 @@ class CtkTheme:
         return self.on_accent
 
 
-def ctk_theme_for_platform() -> CtkTheme:
+_THEMES = {
+    "emerald": CtkTheme(),
+    "sapphire": CtkTheme(
+        design="sapphire",
+        bg=("#DBE7FC", "#040E28"),
+        surface=("#F8FBFF", "#0B1A38"),
+        surface_alt=("#E8EDFF", "#132046"),
+        sidebar_bg=("#EFF5FF", "#0B1938"),
+        field_bg=("#EDF3FF", "#0B1B3B"),
+        field_border=("#65799F", "#5879AF"),
+        field_hover=("#D8E6FF", "#203F75"),
+        secondary_hover=("#E0ECFF", "#1C3868"),
+        code_bg=("#F5F8FF", "#07132E"),
+        glass_edge=("#A6BFEF", "#36598E"),
+        glass_glow=("#DFEFFF", "#10224A"),
+        accent=("#084AB7", "#68CAFF"),
+        accent_fill=("#104FD6", "#104CD3"),
+        accent_hover=("#003CA8", "#1259EC"),
+        accent_soft=("#D0E3FF", "#153F79"),
+        selected_hover=("#C5DCFF", "#1A477D"),
+        on_accent=("#FFFFFF", "#FFFFFF"),
+        on_accent_disabled=("#EAF0FF", "#DDEAFF"),
+        text_primary=("#0C2043", "#F5F8FF"),
+        text_secondary=("#253D67", "#D4E3FF"),
+        text_muted=("#3E557A", "#B6CDF4"),
+        success=("#124AB0", "#78D8FF"),
+        upload_accent=("#5538A8", "#C0A2FF"),
+        download_fill=("#388EFF", "#1671FF"),
+        upload_fill=("#936BFF", "#7754FF"),
+        ambient_color=("#1268ED", "#1766FF"),
+        ambient_wing=("#6CBFFF", "#DAF1FF"),
+        switch_progress=("#62ACFF", "#68CAFF"),
+    ),
+    "pearl": CtkTheme(
+        design="pearl",
+        bg=("#E4DCF6", "#160F28"),
+        surface=("#F0EBFB", "#282040"),
+        surface_alt=("#EFE7FF", "#33244B"),
+        sidebar_bg=("#F0EAFB", "#211933"),
+        field_bg=("#F6F1FF", "#211834"),
+        field_border=("#85709E", "#8873A8"),
+        field_hover=("#E4D9FB", "#483462"),
+        secondary_hover=("#E8DFFD", "#40305E"),
+        code_bg=("#FBF9FF", "#1B132D"),
+        glass_edge=("#CBBBEA", "#624B8C"),
+        glass_glow=("#ECE5FE", "#332652"),
+        accent=("#5B25B6", "#D1ABFF"),
+        accent_fill=("#692CD0", "#D1ABFF"),
+        accent_hover=("#461396", "#E0C8FF"),
+        accent_soft=("#E1D2FF", "#452B73"),
+        selected_hover=("#DAC8FF", "#513783"),
+        on_accent=("#FFFFFF", "#261040"),
+        on_accent_disabled=("#EDE1FF", "#492C70"),
+        text_primary=("#210F35", "#FBF7FF"),
+        text_secondary=("#3E275A", "#E9DEFF"),
+        text_muted=("#59426E", "#CEBBED"),
+        success=("#5723AE", "#D1B4FF"),
+        upload_accent=("#8323A2", "#EB9EFF"),
+        download_fill=("#8650FF", "#9551FF"),
+        upload_fill=("#C663FF", "#D267FF"),
+        ambient_color=("#9455ED", "#9057FA"),
+        ambient_wing=("#C0A3FF", "#F3E2FF"),
+        switch_progress=("#B38AFF", "#D1ABFF"),
+    ),
+    "amber": CtkTheme(
+        design="amber",
+        bg=("#F2E3D8", "#161315"),
+        surface=("#FFF9F3", "#28201E"),
+        surface_alt=("#FAEAE2", "#302827"),
+        sidebar_bg=("#FCF2EB", "#211B1A"),
+        field_bg=("#FEF6EE", "#231A18"),
+        field_border=("#976F5C", "#A17A65"),
+        field_hover=("#FCE0CF", "#57372A"),
+        secondary_hover=("#FFE7D8", "#47322A"),
+        code_bg=("#FFFBF7", "#1E1615"),
+        glass_edge=("#D9B398", "#825B47"),
+        glass_glow=("#FFEBD9", "#30211C"),
+        accent=("#933900", "#FF9C47"),
+        accent_fill=("#A63D00", "#FF8A28"),
+        accent_hover=("#782A00", "#FFB870"),
+        accent_soft=("#FFDCBC", "#572E15"),
+        selected_hover=("#FFD0AC", "#623419"),
+        on_accent=("#FFFFFF", "#2A1004"),
+        on_accent_disabled=("#FFE2C9", "#562503"),
+        text_primary=("#301A12", "#FFF4E8"),
+        text_secondary=("#523122", "#FFE3CC"),
+        text_muted=("#6D493A", "#DDBFAA"),
+        success=("#873200", "#FFA04C"),
+        upload_accent=("#944030", "#FFC0A0"),
+        download_fill=("#F57310", "#FF6F05"),
+        upload_fill=("#E68661", "#F49D77"),
+        ambient_color=("#EA7011", "#FF660A"),
+        ambient_wing=("#FFB36C", "#FFE8CD"),
+        switch_progress=("#FF9751", "#FF9C47"),
+    ),
+}
+
+
+def ctk_theme_for_platform(design: str | None = None) -> CtkTheme:
+    """Resolve an explicit preview or the active palette using native fonts."""
+    theme = _THEMES[current_design() if design is None else normalize_design(design)]
     if sys.platform == "win32":
-        return CtkTheme(ui_font_family="Segoe UI", mono_font_family="Consolas")
+        return replace(theme, ui_font_family="Segoe UI", mono_font_family="Consolas")
     if sys.platform == "darwin":
-        return CtkTheme(ui_font_family="Helvetica Neue", mono_font_family="Menlo")
-    return CtkTheme()
+        return replace(theme, ui_font_family="Helvetica Neue", mono_font_family="Menlo")
+    return theme
 
 
 _APPEARANCE_MODE_MAP = {"auto": "system", "light": "Light", "dark": "Dark"}
@@ -152,7 +285,7 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
             "top_fg_color": theme.surface_alt, "border_color": theme.glass_edge,
         },
         "CTkButton": {
-            "corner_radius": 12, "fg_color": theme.accent,
+            "corner_radius": 12, "fg_color": theme.accent_fill,
             "hover_color": theme.accent_hover, "text_color": theme.on_accent,
             "border_color": theme.field_border, "text_color_disabled": theme.text_muted,
         },
@@ -163,7 +296,7 @@ def _install_widget_theme(ctk: Any, theme: CtkTheme) -> None:
             "placeholder_text_color": theme.text_muted,
         },
         "CTkCheckBox": {
-            "corner_radius": 6, "border_width": 2, "fg_color": theme.accent,
+            "corner_radius": 6, "border_width": 2, "fg_color": theme.accent_fill,
             "hover_color": theme.accent_hover, "border_color": theme.field_border,
             "checkmark_color": theme.on_accent, "text_color": theme.text_primary,
             "text_color_disabled": theme.text_muted,
@@ -229,7 +362,7 @@ def glass_panel(
     tint: Optional[tuple] = None, radius: int = 18, ambient: bool = False, **options: Any,
 ) -> Any:
     """Make an appearance-aware, framed surface on any desktop Tk backend."""
-    return glass(ctk.CTkFrame, ambient=ambient)(
+    return glass(ctk.CTkFrame, ambient=ambient, design=theme.design)(
         parent, fg_color=theme.surface if tint is None else tint, corner_radius=radius,
         border_width=1, border_color=theme.glass_edge, **options,
     )

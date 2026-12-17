@@ -24,7 +24,7 @@ _ALIASES = {
     "left": "arrow-left", "log": "logs",
 }
 ICON_NAMES = (
-    "logo", "overview", "activity", "logs", "settings", "server", "restart",
+    "logo", "overview", "activity", "logs", "settings", "palette", "server", "restart",
     "arrow-up", "arrow-right", "arrow-down", "arrow-left", "copy", "check",
     "globe", "connection", "link", "shield", "key", "stop", "download",
 )
@@ -80,6 +80,12 @@ def _draw_icon(name: str, color: str, size: int) -> Image.Image:
         for y in (6, 12, 18):
             circle(4, y, 0.8, filled=True)
             line(((8, y), (20, y)))
+    elif name == "palette":
+        draw.arc(box((2, 2, 22, 22)), start=90, end=360, fill=color, width=round(1.7 * scale))
+        line(((21.4, 12), (21, 14), (19, 15), (15, 15), (13.5, 16.5),
+              (14, 19.5), (13.5, 21), (12, 21.4)))
+        for x, y in ((7, 13), (8, 8), (13, 6), (17, 10)):
+            circle(x, y, 1.25, filled=True)
     elif name == "settings":
         for x, y in ((6, 8), (12, 16), (18, 10)):
             line(((x, 4), (x, 20)))
@@ -179,11 +185,16 @@ def icon_bitmap(name: str, theme: CtkTheme, size: int = 20, *,
 
 
 @lru_cache(maxsize=16)
-def _app_icon(size: int) -> Image.Image:
+def _app_icon(size: int, key: str = "emerald") -> Image.Image:
     if size < 1:
         raise ValueError("Icon size must be positive")
     ui = Path(__file__).resolve().parent
-    for path in (ui / "assets" / "tg_proxy.png", ui.parent / "icon.ico"):
+    from ui.design import normalize_design
+    key = normalize_design(key)
+    paths = [ui / "assets" / "tg_proxy.png", ui.parent / "icon.ico"]
+    if key != "emerald":
+        paths.insert(0, ui / "assets" / f"tg_proxy_{key}.ico")
+    for path in paths:
         try:
             with Image.open(path) as source:
                 return source.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
@@ -203,4 +214,5 @@ def _app_icon(size: int) -> Image.Image:
 
 def app_icon(size: int = 64) -> Image.Image:
     """Return an independent copy of the full-color application mark."""
-    return _app_icon(size).copy()
+    from ui.branding import current_icon
+    return _app_icon(size, current_icon()).copy()

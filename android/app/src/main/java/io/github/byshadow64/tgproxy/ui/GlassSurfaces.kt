@@ -29,16 +29,16 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.byshadow64.tgproxy.ui.theme.LightGlass
+import io.github.byshadow64.tgproxy.ui.theme.LocalGlass
 
 @Composable
 internal fun Modifier.glassAtmosphere(): Modifier {
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.42f
     val base = colors.background
-    val topGlow = if (dark) Color(0xFF129765).copy(alpha = 0.53f) else LightGlass.topGlow
-    val bottomGlow = if (dark) Color(0xFF129765).copy(alpha = 0.36f) else LightGlass.bottomGlow
-    val jade = if (dark) Color(0xFF00CF9D) else Color.White
+    val glass = LocalGlass.current
+    val topGlow = glass.topGlow
+    val bottomGlow = glass.bottomGlow
     // Static light behind the entire window. Nothing here requests animation
     // frames or samples a full-screen blur when the proxy is idle.
     return drawWithCache {
@@ -53,8 +53,8 @@ internal fun Modifier.glassAtmosphere(): Modifier {
             center = Offset(0.85f * size.width, size.height),
             radius = span * 0.48f,
         )
-        val clear = jade.copy(alpha = 0f)
-        val light = jade.copy(alpha = if (dark) 0.20f else 0.42f)
+        val clear = glass.band.copy(alpha = 0f)
+        val light = glass.band.copy(alpha = if (dark) 0.20f else 0.42f)
         val bands = Brush.linearGradient(
             0.08f to clear, 0.22f to light, 0.24f to clear,
             0.66f to clear, 0.76f to light, 0.79f to clear,
@@ -90,11 +90,12 @@ internal fun Modifier.glassSurface(
         tint == colors.error -> colors.errorContainer
         else -> lerp(base, tint, 0.08f)
     }
+    val glass = LocalGlass.current
     val highlight = when {
-        primaryAction -> Color(0xFF5AFFAA)
+        primaryAction -> glass.actionGlint
         !dark -> Color.White
         tint != Color.Unspecified -> tint
-        else -> Color(0xFF47FFC2)
+        else -> glass.rim
     }
     return clip(RoundedCornerShape(radius)).drawWithCache {
         if (size.minDimension <= 0f) return@drawWithCache onDrawWithContent { drawContent() }
@@ -105,12 +106,12 @@ internal fun Modifier.glassSurface(
             else -> 0.84f
         }
         val fill = if (primaryAction && !dark) {
-            Brush.verticalGradient(LightGlass.action)
+            Brush.verticalGradient(glass.action)
         } else if (primaryAction) {
+            val stops = glass.action
             Brush.verticalGradient(
-                0f to Color(0xFF46F299), 0.17f to Color(0xFF078950),
-                0.51f to Color(0xFF00532E), 0.83f to Color(0xFF007242),
-                1f to Color(0xFF32F596),
+                0f to stops[0], 0.17f to stops[1], 0.51f to stops[2],
+                0.83f to stops[3], 1f to stops[4],
             )
         } else {
             Brush.verticalGradient(
@@ -120,9 +121,9 @@ internal fun Modifier.glassSurface(
                 1f to body.copy(alpha = opacity),
             )
         }
-        val glossColor = if (!dark && primaryAction) LightGlass.actionGloss
+        val glossColor = if (!dark && primaryAction) glass.actionGloss
             else Color.White.copy(alpha = if (dark) 0.29f else 0.58f)
-        val glintColor = if (!dark && primaryAction) LightGlass.actionGlint
+        val glintColor = if (!dark && primaryAction) glass.actionGlint
             else highlight.copy(alpha = if (dark) 0.48f else 0.54f)
         val gloss = Brush.radialGradient(
             listOf(glossColor, glossColor.copy(alpha = 0f)),
@@ -175,6 +176,7 @@ internal fun GlassButton(
     content: @Composable RowScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
     val radius = 16.dp
     val shape = RoundedCornerShape(radius)
     val dark = colors.background.luminance() < 0.42f
@@ -192,8 +194,8 @@ internal fun GlassButton(
                 primary -> colors.onPrimary
                 else -> colors.onPrimaryContainer
             },
-            disabledContentColor = if (dark) colors.onSurface.copy(alpha = 0.58f) else LightGlass.disabledInk,
-            disabledContainerColor = if (dark) colors.onSurface.copy(alpha = 0.08f) else LightGlass.disabledFill,
+            disabledContentColor = if (dark) colors.onSurface.copy(alpha = 0.58f) else glass.disabledInk,
+            disabledContainerColor = if (dark) colors.onSurface.copy(alpha = 0.08f) else glass.disabledFill,
         ),
         elevation = null,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -240,12 +242,13 @@ internal fun GlassAlertDialog(
 @Composable
 internal fun glassFieldColors(): TextFieldColors {
     val colors = MaterialTheme.colorScheme
+    val glass = LocalGlass.current
     if (colors.background.luminance() >= 0.42f) return OutlinedTextFieldDefaults.colors(
         focusedContainerColor = colors.surfaceContainerLowest,
         unfocusedContainerColor = colors.surfaceContainerLow,
-        disabledContainerColor = LightGlass.disabledFill,
-        disabledTextColor = LightGlass.disabledInk,
-        disabledLabelColor = LightGlass.disabledInk,
+        disabledContainerColor = glass.disabledFill,
+        disabledTextColor = glass.disabledInk,
+        disabledLabelColor = glass.disabledInk,
         disabledBorderColor = colors.outlineVariant,
         errorContainerColor = colors.errorContainer,
         unfocusedBorderColor = colors.outline,

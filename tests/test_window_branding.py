@@ -10,7 +10,7 @@ from tkinter import TclError
 
 from PIL import Image, ImageChops, ImageStat
 
-from ui import ctk_theme, icons
+from ui import branding, ctk_theme, icons
 from utils.tray_common import load_icon
 
 
@@ -19,6 +19,26 @@ MASTER = ROOT / "ui" / "assets" / "tg_proxy.png"
 
 
 class ApplicationIconTest(unittest.TestCase):
+    def test_icon_changes_independently_of_palette_and_uses_only_packaged_assets(self):
+        self.addCleanup(branding.set_app_icon, branding.current_icon())
+        original_theme = ctk_theme.ctk_theme_for_platform()
+        tray_icons = set()
+        for key in ("emerald", "sapphire", "pearl", "amber"):
+            preview = branding.icon_preview(key)
+            branding.set_app_icon(key)
+            self.assertEqual(original_theme, ctk_theme.ctk_theme_for_platform())
+            self.assertEqual(preview.tobytes(), load_icon().tobytes())
+            tray_icons.add(preview.tobytes())
+            with Image.open(ctk_theme.app_icon_path()) as ico:
+                self.assertTrue({(16, 16), (32, 32), (256, 256)} <= ico.ico.sizes())
+                if key != "emerald":
+                    self.assertEqual(preview.tobytes(), ico.ico.getimage((256, 256)).tobytes())
+        self.assertEqual(len(tray_icons), 4)
+        for key in ("../../unknown", None, [], 7):
+            branding.set_app_icon(key)
+            self.assertEqual(branding.current_icon(), "emerald")
+            self.assertEqual(ctk_theme.app_icon_path(), ROOT / "icon.ico")
+
     def test_tray_and_both_themes_use_full_color_artwork(self):
         with Image.open(MASTER) as source:
             self.assertEqual(source.size, (1024, 1024))

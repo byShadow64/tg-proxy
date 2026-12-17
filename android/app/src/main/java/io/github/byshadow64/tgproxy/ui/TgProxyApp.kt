@@ -112,16 +112,29 @@ import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
 import io.github.byshadow64.tgproxy.core.RouteKind
 import io.github.byshadow64.tgproxy.ConnectionAvailability
+import io.github.byshadow64.tgproxy.ui.theme.Appearance
+import io.github.byshadow64.tgproxy.ui.theme.GlassPalette
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
-import io.github.byshadow64.tgproxy.ui.theme.LightGlass
 import kotlinx.coroutines.launch
 import java.text.NumberFormat
 
-/** Native, system-themed UI. All service effects are dispatched through explicit actions. */
+/** All service effects are dispatched through explicit actions. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: Int = 0) {
-    TgProxyTheme {
+fun TgProxyApp(
+    state: TgProxyUiState,
+    actions: TgProxyActions,
+    updatesRequest: Int = 0,
+    appearance: Appearance = Appearance(),
+    onApplyAppearance: (Appearance) -> Boolean = { true },
+) {
+    TgProxyTheme(appearance) {
+        var showAppearance by rememberSaveable { mutableStateOf(false) }
+        if (showAppearance) {
+            AppearanceDialog(appearance, state.status, state.runningPort, onApplyAppearance) {
+                showAppearance = false
+            }
+        }
         val pager = rememberPagerState(pageCount = { 4 })
         val pageDragging by pager.interactionSource.collectIsDraggedAsState()
         val focus = LocalFocusManager.current
@@ -232,7 +245,12 @@ fun TgProxyApp(state: TgProxyUiState, actions: TgProxyActions, updatesRequest: I
             modifier = Modifier.fillMaxSize().imePadding().glassAtmosphere().testTag("app_root"),
             containerColor = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onBackground,
-            topBar = { if (!hideHeader) AppHeader() },
+            topBar = {
+                if (!hideHeader) AppHeader {
+                    releaseEditor()
+                    showAppearance = true
+                }
+            },
             snackbarHost = { SnackbarHost(feedbackHost, Modifier.testTag("action_feedback")) },
             bottomBar = {
                 if (!compactEditor) GlassTabBar(labels, pager.currentPage, selectTab,
@@ -559,7 +577,7 @@ private fun HelpTopic(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AppHeader() {
+private fun AppHeader(onAppearance: () -> Unit) {
     val resources = LocalContext.current.resources
     // Keep the owner's original artwork intact; decode only a small header thumbnail.
     val brandLogo = remember(resources) {
@@ -570,9 +588,9 @@ private fun AppHeader() {
     }
     Row(
         Modifier.fillMaxWidth().statusBarsPadding()
-            .padding(start = 20.dp, top = 12.dp, end = 16.dp, bottom = 9.dp),
+            .padding(start = 16.dp, top = 10.dp, end = 10.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Image(
             bitmap = brandLogo,
@@ -606,6 +624,7 @@ private fun AppHeader() {
                 )
             }
         }
+        AppearanceButton(onAppearance)
     }
 }
 
@@ -815,6 +834,14 @@ private fun replyStatus(quality: ConnectionQuality): String {
     }
 }
 
+internal fun statusTitles(status: ProxyStatus) = when (status) {
+    ProxyStatus.STOPPED -> R.string.ui_status_stopped to R.string.ui_status_stopped_body
+    ProxyStatus.STARTING -> R.string.ui_status_starting to R.string.ui_status_starting_body
+    ProxyStatus.RUNNING -> R.string.ui_status_running to R.string.ui_status_running_body
+    ProxyStatus.STOPPING -> R.string.ui_status_stopping to R.string.ui_status_stopping_body
+    ProxyStatus.ERROR -> R.string.ui_status_error to R.string.ui_status_error_body
+}
+
 @Composable
 private fun StatusHero(state: TgProxyUiState) {
     val colors = MaterialTheme.colorScheme
@@ -823,13 +850,7 @@ private fun StatusHero(state: TgProxyUiState) {
         ProxyStatus.ERROR -> colors.error
         else -> colors.onSurfaceVariant
     }
-    val titles = when (state.status) {
-        ProxyStatus.STOPPED -> R.string.ui_status_stopped to R.string.ui_status_stopped_body
-        ProxyStatus.STARTING -> R.string.ui_status_starting to R.string.ui_status_starting_body
-        ProxyStatus.RUNNING -> R.string.ui_status_running to R.string.ui_status_running_body
-        ProxyStatus.STOPPING -> R.string.ui_status_stopping to R.string.ui_status_stopping_body
-        ProxyStatus.ERROR -> R.string.ui_status_error to R.string.ui_status_error_body
-    }
+    val titles = statusTitles(state.status)
     Column(
         Modifier.fillMaxWidth()
             .glassSurface(
@@ -1237,7 +1258,7 @@ private fun JournalEvent(entry: JournalEntry) {
 @Composable
 private fun logColor(level: LogLevel): Color = when (level) {
     LogLevel.INFO -> MaterialTheme.colorScheme.primary
-    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else LightGlass.warning
+    LogLevel.WARNING -> if (MaterialTheme.colorScheme.background.luminance() < 0.3f) Color(0xFFE8BE73) else GlassPalette.lightWarning
     LogLevel.ERROR -> MaterialTheme.colorScheme.error
 }
 

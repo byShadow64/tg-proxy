@@ -73,7 +73,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import io.github.byshadow64.tgproxy.ui.theme.LightGlass
+import io.github.byshadow64.tgproxy.ui.theme.GlassPalette
+import io.github.byshadow64.tgproxy.ui.theme.LocalGlass
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -233,12 +234,8 @@ internal fun GlassTabBar(
     val dropTab by rememberUpdatedState(onTabDropped)
     val selectedTint = if (dark) Color.White else colors.onPrimaryContainer
 
-    val railTint = Brush.verticalGradient(
-        listOf(
-            if (dark) Color(0xFF145C47).copy(alpha = 0.85f) else LightGlass.railTop,
-            if (dark) Color(0xFF00271F).copy(alpha = 0.83f) else LightGlass.railBottom,
-        ),
-    )
+    val glass = LocalGlass.current
+    val railTint = Brush.verticalGradient(listOf(glass.railTop, glass.railBottom))
     val railEdge = Brush.verticalGradient(
         listOf(
             Color.White.copy(alpha = if (dark) 0.66f else 0.98f),
@@ -324,15 +321,15 @@ internal fun GlassTabBar(
             ) {
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
                     Box(Modifier.clip(railShape)) {
-                        val platter = if (dark) Color(0xFF006341) else LightGlass.lens
+                        val platter = glass.lens
                         Box(Modifier.matchParentSize().drawBehind {
                             drawRect(platter, alpha = 0.98f * (1f - geometry().lift))
                         })
                         // Keep dark labels legible even as the lens crosses a dark button or graphic.
                         lensBackdrop(Modifier.matchParentSize().graphicsLayer {
-                            alpha = geometry().lift * if (dark) 1f else LightGlass.LENS_BACKDROP_ALPHA
+                            alpha = geometry().lift * if (dark) 1f else GlassPalette.LENS_BACKDROP_ALPHA
                         }) { geometry().lift }
-                        Box(Modifier.matchParentSize().lensSheen(dark) { geometry().lift })
+                        Box(Modifier.matchParentSize().lensSheen(dark, glass.flare) { geometry().lift })
                     }
                 }
                 Row(
@@ -386,7 +383,7 @@ internal fun GlassTabBar(
                     }
                 }
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
-                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark, colors.primary) { geometry().lift })
+                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark, glass.lensEdge) { geometry().lift })
                 }
             }
         }
@@ -411,14 +408,13 @@ private fun GlassLensPlacement(
     }
 }
 
-private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache {
+private fun Modifier.lensSheen(dark: Boolean, flash: Color, lift: () -> Float) = drawWithCache {
     val sheen = Brush.verticalGradient(
         0f to Color.White.copy(alpha = if (dark) 0.19f else 0.36f),
         0.26f to Color.White.copy(alpha = if (dark) 0.045f else 0.09f),
         0.55f to Color.Transparent,
         1f to Color.White.copy(alpha = if (dark) 0.09f else 0.13f),
     )
-    val flash = if (dark) Color(0xFF6DFFBB) else Color.White
     val flare = listOf(flash.copy(alpha = 0.87f), flash.copy(alpha = 0f))
     val r = size.height.coerceAtLeast(1f)
     val upper = Brush.radialGradient(flare, Offset(size.width * 0.24f, -0.07f * r), radius = r * 0.54f)
@@ -443,7 +439,7 @@ private fun Modifier.lensRim(dark: Boolean, accent: Color, lift: () -> Float) = 
         0f to Color.White.copy(alpha = if (dark) 0.56f else 0.78f),
         0.34f to if (dark) Color.White.copy(alpha = 0.15f) else accent.copy(alpha = 0.32f),
         0.66f to if (dark) Color.White.copy(alpha = 0.07f) else accent.copy(alpha = 0.42f),
-        1f to if (dark) Color(0xFFBDFFDC).copy(alpha = 0.88f) else accent.copy(alpha = 0.62f),
+        1f to accent.copy(alpha = if (dark) 0.88f else 0.62f),
     )
     val stroke = Stroke(width)
     onDrawBehind {

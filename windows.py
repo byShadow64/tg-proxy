@@ -77,6 +77,7 @@ from ui.i18n import t
 from ui.update_button import installer_message
 from ui.settings_dialog import SettingsDialog
 from ui.dashboard import build_dashboard
+from ui.design import set_design
 
 _tray_icon: Optional[object] = None
 _config: dict = {}
@@ -525,6 +526,13 @@ def _on_edit_config(icon=None, item=None, *, initial_page="connection") -> None:
                      daemon=True).start()
 
 
+def _refresh_icons() -> None:
+    from ui.ctk_theme import refresh_window_icons
+    refresh_window_icons()
+    if _tray_icon is not None:
+        _tray_icon.icon = load_icon()
+
+
 def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
     def _show() -> None:
         if not ensure_ctk_thread(ctk, _config.get("appearance", "auto")):
@@ -566,6 +574,8 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
                     get_diagnostics_snapshot=lambda: diagnostics_snapshot(_config),
                      get_connection_config=lambda: connection_config(_config),
                     config_path=str(CONFIG_FILE),
+                    persist_appearance=save_config,
+                    on_icon_change=_refresh_icons,
                     on_close=lambda: _dashboard_closed(done),
                 )
                 if _dashboard_logs_requested:
@@ -824,6 +834,10 @@ def run_tray() -> None:
         log.error("Could not load and preserve the proxy configuration (%s)", type(exc).__name__)
         _show_error(t("error.runtime_config"))
         return
+    set_design(_config.get("design"))
+    if Image is not None:
+        from ui.branding import set_app_icon
+        set_app_icon(_config.get("app_icon", "emerald"))
     _migrate_autostart_command()
 
     if is_windows_dark_theme():

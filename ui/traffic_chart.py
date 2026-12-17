@@ -93,8 +93,8 @@ class TrafficChart:
                     ease = fraction * fraction * (3 - 2 * fraction)
                     curve.append((x1 + (x2 - x1) * fraction, y1 + (y2 - y1) * ease))
             line_color = color(self.accent)
-            # Use a translucent, brighter tint below the dark line on light panels.
-            area_color = line_color if mode else ("#16AAE4" if self.series == 1 else "#0CC899")
+            # The fill and the high-contrast trace use separate shades of the same hue.
+            area_color = color(self.theme.upload_fill if self.series == 1 else self.theme.download_fill)
             area = Image.new("L", image.size)
             ImageDraw.Draw(area).polygon([(curve[0][0], bottom), *curve, (curve[-1][0], bottom)], fill=255)
             fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize(image.size)

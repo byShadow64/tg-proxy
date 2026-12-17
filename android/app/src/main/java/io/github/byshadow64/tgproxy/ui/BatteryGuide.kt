@@ -2,7 +2,6 @@ package io.github.byshadow64.tgproxy.ui
 
 import android.os.Build
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -26,7 +25,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -35,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.github.byshadow64.tgproxy.R
+import io.github.byshadow64.tgproxy.ui.theme.LocalAppearance
 import kotlinx.coroutines.launch
 
 private enum class SystemGuide(val label: String, val menu: Int, val title: Int, val hint: Int) {
@@ -240,8 +239,7 @@ private fun BatteryIllustration(system: SystemGuide, page: Int, free: String) {
 
 @Composable
 private fun GuideIcon(modifier: Modifier) {
-    Image(painterResource(R.drawable.tg_proxy_glass), null,
-        modifier.clip(RoundedCornerShape(26)).background(androidx.compose.ui.graphics.Color(0xFF07332E)).padding(2.dp))
+    LauncherPreview(LocalAppearance.current.icon, modifier)
 }
 
 private enum class Mark { NONE, INFO_START, INFO_END, RADIO_ON, RADIO_OFF, CHECK, TARGET }

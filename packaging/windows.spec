@@ -52,6 +52,8 @@ a = Analysis(
            (str(_payload_path), '.'),
            (str(_project_root / 'ui' / 'assets' / 'tg_proxy.png'), 'ui/assets'),
            (str(_project_root / 'ui' / 'assets' / 'byshadow64.png'), 'ui/assets')]
+          + [(str(_project_root / 'ui' / 'assets' / f'tg_proxy_{key}.ico'), 'ui/assets')
+             for key in ('sapphire', 'pearl', 'amber')]
           + [(os.path.join(_i18n_path, name), 'ui/i18n')
              for name in ('__init__.py', 'ru.json', 'en.json')]
           + certifi_datas + paramiko_datas,

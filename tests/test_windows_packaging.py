@@ -91,6 +91,10 @@ class WindowsPackagingTest(unittest.TestCase):
         self.assertIn((str(asset), "ui/assets"), self.analyze.call_args.kwargs["datas"])
         self.assertEqual(self.bundle.call_args.kwargs["icon"], str(ico))
         self.assertIn(("icon.ico", str(ico), "DATA"), self.bundle.call_args.args[4])
+        for name in ("sapphire", "pearl", "amber"):
+            icon = asset.with_name(f"tg_proxy_{name}.ico")
+            self.assertTrue(icon.is_file())
+            self.assertIn((str(icon), "ui/assets"), self.analyze.call_args.kwargs["datas"])
 
     def test_translation_resources_exclude_local_caches_and_untracked_files(self):
         translations = [Path(source) for source, target in
