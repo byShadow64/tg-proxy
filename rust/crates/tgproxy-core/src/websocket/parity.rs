@@ -782,6 +782,39 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
     );
 }
 
+#[test]
+fn android_cold_chat_reaches_remaining_relays_on_retry_within_route_cap() {
+    let mut routes = crate::routes::DirectRoutes::telegram();
+    routes.enable_android();
+    for id in [2, 4] {
+        let route = WebSocketRoute::telegram();
+        let key = DataCenter { id, ..KEY };
+        let mode = WebSocketMode::Android(key);
+        let groups = routes.websocket_groups(key, route.rotation());
+        let first = route.candidates(mode, &groups[0]);
+        assert_eq!(first.len(), MAX_ROUTE_ATTEMPTS);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|target| target.kind == WebSocketKind::Relay)
+                .count(),
+            1
+        );
+        for target in &first {
+            route.cool_down(Some(key), target, route.generation(), false);
+        }
+        let rotated = routes.websocket_groups(key, route.rotation());
+        let retry = route.candidates(mode, &rotated[0]);
+        assert!(retry.len() <= MAX_ROUTE_ATTEMPTS);
+        assert_eq!(retry.len(), groups[0].len() - first.len());
+        assert!(
+            retry
+                .iter()
+                .all(|target| target.kind == WebSocketKind::Relay && !first.contains(target))
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn queued_relay_rechecks_host_limit_without_extending_it() {
     let route = WebSocketRoute::telegram();
@@ -860,6 +893,40 @@ async fn waiting_for_dns_leaves_the_last_dial_slot_for_a_fixed_address() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn last_moment_slot_after_long_queue_does_not_cool_down_the_route() {
+    let route = WebSocketRoute::telegram();
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Destination::fixed(
+        "kws2.web.telegram.org",
+        "/apiws",
+        stalled.local_addr().unwrap(),
+        None,
+    );
+    let routes = [target];
+    let mode = WebSocketMode::Android(DataCenter { media: true, ..KEY });
+    for (pool, count) in [
+        (&route.dial_slots, MAX_DIALS),
+        (&route.media_slots, MAX_DIALS - 1),
+    ] {
+        let held = pool.acquire_many(count as u32).await.unwrap();
+        let start = Instant::now();
+        let race = route.race(mode, &routes, start + SETUP_TIMEOUT, route.generation());
+        tokio::pin!(race);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(race.as_mut().poll(&mut cx).is_pending());
+        advance(SETUP_TIMEOUT - Duration::from_millis(50)).await;
+        drop(held);
+        assert!(race.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(route.dial_slots.available_permits(), MAX_DIALS - 1);
+        assert!(race.await.is_none());
+        assert_eq!(start.elapsed(), SETUP_TIMEOUT);
+        assert_eq!(route.candidates(mode, &routes), vec![&routes[0]]);
+        assert_eq!(route.dial_slots.available_permits(), MAX_DIALS);
+        assert_eq!(route.media_slots.available_permits(), MAX_DIALS - 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn cached_dns_waiting_for_a_dial_slot_does_not_cool_down_the_route() {
     let route = WebSocketRoute::telegram();
     let host = "kws2.example.org";
@@ -913,6 +980,7 @@ async fn resetting_dns_discards_resolved_addresses_while_waiting_for_a_slot() {
         Arc::clone(&connecting),
         WebSocketMode::Android(KEY),
         route.generation(),
+        Instant::now() + SETUP_TIMEOUT,
     );
     tokio::pin!(attempt);
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -945,7 +1013,15 @@ async fn stalled_media_dials_leave_a_chat_slot_and_cancellation_returns_capacity
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
         let mut backlog = Box::pin(futures_util::future::join_all(connecting.iter().map(
-            |started| route.attempt(&target, Arc::clone(started), media_mode, route.generation()),
+            |started| {
+                route.attempt(
+                    &target,
+                    Arc::clone(started),
+                    media_mode,
+                    route.generation(),
+                    Instant::now() + SETUP_TIMEOUT,
+                )
+            },
         )));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(backlog.as_mut().poll(&mut cx).is_pending());

@@ -21,8 +21,19 @@ class HandshakeAndIdleTest {
     private val secret = "31".repeat(16)
 
     @Test fun queuedRequestWakesOnHelperReadyWithoutWaitingForAnotherClientPacket() {
+        verifyQueuedRequest(hex("080000000102030405060708"))
+    }
+
+    @Test fun fragmentedRequestAndLookaheadByteReachHelperExactlyOnce() {
+        // Two full pending blocks, the one-byte EOF probe, then the rest of the same packet.
+        val packet = java.nio.ByteBuffer.allocate(2 * STREAM_CHUNK_BYTES + 12)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(2 * STREAM_CHUNK_BYTES + 8)
+            .put(ByteArray(2 * STREAM_CHUNK_BYTES + 8) { it.toByte() }).array()
+        verifyQueuedRequest(packet, forceLookahead = true)
+    }
+
+    private fun verifyQueuedRequest(first: ByteArray, forceLookahead: Boolean = false) {
         val init = clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2)
-        val first = hex("080000000102030405060708")
         val second = hex("04000000090a0b0c")
         val key = java.security.MessageDigest.getInstance("SHA-256").digest(init.copyOfRange(8, 40) + hex(secret))
         val encrypt = StreamCipher(key, init.copyOfRange(40, 56)).also { it.skipInit() }
@@ -39,7 +50,15 @@ class HandshakeAndIdleTest {
             override fun getInputStream() = object : InputStream() {
                 override fun read(): Int = error("Expected a bulk read")
                 override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
-                    if (prefix.available() > 0) return prefix.read(bytes, offset, length)
+                    if (prefix.available() > 0) {
+                        if (forceLookahead && prefix.available() == 12) {
+                            assertEquals(1, length)
+                            return prefix.read(bytes, offset, length).also { probe.countDown() }
+                        }
+                        if (forceLookahead && prefix.available() == 11) assertEquals("Read beyond the lookahead before setup", 0, readTimeout)
+                        if (readTimeout == 1) maxProbeMs.accumulateAndGet(readTimeout, ::maxOf)
+                        return prefix.read(bytes, offset, if (forceLookahead) minOf(length, 32 * 1024) else length)
+                    }
                     // Report the requested socket wait without relying on scheduler timing.
                     if (readTimeout > 0) {
                         maxProbeMs.accumulateAndGet(readTimeout, ::maxOf)
@@ -268,6 +287,7 @@ class HandshakeAndIdleTest {
                 SessionIo().use { io ->
                     val socket = io.track(Socket("127.0.0.1", server.port)).apply { soTimeout = 3_000 }
                     WebSocketTransport.upgrade(socket, domain, io, keepAliveClock = { 0L }).use { ws ->
+                        assertFalse(ws.proactivePing)
                         assertFalse(ws.claimKeepAlive(TimeUnit.MINUTES.toNanos(5)))
                         ws.keepAlive()
                         assertArrayEquals(byteArrayOf(42), ws.receive())
@@ -299,6 +319,7 @@ class HandshakeAndIdleTest {
                 val socket = io.track(Socket("127.0.0.1", server.port))
                 val now = { clock.get().also { if (Thread.currentThread() !== testThread) pongs.offer(Unit) } }
                 WebSocketTransport.upgrade(socket, "localhost", io, keepAliveClock = now).use { transport ->
+                    assertTrue(transport.proactivePing)
                     val reader = FutureTask<ByteArray?> { transport.receive() }
                     Thread(reader).apply { isDaemon = true; start() }
                     assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(29)))

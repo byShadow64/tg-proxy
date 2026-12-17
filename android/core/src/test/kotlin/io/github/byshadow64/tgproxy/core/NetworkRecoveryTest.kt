@@ -138,6 +138,47 @@ class NetworkRecoveryTest {
         }
     }
 
+    @Test fun sameNetworkRefreshKeepsAQuietHelperStreamAndARealHandoffRetiresIt() {
+        val port = freePort()
+        val secret = "54".repeat(16)
+        val resume = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        TlsFixture.server { peer ->
+            readHelper(peer); readHelper(peer)
+            writeHelper(peer, "OK".toByteArray())
+            assertEquals(64, readHelper(peer).size)
+            writeHelper(peer, ByteArray(32))
+            assertTrue(resume.await(3, TimeUnit.SECONDS))
+            writeHelper(peer, ByteArray(48))
+            assertTrue(finish.await(3, TimeUnit.SECONDS))
+        }.use { server ->
+            val helper = HelperSettings("127.0.0.1", server.port, TlsFixture.pin, "local-fixture-token".repeat(3))
+            ProxyEngine(EngineConfig(port, secret, helper)).use { engine ->
+                engine.start()
+                try {
+                    Socket("127.0.0.1", port).use { client ->
+                        client.soTimeout = 2_000
+                        client.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2))
+                        client.getInputStream().exactly(32)
+                        await { engine.snapshot().replies?.bytes == 32L }
+                        engine.refreshRoutes()
+                        assertEquals(1, engine.snapshot().activeConnections)
+                        resume.countDown()
+                        client.getInputStream().exactly(48)
+                        await { engine.snapshot().replies?.bytes == 80L }
+                        assertEquals(1L, engine.snapshot().helperConnections)
+                        engine.networkChanged()
+                        assertEquals(-1, client.getInputStream().read())
+                        assertEquals(0, engine.snapshot().activeConnections)
+                        assertEquals(0L, engine.snapshot().replies?.bytes)
+                        assertEquals(port, engine.snapshot().port)
+                    }
+                } finally { resume.countDown(); finish.countDown() }
+            }
+            server.assertSuccess()
+        }
+    }
+
     @Test fun changedNetworkClosesStalledSessionsButKeepsListenerPortSecretAndLifecycle() {
         val port = freePort()
         val secret = "53".repeat(16)

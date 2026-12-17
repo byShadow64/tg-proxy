@@ -116,6 +116,9 @@ class CfWebSocketFallbackTests(unittest.IsolatedAsyncioTestCase):
             tcp.assert_awaited_once()
             self.now += 60.0
             self.assertTrue(await self.fallback(4))
+            # The successful dial schedules a background refill. Retire it
+            # while the transport mock is still installed, before teardown.
+            await self.workers.close()
 
         self.assertEqual([call.kwargs['secure'] for call in dial.await_args_list], [True, True])
         self.assertTrue(dial.await_args_list[1].kwargs['path'].endswith('&dc=4'))

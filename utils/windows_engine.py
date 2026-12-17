@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from queue import Empty, Full, Queue
 
+from utils.windows_network import _watch_network
+
 _FRAME_LIMIT = 16 * 1024
 _STARTUP_TIMEOUT = 8.0
 _CONTROL_TIMEOUT = 4.0
@@ -126,15 +128,34 @@ class WindowsEngine:
             process.stdin.close()
 
     def _monitor(self, process, messages, closed, stop_requested, initial):
+        changed = threading.Event()
+
+        def network_changed(online, replaced):
+            if online and replaced:
+                changed.set()
+
+        unregister = _watch_network(network_changed)
+        try:
+            self._control(process, messages, closed, stop_requested, initial, changed)
+        finally:
+            unregister()
+
+    def _control(self, process, messages, closed, stop_requested, initial, changed):
         pending, deadline = "ready", time.monotonic() + _STARTUP_TIMEOUT
         while not stop_requested.is_set():
             try:
                 record = messages.get(timeout=0.1)
             except Empty:
+                if stop_requested.is_set():
+                    break
                 now = time.monotonic()
                 if closed.is_set() or process.poll() is not None:
                     raise RuntimeError("Native proxy connection closed")
-                if now >= deadline:
+                if pending is None and changed.is_set():
+                    changed.clear()
+                    self._send(process, _encode({"schema": 1, "command": "network_changed"}))
+                    pending, deadline = "network_changed", now + _CONTROL_TIMEOUT
+                elif now >= deadline:
                     if pending:
                         raise TimeoutError("Native proxy did not respond")
                     self._send(process, _encode({"schema": 1, "command": "stats"}))
@@ -143,13 +164,13 @@ class WindowsEngine:
             event = record.get("event")
             if event == "error" and record.get("code") == "address_in_use":
                 raise OSError(errno.EADDRINUSE, "Proxy port is already in use")
-            if event != pending:
+            if pending is None or event != pending:
                 raise RuntimeError("Native proxy returned an unexpected response")
             if event == "ready":
                 if record.get("address") != self.address:
                     raise RuntimeError("Native proxy bound an unexpected address")
                 self.ready.set()
-            else:
+            elif event == "stats":
                 if record.get("ready") is not True:
                     raise RuntimeError("Native proxy listener stopped")
                 self._apply_stats(record, initial)

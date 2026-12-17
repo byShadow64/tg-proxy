@@ -19,6 +19,7 @@ if __name__ == '__main__' and (__package__ is None or __package__ == ''):
         sys.path.insert(0, _repo_root)
     __package__ = 'proxy'
 
+from utils.windows_network import _watch_network
 from .utils import *
 from .stats import stats
 from .config import (proxy_config, parse_dc_ip_list, start_cfproxy_domain_refresh,
@@ -585,8 +586,32 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
 
     log_stats_task = asyncio.create_task(log_stats())
 
-    await ws_pool.warmup()
-    await cf_worker_pool.warmup()
+    async def warmup():
+        await ws_pool.warmup()
+        await cf_worker_pool.warmup()
+
+    await warmup()
+    loop = asyncio.get_running_loop()
+    refill_task = None
+
+    def refresh_routes(online):
+        nonlocal helper_routes, refill_task
+        if stopping or (stop_event is not None and stop_event.is_set()):
+            return
+        if refill_task is not None and not refill_task.done():
+            refill_task.cancel()
+        # Existing relays own their sockets and route observations. Only
+        # future clients should see the new selection and fresh idle pool.
+        if helper_routes is not None:
+            helper_routes = HelperRoutes()
+        reset_tcp_backoff()
+        ws_pool.reset()
+        cf_worker_pool.reset(preserve_backoff=True)
+        if online:
+            refill_task = asyncio.create_task(warmup())
+
+    def network_changed(online, replaced):
+        loop.call_soon_threadsafe(refresh_routes, online)
 
     async def _quiet_cancel(t):
         if not t.done():
@@ -599,6 +624,7 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
     # start_server already accepts connections. Cancelling serve_forever()
     # would wait for all old clients before we could bind the new listener.
     stop_task = watchdog_task = None
+    unregister = _watch_network(network_changed)
     try:
         if stop_event is not None:
             stop_task = asyncio.create_task(stop_event.wait())
@@ -652,13 +678,14 @@ async def _run(stop_event: Optional[asyncio.Event] = None, *, client_owner=None)
                         proxy_config.host, proxy_config.port)
     finally:
         stopping = True
+        unregister()
         stop_cfproxy_domain_refresh()
         server.close()
         clients = list(_client_tasks)
         for task in clients:
             task.cancel()
         await asyncio.gather(*clients, return_exceptions=True)
-        for task in (watchdog_task, stop_task):
+        for task in (watchdog_task, stop_task, refill_task):
             if task is not None:
                 await _quiet_cancel(task)
         await server.wait_closed()

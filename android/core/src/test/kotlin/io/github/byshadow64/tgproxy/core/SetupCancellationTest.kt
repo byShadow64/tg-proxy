@@ -162,6 +162,11 @@ class SetupCancellationTest {
         assertSetupCancelled(ByteArray(8))
     }
 
+    @Test fun disconnectAfterTwoFullChunksStillCancelsSetupAndFreesTheOnlySlot() {
+        // Even a single write must take at least two reads. The relay never becomes ready.
+        assertSetupCancelled(ByteArray(2 * STREAM_CHUNK_BYTES))
+    }
+
     private fun assertSetupCancelled(queued: ByteArray) {
         val dialing = CountDownLatch(1)
         val peerClosed = CountDownLatch(1)
@@ -184,6 +189,8 @@ class SetupCancellationTest {
                 }
                 assertTrue("The peer's disconnect must abort its pending upstream dial", peerClosed.await(1, TimeUnit.SECONDS))
                 await { engine.snapshot().activeConnections == 0 }
+                assertEquals(0L, engine.snapshot().bytesUp)
+                Socket("127.0.0.1", port).use { await { engine.snapshot().activeConnections == 1 } }
             }
             server.assertSuccess()
         }

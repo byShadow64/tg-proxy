@@ -17,6 +17,17 @@ from .utils import ws_domains, DC_DEFAULT_IPS, DC_TEST_IPS, WS_PATH, WS_PATH_TES
 log = logging.getLogger('tg-mtproto-proxy')
 
 
+def _cancel_tasks(tasks, retiring):
+    # A route change can start a fresh refill before the old dials finish
+    # closing. Keep them owned until completion, including during Stop.
+    loop = asyncio.get_running_loop()
+    for task in tasks:
+        if not task.done() and task.get_loop() is loop:
+            retiring.add(task)
+            task.add_done_callback(retiring.discard)
+            task.cancel()
+
+
 class CfWebSocketBackoff:
     MAX_RATE_LIMIT_PAUSE = 300.0
 
@@ -77,6 +88,7 @@ class _WsPool:
         self._idle: Dict[Tuple[int, bool, bool], deque] = {}
         self._refilling: Dict[Tuple[int, bool, bool], asyncio.Task] = {}
         self._rotating: Dict[Tuple[int, bool, bool], asyncio.Task] = {}
+        self._retiring = set()
         self._refill_failures: Dict[Tuple[int, bool, bool], int] = {}
         self._refill_after: Dict[Tuple[int, bool, bool], float] = {}
         self.try_fronting_first = False
@@ -277,10 +289,7 @@ class _WsPool:
         log.info("WS pool warmup started for %d DC(s)", len(proxy_config.dc_redirects))
 
     def reset(self):
-        loop = asyncio.get_running_loop()
-        for task in list(self._rotating.values()) + list(self._refilling.values()):
-            if not task.done() and task.get_loop() is loop:
-                task.cancel()
+        _cancel_tasks([*self._rotating.values(), *self._refilling.values()], self._retiring)
         for bucket in self._idle.values():
             for ws, _ in bucket:
                 try:
@@ -295,9 +304,8 @@ class _WsPool:
         self.try_fronting_first = False
 
     async def close(self):
-        tasks = list(self._rotating.values()) + list(self._refilling.values())
         self.reset()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self._retiring, return_exceptions=True)
 
 
 class _CfWorkerPool:
@@ -307,6 +315,7 @@ class _CfWorkerPool:
     def __init__(self):
         self._idle: Dict[int, deque] = {}
         self._refilling: Dict[int, asyncio.Task] = {}
+        self._retiring = set()
         self._backoff = CfWebSocketBackoff(60.0)
 
     async def get(self, dc: int, fallback_dst: str,
@@ -436,11 +445,8 @@ class _CfWorkerPool:
 
         log.info("CF worker pool warmup started for %d DC(s)", len(cf_fallbacks))
 
-    def reset(self):
-        loop = asyncio.get_running_loop()
-        for task in self._refilling.values():
-            if not task.done() and task.get_loop() is loop:
-                task.cancel()
+    def reset(self, *, preserve_backoff=False):
+        _cancel_tasks(self._refilling.values(), self._retiring)
         for bucket in self._idle.values():
             for ws, _, _ in bucket:
                 try:
@@ -449,12 +455,12 @@ class _CfWorkerPool:
                     log.debug("CF worker pool close failed: %r", exc)
         self._idle.clear()
         self._refilling.clear()
-        self._backoff.reset()
+        if not preserve_backoff:
+            self._backoff.reset()
 
     async def close(self):
-        tasks = list(self._refilling.values())
         self.reset()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*self._retiring, return_exceptions=True)
 
 
 ws_pool = _WsPool()

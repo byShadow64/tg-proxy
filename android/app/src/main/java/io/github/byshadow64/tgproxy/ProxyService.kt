@@ -309,8 +309,10 @@ class ProxyService : Service() {
                             updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
                             sampleRequests.trySend(Unit)
                         }
-                        EventCode.CONNECTION_CLOSED ->
+                        EventCode.CONNECTION_CLOSED -> {
                             updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
+                            if (event.activeConnections == 0) sampleRequests.trySend(Unit)
+                        }
                         EventCode.STOPPED -> sampleRequests.trySend(Unit)
                         else -> Unit
                     }
@@ -356,11 +358,10 @@ class ProxyService : Service() {
                         if (run == generation.get() && engine.get() === next && replies === replySampler &&
                             AppRuntime.state.value.status == ProxyStatus.RUNNING) AppRuntime.metrics(stats, replies.sample(stats))
                     }
-                    if (stats.activeConnections == 0 && AppRuntime.visibleMainActivities.value == 0) {
-                        // No need to tick every second just to age an off-screen graph.
-                        // Opening a connection or returning to the app interrupts the wait.
-                        withTimeoutOrNull(IDLE_SAMPLE_MS) { sampleRequests.receive() }
-                    } else delay(LIVE_SAMPLE_MS)
+                    val period = wakePolicy.sampleIntervalMs(AppRuntime.visibleMainActivities.value > 0)
+                    if (period == NetworkWakePolicy.LIVE_SAMPLE_MS) delay(period)
+                    // A new connection, the last close or a visible activity interrupts a quiet wait.
+                    else withTimeoutOrNull(period) { sampleRequests.receive() }
                 } }
             } catch (e: Exception) {
                 stopEngine()
@@ -521,7 +522,5 @@ class ProxyService : Service() {
         internal const val ACTION_RESTORE_AFTER_UPDATE = "io.github.byshadow64.tgproxy.RESTORE_AFTER_UPDATE"
         private const val CHANNEL = "tgproxy.connection"
         private const val NOTIFICATION = 1
-        private const val LIVE_SAMPLE_MS = 1_000L
-        private const val IDLE_SAMPLE_MS = 5_000L
     }
 }

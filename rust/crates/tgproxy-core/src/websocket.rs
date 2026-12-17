@@ -421,7 +421,13 @@ impl WebSocketRoute {
         loop {
             if active.is_empty() {
                 let (target, connecting) = attempts.get(next)?;
-                active.push(self.attempt(target, Arc::clone(connecting), mode, generation));
+                active.push(self.attempt(
+                    target,
+                    Arc::clone(connecting),
+                    mode,
+                    generation,
+                    deadline,
+                ));
                 next += 1;
                 hedge = Instant::now() + CONNECT_HEDGE;
             }
@@ -448,7 +454,7 @@ impl WebSocketRoute {
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
                     let (target, connecting) = &attempts[next];
-                    active.push(self.attempt(target, Arc::clone(connecting), mode, generation));
+                    active.push(self.attempt(target, Arc::clone(connecting), mode, generation, deadline));
                     next += 1;
                     hedge = Instant::now() + CONNECT_HEDGE;
                 }
@@ -462,6 +468,7 @@ impl WebSocketRoute {
         connecting: Arc<AtomicBool>,
         mode: WebSocketMode,
         generation: u64,
+        deadline: Instant,
     ) -> Option<(&'a Destination, io::Result<Socket>)> {
         let key = mode.key();
         // DNS has its own bounded workers and shared lookups. A stalled lookup
@@ -485,6 +492,7 @@ impl WebSocketRoute {
         };
         // Wait on the media quota first. Queuing on the shared semaphore
         // would otherwise let media take the last permit ahead of a chat.
+        let queued_at = Instant::now();
         let media_slots = key.is_some_and(|dc| dc.media).then_some(&self.media_slots);
         let _media = match media_slots {
             Some(slots) => Some(slots.acquire().await.expect("media setup pool")),
@@ -496,7 +504,14 @@ impl WebSocketRoute {
         if !self.can_attempt(key, target, generation) {
             return None;
         }
-        connecting.store(true, Ordering::Relaxed);
+        // A slot released near the deadline may still give us a quick win.
+        // If a local queue cost at least one hedge interval and left less
+        // than one address attempt, don't blame the host for the global
+        // timeout. An explicit error (including HTTP 429) still counts.
+        let now = Instant::now();
+        let count_timeout = now - queued_at < ADDRESS_HEDGE
+            || deadline.saturating_duration_since(now) >= ADDRESS_ATTEMPT;
+        connecting.store(count_timeout, Ordering::Relaxed);
         let result = self
             .connect(target, mode.streaming(), media_slots, addresses)
             .await;
@@ -509,17 +524,15 @@ impl WebSocketRoute {
         state.generation == generation && state.allows(key, target, Instant::now())
     }
 
-    async fn connect(
-        &self,
-        destination: &Destination,
-        streaming: bool,
-        media_slots: Option<&Semaphore>,
-        addresses: &[SocketAddr],
-    ) -> io::Result<Socket> {
-        let peer =
-            connect_resolved(addresses, &self.dial_slots, media_slots, TcpStream::connect).await?;
+    async fn connect_tls(
+        address: SocketAddr,
+        kind: WebSocketKind,
+        connector: &TlsConnector,
+        name: ServerName<'static>,
+    ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let peer = TcpStream::connect(address).await?;
         peer.set_nodelay(true)?;
-        if destination.kind == WebSocketKind::Direct {
+        if kind == WebSocketKind::Direct {
             // Some Telegram API endpoints close the socket on a client Ping.
             let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
             #[cfg(any(
@@ -533,6 +546,16 @@ impl WebSocketRoute {
                 .with_retries(3);
             let _ = SockRef::from(&peer).set_tcp_keepalive(&keepalive);
         }
+        connector.connect(name, peer).await
+    }
+
+    async fn connect(
+        &self,
+        destination: &Destination,
+        streaming: bool,
+        media_slots: Option<&Semaphore>,
+        addresses: &[SocketAddr],
+    ) -> io::Result<Socket> {
         let origin = ServerName::try_from(destination.domain.clone()).map_err(invalid_name)?;
         let (tls, name) = match destination.alternate_sni {
             None => (Arc::clone(&self.tls), origin),
@@ -553,7 +576,14 @@ impl WebSocketRoute {
                 )
             }
         };
-        let secured = TlsConnector::from(tls).connect(name, peer).await?;
+        // A listening TCP port may never complete TLS. Require a verified
+        // transport before picking an IP. Only that IP receives the Upgrade,
+        // so an HTTP 429 can never trigger a retry on another address.
+        let connector = TlsConnector::from(tls);
+        let secured = connect_resolved(addresses, &self.dial_slots, media_slots, |address| {
+            Self::connect_tls(address, destination.kind, &connector, name.clone())
+        })
+        .await?;
         let mut request = format!("wss://{}{}", destination.domain, destination.path)
             .into_client_request()
             .map_err(ws_error)?;
@@ -681,15 +711,24 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
         ));
     }
     // The caller already owns one dial slot and the overall setup deadline.
-    // Race only TCP connects. Dropping the futures closes the losing sockets
-    // before TLS or any application bytes can be sent.
+    // Drop losing transports before any HTTP or application bytes are sent.
+    let remaining = AtomicUsize::new(addresses.len());
     let attempt = |index: usize| {
         let open = connect(addresses[index]);
+        let remaining = &remaining;
         async move {
             if index + 1 == addresses.len() {
                 return open.await;
             }
-            timeout(ADDRESS_ATTEMPT, open).await.map_err(timed_out)?
+            // A faster hedge may already have exhausted all alternatives.
+            // In that case keep the only viable handshake alive until the
+            // original setup deadline, without restarting it.
+            tokio::pin!(open);
+            match timeout(ADDRESS_ATTEMPT, &mut open).await {
+                Ok(result) => result,
+                Err(_) if remaining.load(Ordering::Relaxed) == 1 => open.await,
+                Err(error) => Err(timed_out(error)),
+            }
         }
     };
     // Drop active sockets before returning the extra permit, including on cancellation.
@@ -708,6 +747,7 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
                     Err(error) if active.is_empty() && next == addresses.len() => return Err(error),
                     Err(_) => {}
                 }
+                remaining.fetch_sub(1, Ordering::Relaxed);
                 spare.take();
                 if active.is_empty() {
                     active.push(attempt(next));
@@ -1459,16 +1499,7 @@ mod tests {
         assert_eq!(bytes.len(), MAX_HEADERS + 3);
     }
 
-    // Tungstenite's handshake callback fixes the error type to a full HTTP response.
-    #[allow(clippy::result_large_err)]
-    pub(super) async fn serve_test_socket(
-        extension: bool,
-        expected_sni: &'static str,
-    ) -> (
-        Destination,
-        RootCertStore,
-        tokio::task::JoinHandle<io::Result<TestSocket>>,
-    ) {
+    fn test_tls() -> (RootCertStore, TlsAcceptor) {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["kws2.web.telegram.org".into()]).unwrap();
         let mut roots = RootCertStore::empty();
@@ -1486,11 +1517,25 @@ mod tests {
             )),
         )
         .unwrap();
+        (roots, TlsAcceptor::from(Arc::new(config)))
+    }
+
+    // Tungstenite's handshake callback fixes the error type to a full HTTP response.
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn serve_test_socket(
+        extension: bool,
+        expected_sni: &'static str,
+    ) -> (
+        Destination,
+        RootCertStore,
+        tokio::task::JoinHandle<io::Result<TestSocket>>,
+    ) {
+        let (roots, acceptor) = test_tls();
         let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = relay.local_addr().unwrap();
         let serving = tokio::spawn(async move {
             let (socket, _) = relay.accept().await.unwrap();
-            let tls = TlsAcceptor::from(Arc::new(config)).accept(socket).await?;
+            let tls = acceptor.accept(socket).await?;
             assert_eq!(tls.get_ref().1.server_name(), Some(expected_sni));
             let session =
                 accept_hdr_async(tls, move |request: &Request, mut response: Response| {
@@ -1674,6 +1719,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dns_second_address_can_win_when_first_accepts_tcp_but_stalls_tls() {
+        timeout(Duration::from_secs(4), async {
+            let (mut target, roots, serving) =
+                serve_binary_upgrade(false, "kws2.web.telegram.org").await;
+            let ready = target.address.take().unwrap();
+            let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first = stalled.local_addr().unwrap();
+            let route = WebSocketRoute::with_roots(roots);
+            route
+                .resolver
+                .resolve(&target.domain, move |_| Ok(vec![first, ready]))
+                .await
+                .unwrap();
+            let peer = async {
+                let (mut socket, _) = stalled.accept().await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), 0x16);
+                let mut rest = Vec::new();
+                if let Err(error) = socket.read_to_end(&mut rest).await {
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+                }
+            };
+            let mode = WebSocketMode::Android(DataCenter {
+                id: 2,
+                test: false,
+                media: true,
+            });
+            let group = [target];
+            let (opened, ()) = tokio::join!(route.open(mode, &group, &[0x5a; INIT_LEN]), peer);
+            assert!(opened.unwrap().is_some());
+            assert_eq!(serving.await.unwrap().unwrap(), [0x5a; INIT_LEN]);
+            assert_eq!(route.candidates(mode, &group), vec![&group[0]]);
+            assert_eq!(route.dial_slots.available_permits(), MAX_DIALS);
+            assert_eq!(route.media_slots.available_permits(), MAX_DIALS - 1);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_429_stops_the_whole_host_without_retrying_another_address() {
+        timeout(Duration::from_secs(4), async {
+            let (roots, acceptor) = test_tls();
+            let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addresses = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
+            let route = WebSocketRoute::with_roots(roots);
+            let host = "kws2.web.telegram.org";
+            route
+                .resolver
+                .resolve(host, move |_| Ok(addresses))
+                .await
+                .unwrap();
+            // Prevent a speculative second TLS dial, even on a slow test host.
+            let _held = route
+                .dial_slots
+                .acquire_many((MAX_DIALS - 1) as u32)
+                .await
+                .unwrap();
+            let peer = async {
+                let (socket, _) = first.accept().await.unwrap();
+                let mut tls = acceptor.accept(socket).await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(tls.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET /apiws HTTP/1.1\r\n"));
+                tls.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+            };
+            let group = [Destination::dns(
+                host.into(),
+                "/apiws".into(),
+                WebSocketKind::Relay,
+            )];
+            let key = DataCenter {
+                id: 2,
+                test: false,
+                media: false,
+            };
+            let (opened, ()) = tokio::join!(
+                route.open(WebSocketMode::Android(key), &group, &[0x5a; INIT_LEN]),
+                peer
+            );
+            assert!(opened.unwrap().is_none());
+            let media = WebSocketMode::Android(DataCenter { media: true, ..key });
+            assert!(route.candidates(media, &group).is_empty());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(second.poll_accept(&mut cx).is_pending());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn deadline_closes_a_started_dial_and_excludes_a_queued_dial_from_cooldown() {
         timeout(Duration::from_secs(4), async {
             let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1802,6 +1943,30 @@ mod tests {
         assert!(started.elapsed() < SETUP_TIMEOUT - Duration::from_secs(2));
         assert_eq!(slots.available_permits(), 4);
         assert_eq!(live.available_permits(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_slow_transport_stays_viable_after_all_other_addresses_refuse() {
+        let addresses = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let slots = Semaphore::new(1);
+        let start = Instant::now();
+        let slow_tls = ADDRESS_ATTEMPT + ADDRESS_HEDGE;
+        let result = timeout(
+            SETUP_TIMEOUT,
+            connect_resolved(&addresses, &slots, None, |addr| async move {
+                if addr.port() != 1 {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                tokio::time::sleep(slow_tls).await;
+                Ok(addr)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, addresses[0]);
+        assert_eq!(start.elapsed(), slow_tls);
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]

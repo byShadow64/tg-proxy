@@ -233,6 +233,52 @@ class EngineLifecycleTest {
             await { engine.snapshot().activeConnections == 0 && watchdog.queue.isEmpty() }
         }
     }
+
+    @Test fun onlyQuietEstablishedSocketsBackOffAndChildDeadlinesWakeTheWatchdog() {
+        val port = freePort()
+        val secret = "09".repeat(16)
+        val connected = java.util.concurrent.CompletableFuture<SessionIo>()
+        val release = CountDownLatch(1)
+        val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { _, io ->
+            object : BinaryTransport {
+                override fun send(bytes: ByteArray) { connected.complete(io) }
+                override fun receive(): ByteArray? { release.await(); return null }
+                override fun close() { io.close() }
+            }
+        }
+        ProxyEngine(EngineConfig(port, secret), connector).use { engine ->
+            engine.start()
+            val run = engine.javaClass.getDeclaredField("run").apply { isAccessible = true }.get(engine)
+            val period = run.javaClass.getDeclaredField("watchdogPeriodMs").apply { isAccessible = true }
+            fun interval() = synchronized(run) { period.getLong(run) }
+            try {
+                Socket("127.0.0.1", port).use { quiet ->
+                    quiet.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2))
+                    val io = connected.get(2, TimeUnit.SECONDS)
+                    await { interval() == IDLE_WATCHDOG_MS }
+                    io.child().use { child ->
+                        child.operation("connect", 100) {
+                            assertEquals("A short operation must wake the timer before blocking", 100L, interval())
+                        }
+                        await { interval() == IDLE_WATCHDOG_MS }
+                        child.expectFirstReply()
+                        await { interval() == 100L }
+                        child.receivedFirstReply()
+                        await { interval() == IDLE_WATCHDOG_MS }
+                    }
+                    Socket("127.0.0.1", port).use {
+                        await { engine.snapshot().activeConnections == 2 }
+                        assertEquals(100L, interval())
+                    }
+                    await { interval() == IDLE_WATCHDOG_MS }
+                    assertEquals(1, engine.snapshot().activeConnections)
+                    assertEquals(0L, engine.snapshot().bytesUp)
+                    assertFalse(io.closed)
+                }
+            } finally { release.countDown() }
+            await { interval() == 0L }
+        }
+    }
 }
 
 internal fun freePort(): Int = ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { it.localPort }
