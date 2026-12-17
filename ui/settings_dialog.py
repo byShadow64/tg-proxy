@@ -4,9 +4,9 @@ import logging
 import threading
 from copy import deepcopy
 
-from tkinter import messagebox
+from tkinter import Misc, messagebox
 
-from ui.settings_form import validate_config_form
+from ui.settings_form import _appearance_from_cfg, validate_config_form
 from ui.i18n import set_language, t
 from ui.settings import prepare_settings
 from utils.logging_setup import apply_logging_verbosity
@@ -33,6 +33,12 @@ class SettingsDialog:
         self.apply_autostart = apply_autostart
         self.read_autostart = read_autostart
         self.closed = False
+        if isinstance(root, Misc):
+            root.bind("<<AppearanceSaved>>", self._sync_appearance, add="+")
+
+    def _sync_appearance(self, _event):
+        if not self.closed and self.widgets.appearance_var is not None:
+            self.widgets.appearance_var.set(_appearance_from_cfg(self.config.get("appearance", "auto")))
 
     def cancel(self):
         if self.closed:

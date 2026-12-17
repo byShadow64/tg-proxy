@@ -8,8 +8,58 @@ from __future__ import annotations
 
 from functools import lru_cache
 from math import exp, hypot
+from typing import NamedTuple
 
-from PIL import Image, ImageChops, ImageTk
+from PIL import Image, ImageChops, ImageColor, ImageTk
+
+from ui.design import current_design, normalize_design
+
+
+class _Optics(NamedTuple):
+    # Corner lights run left-to-right, top-to-bottom. The lower right
+    # reflection on raised controls catches a little more light.
+    panel: tuple[str, str, str, str]
+    primary: tuple[str, str, str, str]
+    raised_tip: str
+    ambient: str
+
+
+_LIGHTS = {
+    "emerald": (
+        _Optics(("#FFFFFF", "#E0FFFC", "#B1D2E0", "#70C8C9"),
+                ("#CBFFEC", "#1CB7A6", "#003F35", "#025F5C"), "#70C8C9", "#24C5AD"),
+        _Optics(("#D7FFE3", "#66F4C2", "#2EFC9E", "#18E2BE"),
+                ("#F8FFFD", "#A8FFE5", "#00A478", "#00C595"), "#44FFCB", "#23EDAA"),
+    ),
+    "sapphire": (
+        _Optics(("#FFFFFF", "#E3F8FF", "#88B2F6", "#537EFF"),
+                ("#CBFAFF", "#59A9FF", "#001A7D", "#187AFF"), "#459DFF", "#498BFF"),
+        _Optics(("#DAEEFF", "#7BBAFF", "#356FFF", "#3985FF"),
+                ("#F2FEFF", "#82CFFF", "#003BDB", "#177CFF"), "#64CFFF", "#2075FF"),
+    ),
+    "pearl": (
+        _Optics(("#FFFFFF", "#FFFCFF", "#B49AE8", "#956AF3"),
+                ("#FEF0FF", "#CB8BFF", "#5F20AD", "#A25CFF"), "#AA74FF", "#AA74FF"),
+        _Optics(("#FFF2FF", "#D7A6FF", "#904BFF", "#B666FF"),
+                ("#FFF8FF", "#FFDEFF", "#6F2DBF", "#B152EB"), "#E5A4FF", "#AF61FF"),
+    ),
+    "amber": (
+        _Optics(("#FFFFFF", "#FFF2DF", "#EBAB7F", "#E57229"),
+                ("#FFF2D6", "#FFA455", "#802500", "#E45105"), "#FF924D", "#FF9041"),
+        _Optics(("#FFEADC", "#F8B592", "#CF6C36", "#FA7D31"),
+                ("#FFF9D8", "#FFCD8A", "#BB3E00", "#FF6A09"), "#FFB584", "#FF761E"),
+    ),
+}
+
+
+@lru_cache(maxsize=24)
+def _corner_lights(optics, raised, primary):
+    colors = optics.primary if primary else optics.panel
+    if raised and not primary:
+        colors = (*colors[:3], optics.raised_tip)
+    light = Image.new("RGB", (2, 2))
+    light.putdata(tuple(map(ImageColor.getrgb, colors)))
+    return light
 
 
 @lru_cache(maxsize=32)
@@ -64,40 +114,33 @@ def _ambient_light():
     return Image.frombytes("L", (128, 48), bytes(data))
 
 
-def lens(size, radius, scale, dark, raised, primary=False, ambient=False):
+def lens(size, radius, scale, dark, raised, primary=False, ambient=False, design="emerald"):
     """A transparent overlay. The flat center preserves native text contrast."""
+    design = normalize_design(design)
     radius = max(1, min(round(radius * scale), min(size) // 2))
-    rim = _rim(size, radius, min(radius, (12 if raised else 20) * scale), scale)
+    depth = 12 if raised else 20 if design == "emerald" else 15
+    rim = _rim(size, radius, min(radius, depth * scale), scale)
     lighting = Image.new("L", (8, 3))
     lighting.putdata((
         84, 105, 57, 34, 20, 33, 54, 72,
         34, 24, 21, 14, 14, 24, 31, 36,
         46, 34, 26, 32, 48, 69, 84, 105,
     ))
+    if design != "emerald":
+        # A narrower, brighter rim leaves room for opaque native labels.
+        lighting = lighting.point(lambda x: x * 1.45)
     if raised:
         lighting = lighting.point(lambda x: 24 + x * .93)
     if primary:
         lighting = lighting.point(lambda x: 60 + x * 1.35)
     strength = ImageChops.multiply(rim, lighting.resize(size))
-    light = Image.new("RGB", (2, 2), "white")
-    if primary:
-        light.putdata(((248, 255, 253), (168, 255, 229),
-                       (0, 164, 120), (0, 197, 149)) if dark else
-                      ((203, 255, 236), (28, 183, 166),
-                       (0, 63, 53), (2, 95, 92)))
-    elif dark:
-        light.putdata(((215, 255, 227), (102, 244, 194),
-                       (46, 252, 158), (68, 255, 203) if raised else (24, 226, 190)))
-    else:
-        # A cool lower reflection keeps the rim visible against white cards.
-        light.putdata(((255, 255, 255), (224, 255, 252),
-                       (177, 210, 224), (112, 200, 201)))
-    surface = light.resize(size)
+    optics = _LIGHTS[design][dark]
+    surface = _corner_lights(optics, raised, primary).resize(size)
     surface.putalpha(strength)
     # Keep the wash away from opaque controls as the viewport narrows.
     amount = max(0, min(1, (size[0] / scale - 710) / 58))
     if ambient and amount:
-        wash = Image.new("RGB", size, "#23edaa" if dark else "#24C5AD")
+        wash = Image.new("RGB", size, optics.ambient)
         wash.putalpha(_ambient_light().point(lambda v: v * amount).resize(size))
         surface = Image.alpha_composite(wash, surface)
     return surface
@@ -110,6 +153,11 @@ class _Glass:
 
     def _draw(self, no_color_updates=False):
         super()._draw(no_color_updates)
+        self._reflect()
+
+    def set_glass_design(self, design):
+        """Retint a preview without applying the pending theme to other windows."""
+        self._design = normalize_design(design)
         self._reflect()
 
     def _reflect(self):
@@ -126,7 +174,7 @@ class _Glass:
                 self._reflection = self._reflection_key = None
             return
         key = (size, self._corner_radius, scale, self._get_appearance_mode() == "dark",
-               raised, self._primary, self._ambient)
+               raised, self._primary, self._ambient, self._design)
         if key != self._reflection_key:
             self._reflection = ImageTk.PhotoImage(lens(*key), master=self._canvas)
             self._canvas.delete("lens")
@@ -151,11 +199,17 @@ class _Glass:
         super().destroy()
 
 
-@lru_cache(maxsize=8)
-def glass(widget, *, primary=False, ambient=False):
-    """Specialize the supplied CTk type without modifying the toolkit globally."""
+def glass(widget, *, primary=False, ambient=False, design=None):
+    """Keep the original tint on existing windows and independent previews."""
+    key = current_design() if design is None else normalize_design(design)
+    return _glass_class(widget, primary, ambient, key)
+
+
+@lru_cache(maxsize=32)
+def _glass_class(widget, primary, ambient, design):
     class GlassWidget(_Glass, widget):
         _primary = primary
         _ambient = ambient
+        _design = design
 
     return GlassWidget

@@ -16,17 +16,22 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.byshadow64.tgproxy.ui.TgProxyActions
 import io.github.byshadow64.tgproxy.ui.TgProxyApp
 import io.github.byshadow64.tgproxy.ui.TelegramProxyLink
 import io.github.byshadow64.tgproxy.ui.HelperIpLink
 import io.github.byshadow64.tgproxy.ui.ProxyLinkParser
+import io.github.byshadow64.tgproxy.ui.theme.AppearancePreferences
 
 class MainActivity : ComponentActivity() {
     private val connectionMonitor by lazy { ConnectionMonitor(this) }
@@ -50,9 +55,18 @@ class MainActivity : ComponentActivity() {
         }
         acceptLaunchIntent(intent)
         setContent {
+            val preferences = remember { AppearancePreferences(getSharedPreferences("appearance", MODE_PRIVATE)) }
+            var appearance by remember { mutableStateOf(preferences.read(LauncherIcons.current(this))) }
+            val dark = appearance.theme.isDark(isSystemInDarkTheme())
+            LaunchedEffect(dark) {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
             val updateState = UpdateManager.state.collectAsStateWithLifecycle().value
             val connection = connectionMonitor.state.collectAsStateWithLifecycle().value
-            androidx.compose.runtime.LaunchedEffect(updateState.phase) {
+            LaunchedEffect(updateState.phase) {
                 if (updateState.phase == UpdatePhase.CONFIRM && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) openUpdateInstaller(automatic = true)
             }
             val state = AppRuntime.state.collectAsStateWithLifecycle().value.copy(
@@ -115,7 +129,17 @@ class MainActivity : ComponentActivity() {
                     clipboard.setPrimaryClip(ClipData.newPlainText("TG Proxy", AppRuntime.journalReport()))
                     AppRuntime.showMessage(R.string.service_report_copied)
                 },
-            ), updatesRequest)
+            ), updatesRequest, appearance) { next ->
+                if (appearance.icon != next.icon && !LauncherIcons.apply(this, next.icon.id)) {
+                    false
+                } else {
+                    if (appearance != next) {
+                        preferences.save(next)
+                        appearance = next
+                    }
+                    true
+                }
+            }
         }
     }
     override fun onNewIntent(intent: Intent) {

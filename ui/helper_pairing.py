@@ -38,7 +38,7 @@ class HelperPairing:
         self.code_entry = self._entries[1] if not automatic else None
         self.connect_button = glass(ctk.CTkButton)(
             inner, text=t("pairing.connect"), height=40, corner_radius=10,
-            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent,
+            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_fill,
             hover_color=theme.accent_hover, text_color=theme.on_accent,
             text_color_disabled=theme.on_accent_disabled, command=self.connect)
         self.connect_button.pack(fill="x")

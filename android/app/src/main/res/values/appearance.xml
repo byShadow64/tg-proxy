@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="appearance_title">Оформление</string>
+    <string name="appearance_theme">Тема</string>
+    <string name="appearance_system">Системная</string>
+    <string name="appearance_light">Светлая</string>
+    <string name="appearance_dark">Тёмная</string>
+    <string name="appearance_style">Стиль</string>
+    <string name="appearance_icon">Иконка приложения</string>
+    <string name="appearance_emerald">Изумруд</string>
+    <string name="appearance_sapphire">Сапфир</string>
+    <string name="appearance_pearl">Жемчуг</string>
+    <string name="appearance_amber">Янтарь</string>
+    <string name="appearance_done">Готово</string>
+    <string name="appearance_reset">Сбросить</string>
+    <string name="appearance_icon_pending">На главном экране иконка может обновиться с задержкой.</string>
+    <string name="appearance_icon_error">Не удалось сменить иконку. Попробуйте ещё раз или выберите прежнюю иконку.</string>
+</resources>

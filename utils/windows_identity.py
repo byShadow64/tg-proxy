@@ -40,11 +40,6 @@ def install_native_icons(root, path) -> None:
     owned = getattr(root, "_tg_native_icons", None)
     if owned is None:
         owned = []
-        for kind, metric in ((0, 49), (1, 11)):  # ICON_SMALL/BIG, SM_CXSMICON/CXICON
-            size = user.GetSystemMetrics(metric)
-            handle = user.LoadImageW(None, str(path), 1, size, size, 0x10)  # IMAGE_ICON/LR_LOADFROMFILE
-            if handle:
-                owned.append((kind, handle))
         root._tg_native_icons = owned
 
         def release(event):
@@ -55,5 +50,22 @@ def install_native_icons(root, path) -> None:
                 owned.clear()
 
         root.bind("<Destroy>", release, add="+")
+    if getattr(root, "_tg_icon_path", None) != path:
+        replacement = []
+        for kind, metric in ((0, 49), (1, 11)):  # ICON_SMALL/BIG, SM_CXSMICON/CXICON
+            size = user.GetSystemMetrics(metric)
+            handle = user.LoadImageW(None, str(path), 1, size, size, 0x10)  # IMAGE_ICON/LR_LOADFROMFILE
+            if handle:
+                replacement.append((kind, handle))
+        if len(replacement) == 2:
+            for kind, handle in replacement:
+                user.SendMessageW(hwnd, 0x80, kind, handle)
+            for _, handle in owned:
+                user.DestroyIcon(handle)
+            owned[:] = replacement
+            root._tg_icon_path = path
+            return
+        for _, handle in replacement:
+            user.DestroyIcon(handle)
     for kind, handle in owned:
         user.SendMessageW(hwnd, 0x80, kind, handle)

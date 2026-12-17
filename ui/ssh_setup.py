@@ -111,7 +111,7 @@ class SSHSetup:
         self.registry_switch = ctk.CTkCheckBox(
             self.details, text=t("registry.ssh_access"), variable=self.registry_var,
             font=(theme.ui_font_family, 11), text_color=theme.text_primary,
-            fg_color=theme.accent, hover_color=theme.accent_hover)
+            fg_color=theme.accent_fill, hover_color=theme.accent_hover)
         self.registry_switch.pack(anchor="w", pady=(0, 6))
         create_label(ctk, self.details, theme, t("registry.ssh_access_hint"), size=10,
                      wraplength=360, justify="left").pack(fill="x", pady=(0, 12))
@@ -120,7 +120,7 @@ class SSHSetup:
         self.private_upgrade_switch = ctk.CTkCheckBox(
             self.private_upgrade_frame, text=t("registry.ssh_private_upgrade"),
             variable=self.private_upgrade_var, font=(theme.ui_font_family, 11),
-            text_color=theme.text_primary, fg_color=theme.accent,
+            text_color=theme.text_primary, fg_color=theme.accent_fill,
             hover_color=theme.accent_hover)
         self.private_upgrade_switch.pack(anchor="w")
         self.private_upgrade_hint = create_label(ctk, self.private_upgrade_frame, theme,
@@ -129,7 +129,7 @@ class SSHSetup:
         self._entries.append(self.private_upgrade_switch)
         self.install_button = glass(ctk.CTkButton)(
             self.details, text=t("ssh.install"), height=40, corner_radius=10,
-            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent,
+            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_fill,
             hover_color=theme.accent_hover, text_color=theme.on_accent,
             text_color_disabled=theme.on_accent_disabled,
             command=self.install,

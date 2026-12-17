@@ -43,7 +43,7 @@ def create_checkbox(ctk, parent, theme, text, variable):
     widget = ctk.CTkCheckBox(
         parent, text=text, variable=variable,
         font=(theme.ui_font_family, 13), text_color=theme.text_primary,
-        fg_color=theme.accent, hover_color=theme.accent_hover,
+        fg_color=theme.accent_fill, hover_color=theme.accent_hover,
         checkmark_color=theme.on_accent, text_color_disabled=theme.text_muted,
         checkbox_width=22, checkbox_height=22, height=28,
         corner_radius=6, border_width=2, border_color=theme.field_border,
@@ -56,14 +56,14 @@ def create_action_button(ctk, parent, theme, *, primary=False, **options):
     styles = {
         "height": 42, "corner_radius": 12, "border_width": 1,
         "font": (theme.ui_font_family, 13, "bold" if primary else "normal"),
-        "fg_color": theme.accent if primary else theme.field_bg,
+        "fg_color": theme.accent_fill if primary else theme.field_bg,
         "hover_color": theme.accent_hover if primary else theme.secondary_hover,
         "text_color": theme.on_accent if primary else theme.text_primary,
-        "border_color": theme.accent if primary else theme.field_border,
+        "border_color": theme.accent_fill if primary else theme.field_border,
         "text_color_disabled": theme.on_accent_disabled if primary else theme.text_muted,
     }
     styles.update(options)
-    button = glass(ctk.CTkButton, primary=primary)(parent, **styles)
+    button = glass(ctk.CTkButton, primary=primary, design=theme.design)(parent, **styles)
     enable_ctk_button_keyboard(button, focus_color=theme.text_primary if primary else theme.accent)
     return button
 

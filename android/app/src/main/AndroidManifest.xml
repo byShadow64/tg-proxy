@@ -16,16 +16,49 @@
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="tgproxy" android:host="helper" />
             </intent-filter>
         </activity>
+        <!-- Disabling an alias closes activities launched under that alias. Keep the
+             running UI and all explicit notification and Helper intents on MainActivity. -->
+        <activity android:name=".LauncherActivity" android:exported="false"
+            android:taskAffinity="" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay" />
+        <activity-alias android:name=".launcher.Emerald" android:targetActivity=".LauncherActivity"
+            android:exported="true" android:enabled="true"
+            android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".launcher.Sapphire" android:targetActivity=".LauncherActivity"
+            android:exported="true" android:enabled="false"
+            android:icon="@mipmap/ic_launcher_sapphire" android:roundIcon="@mipmap/ic_launcher_sapphire">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".launcher.Pearl" android:targetActivity=".LauncherActivity"
+            android:exported="true" android:enabled="false"
+            android:icon="@mipmap/ic_launcher_pearl" android:roundIcon="@mipmap/ic_launcher_pearl">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".launcher.Amber" android:targetActivity=".LauncherActivity"
+            android:exported="true" android:enabled="false"
+            android:icon="@mipmap/ic_launcher_amber" android:roundIcon="@mipmap/ic_launcher_amber">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <service android:name=".ProxyTileService" android:exported="true"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             android:icon="@drawable/ic_proxy_notification" android:label="@string/tile_name">

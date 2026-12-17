@@ -9,10 +9,14 @@ from PIL import Image, ImageDraw
 from proxy import __version__
 from proxy.stats import stats
 from ui.glass import glass
-from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, glass_panel
+from ui.ctk_theme import (
+    CtkTheme, apply_ctk_appearance, ctk_theme_for_platform, enable_ctk_button_keyboard, glass_panel,
+)
+from ui.appearance_dialog import AppearanceDialog
+from ui.design import set_design
 from ui.i18n import get_language, t
 from ui.icons import icon_image
-from ui.branding import brand_image
+from ui import branding
 from ui.log_viewer import LogViewer
 from ui.traffic_chart import TrafficChart, TrafficHistory
 from ui.update_button import SidebarUpdates
@@ -24,7 +28,6 @@ from utils.helper_config import effective_helper_mode
 from utils.connection_diagnostics import make_snapshot
 
 
-UPLOAD_ACCENT = ("#00628A", "#6AEFFC")
 OVERVIEW_MAX_WIDTH = 1000
 
 
@@ -71,13 +74,20 @@ class DashboardView:
                  running, on_telegram, on_settings, on_restart,
                  config_path, on_close, log_source=live_logs, on_copy=None, on_update=None,
                  on_stop=None, get_diagnostics_snapshot=None, on_routes=None,
-                 get_connection_config=None, listener_ready=None):
+                 get_connection_config=None, listener_ready=None,
+                 persist_appearance=None, on_icon_change=None):
         self.ctk, self.root, self.theme = ctk, root, theme
         self.config, self.running = config, running
         self.listener_ready = listener_ready
         self.get_connection_config = get_connection_config or (lambda: self.config)
         self._on_telegram, self._on_restart = on_telegram, on_restart
         self._on_stop = on_stop
+        self._on_settings, self._on_update, self._on_copy = on_settings, on_update, on_copy
+        self._on_routes = on_routes or on_settings
+        self._get_snapshot = get_diagnostics_snapshot or (lambda: make_snapshot(self.config, running=self.running()))
+        self._persist_appearance, self._on_icon_change = persist_appearance, on_icon_change
+        self.appearance_dialog = None
+        self.updates = self.connection_diagnostics = None
         self._stopping = False
         self._proxy_controls_state = None
         self.stop_task = BackgroundTask(root)
@@ -86,48 +96,12 @@ class DashboardView:
         self._last_stats_update = 0.0
         self._refresh_id = None
         self._language = get_language()
-        self._translated_widgets = []
         self.history = TrafficHistory()
         root.title(t("dashboard.title"))
         root.configure(fg_color=theme.bg)
         root.attributes("-topmost", False)
         root.grid_rowconfigure(0, weight=1)
         root.grid_columnconfigure(1, weight=1)
-
-        sidebar = self._surface(root, color=theme.sidebar_bg, width=190)
-        sidebar.grid(row=0, column=0, sticky="nsew", padx=(14, 0), pady=14)
-        sidebar.grid_propagate(False)
-        sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(4, weight=1)
-        brand = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand.grid(row=0, column=0, sticky="ew", padx=17, pady=(22, 24))
-        ctk.CTkLabel(brand, text="", image=brand_image(44), width=44, height=44).pack(
-            side="left", padx=(0, 10))
-        ctk.CTkLabel(brand, text="TG Proxy", font=(theme.ui_font_family, 18, "bold"),
-                     text_color=theme.text_primary).pack(side="left")
-        navigation = glass_panel(ctk, sidebar, theme, tint=theme.field_bg, radius=16)
-        navigation.grid(row=1, column=0, sticky="ew", padx=12)
-        self.overview_button = self._nav(navigation, "dashboard.overview", "overview", self.show_overview)
-        self.logs_button = self._nav(navigation, "logs.title", "activity", self.show_logs)
-        ctk.CTkFrame(sidebar, height=1, fg_color=theme.glass_edge, corner_radius=0).grid(
-            row=2, column=0, sticky="ew", padx=23, pady=13)
-        preferences = ctk.CTkFrame(sidebar, fg_color="transparent")
-        preferences.grid(row=3, column=0, sticky="ew", padx=12)
-        self.settings_button = self._nav(preferences, "settings.title", "settings", on_settings)
-        sidebar_wash = ctk.CTkFrame(sidebar, width=1, height=1, fg_color="transparent")
-        sidebar_wash.grid(row=4, column=0, sticky="nsew", padx=8)
-        ctk.CTkLabel(sidebar_wash, text="", image=ctk.CTkImage(
-            light_image=_ambient_image("#12B6A1", theme.accent[0], "#48D8BC"),
-            dark_image=_ambient_image("#129DA5", theme.accent[1], "#D5FFF4"),
-            size=(168, 170),
-        )).place(relx=0.5, rely=0.5, anchor="center")
-        sidebar_footer = glass_panel(ctk, sidebar, theme, tint=theme.surface_alt, radius=15)
-        sidebar_footer.grid(row=5, column=0, sticky="ew", padx=10, pady=(8, 11))
-        self.updates = SidebarUpdates(ctk, sidebar_footer, theme, on_update=on_update)
-        self.updates.frame.pack(fill="x", padx=12, pady=(11, 6))
-        ctk.CTkLabel(sidebar_footer, text=f"v{__version__}", anchor="w",
-                     font=(theme.mono_font_family, 11), text_color=theme.text_muted).pack(
-            fill="x", padx=12, pady=(0, 7))
 
         main_area = ctk.CTkFrame(root, fg_color="transparent", corner_radius=0)
         main_area.grid(row=0, column=1, sticky="nsew", padx=(16, 14), pady=14)
@@ -141,19 +115,6 @@ class DashboardView:
         main.grid_propagate(False)
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
-        header = self._surface(main, ambient=True)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 13))
-        header.grid_columnconfigure(0, weight=1)
-        self.page_title = ctk.CTkLabel(
-            header, text="", anchor="w", font=(theme.ui_font_family, 26, "bold"),
-            text_color=theme.text_primary,
-        )
-        self.page_title.grid(row=0, column=0, sticky="w", padx=18, pady=(10, 11))
-        self.status = glass(ctk.CTkLabel)(
-            header, text="", corner_radius=16, padx=12, height=34, compound="left",
-            font=(theme.ui_font_family, 12, "bold"),
-        )
-        self.status.grid(row=0, column=1, sticky="e", padx=(8, 15))
         body = self._body = ctk.CTkFrame(main, fg_color="transparent", corner_radius=0)
         body.grid(row=1, column=0, sticky="nsew")
         body.grid_rowconfigure(0, weight=1)
@@ -169,6 +130,73 @@ class DashboardView:
         # embedded window when returning from Logs, even at the same width.
         self.overview._parent_canvas.bind("<Map>", self.overview._fit_frame_dimensions_to_canvas, add="+")
 
+        self._build_widgets()
+        self._log_source = log_source
+        self.log_viewer = None
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        # Set the initial size after all scrollable children exist. CTk can
+        # pump geometry events while constructing widgets; sizing first can
+        # leave the overview's embedded window at the old canvas width.
+        place_toplevel(root, 1080, 760, minimum=(860, 640))
+        self._page_labels()
+        self.refresh()
+
+    def _build_widgets(self):
+        ctk, root, theme, main = self.ctk, self.root, self.theme, self._main_column
+        self._translated_widgets = []
+        sidebar = self._sidebar = self._surface(root, color=theme.sidebar_bg, width=190)
+        sidebar.grid(row=0, column=0, sticky="nsew", padx=(14, 0), pady=14)
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(4, weight=1)
+        brand = ctk.CTkFrame(sidebar, fg_color="transparent")
+        brand.grid(row=0, column=0, sticky="ew", padx=17, pady=(22, 24))
+        ctk.CTkLabel(brand, text="", image=branding.brand_image(44), width=44, height=44).pack(
+            side="left", padx=(0, 10))
+        ctk.CTkLabel(brand, text="TG Proxy", font=(theme.ui_font_family, 18, "bold"),
+                     text_color=theme.text_primary).pack(side="left")
+        navigation = glass_panel(ctk, sidebar, theme, tint=theme.field_bg, radius=16)
+        navigation.grid(row=1, column=0, sticky="ew", padx=12)
+        self.overview_button = self._nav(navigation, "dashboard.overview", "overview", self.show_overview)
+        self.logs_button = self._nav(navigation, "logs.title", "activity", self.show_logs)
+        ctk.CTkFrame(sidebar, height=1, fg_color=theme.glass_edge, corner_radius=0).grid(
+            row=2, column=0, sticky="ew", padx=23, pady=13)
+        preferences = ctk.CTkFrame(sidebar, fg_color="transparent")
+        preferences.grid(row=3, column=0, sticky="ew", padx=12)
+        self.settings_button = self._nav(preferences, "settings.title", "settings", self._on_settings)
+        if self._persist_appearance is not None:
+            self.appearance_button = self._nav(preferences, "appearance.title", "palette", self.show_appearance)
+        sidebar_wash = ctk.CTkFrame(sidebar, width=1, height=1, fg_color="transparent")
+        sidebar_wash.grid(row=4, column=0, sticky="nsew", padx=8)
+        ctk.CTkLabel(sidebar_wash, text="", image=ctk.CTkImage(
+            light_image=_ambient_image(theme.ambient_color[0], theme.accent[0], theme.ambient_wing[0]),
+            dark_image=_ambient_image(theme.ambient_color[1], theme.accent[1], theme.ambient_wing[1]),
+            size=(168, 170),
+        )).place(relx=0.5, rely=0.5, anchor="center")
+        sidebar_footer = glass_panel(ctk, sidebar, theme, tint=theme.surface_alt, radius=15)
+        sidebar_footer.grid(row=5, column=0, sticky="ew", padx=10, pady=(8, 11))
+        if self.updates is None:
+            self.updates = SidebarUpdates(ctk, sidebar_footer, theme, on_update=self._on_update)
+        else:
+            self.updates.build_widgets(ctk, sidebar_footer, theme)
+        self.updates.frame.pack(fill="x", padx=12, pady=(11, 6))
+        ctk.CTkLabel(sidebar_footer, text=f"v{__version__}", anchor="w",
+                     font=(theme.mono_font_family, 11), text_color=theme.text_muted).pack(
+            fill="x", padx=12, pady=(0, 7))
+
+        header = self._header = self._surface(main, ambient=True)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 13))
+        header.grid_columnconfigure(0, weight=1)
+        self.page_title = ctk.CTkLabel(
+            header, text="", anchor="w", font=(theme.ui_font_family, 26, "bold"),
+            text_color=theme.text_primary,
+        )
+        self.page_title.grid(row=0, column=0, sticky="w", padx=18, pady=(10, 11))
+        self.status = glass(ctk.CTkLabel)(
+            header, text="", corner_radius=16, padx=12, height=34, compound="left",
+            font=(theme.ui_font_family, 12, "bold"),
+        )
+        self.status.grid(row=0, column=1, sticky="e", padx=(8, 15))
         hero = self._surface(self.overview, color=theme.glass_glow, ambient=True)
         hero.grid(row=0, column=0, sticky="ew", pady=(0, 13))
         hero.grid_columnconfigure(0, weight=1)
@@ -207,10 +235,10 @@ class DashboardView:
         self.telegram_button = self._localized(glass(ctk.CTkButton, primary=True)(
             connection_actions, height=42, corner_radius=13, font=(theme.ui_font_family, 13, "bold"),
             border_spacing=7,
-            fg_color=theme.accent, hover_color=theme.accent_hover, text_color=theme.on_accent,
+            fg_color=theme.accent_fill, hover_color=theme.accent_hover, text_color=theme.on_accent,
             text_color_disabled=theme.on_accent_disabled,
             image=icon_image("arrow-right", theme, 16, color="on_accent"),
-            compound="right", command=on_telegram,
+            compound="right", command=self._on_telegram,
         ), "dashboard.connect_telegram")
         self.telegram_button.pack(side="left")
         enable_ctk_button_keyboard(self.telegram_button, focus_color=theme.text_primary)
@@ -248,7 +276,7 @@ class DashboardView:
             fg_color=theme.surface_alt, hover_color=(theme.field_hover[0], theme.glass_edge[1]),
             text_color=theme.text_primary,
             anchor="w", image=icon_image("copy", theme, 14), font=(theme.ui_font_family, 11),
-            command=on_copy or self._copy_link,
+            command=self._on_copy or self._copy_link,
         ), "dashboard.copy_link")
         enable_ctk_button_keyboard(self.copy_button, focus_color=theme.accent)
         self.copy_button.grid(row=3, column=0, sticky="ew", padx=10, pady=(0, 10))
@@ -266,7 +294,7 @@ class DashboardView:
                 self.stop_button.pack(side=side, anchor="w", padx=0 if narrow else (10, 0),
                                       pady=(8, 0) if narrow else 0)
 
-        self.overview._parent_canvas.bind("<Configure>", fit_actions, add="+")
+        self._fit_binding = self.overview._parent_canvas.bind("<Configure>", fit_actions, add="+")
         connection_actions.bind("<Configure>", fit_actions, add="+")
         endpoint.bind("<Configure>", fit_actions, add="+")
 
@@ -290,7 +318,7 @@ class DashboardView:
         self.speed_rates, self.speed_totals, self.charts = {}, {}, {}
         for column, (key, caption, arrow, color, surface, series) in enumerate((
             ("down", "dashboard.download_speed", "arrow-down", theme.accent, theme.glass_glow, 2),
-            ("up", "dashboard.upload_speed", "arrow-up", UPLOAD_ACCENT, theme.surface_alt, 1),
+            ("up", "dashboard.upload_speed", "arrow-up", theme.upload_accent, theme.surface_alt, 1),
         )):
             panel = glass_panel(ctk, speed_panels, theme, tint=surface, radius=16, width=1)
             panel.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
@@ -317,12 +345,14 @@ class DashboardView:
             )
             self.charts[key].frame.pack(fill="x", padx=9, pady=(3, 6))
 
-        self.connection_diagnostics = ConnectionDiagnostics(
-            ctk, self.overview, theme,
-            get_snapshot=get_diagnostics_snapshot or (lambda: make_snapshot(self.config, running=self.running())),
-            running=self.running, on_restart=on_restart,
-            on_routes=on_routes or on_settings, on_telegram=on_telegram,
-        )
+        if self.connection_diagnostics is None:
+            self.connection_diagnostics = ConnectionDiagnostics(
+                ctk, self.overview, theme, get_snapshot=self._get_snapshot,
+                running=self.running, on_restart=self._on_restart,
+                on_routes=self._on_routes, on_telegram=self._on_telegram,
+            )
+        else:
+            self.connection_diagnostics.build_widgets(ctk, self.overview, theme)
         self.connection_diagnostics.frame.configure(corner_radius=20, border_color=theme.glass_edge)
         self.connection_diagnostics.frame.grid(row=2, column=0, sticky="ew", pady=(0, 13))
 
@@ -338,7 +368,7 @@ class DashboardView:
             routing, width=140, height=30, corner_radius=8,
             fg_color=theme.surface_alt, hover_color=(theme.field_hover[0], theme.glass_edge[1]),
             text_color=theme.text_primary,
-            image=icon_image("restart", theme, 15), font=(theme.ui_font_family, 11), command=on_restart,
+            image=icon_image("restart", theme, 15), font=(theme.ui_font_family, 11), command=self._on_restart,
         ), "dashboard.restart")
         enable_ctk_button_keyboard(self.restart_button, focus_color=theme.accent)
         self.restart_button.grid(row=0, column=1, padx=(10, 10), pady=(9, 0))
@@ -348,13 +378,60 @@ class DashboardView:
         )
         self.diagnostics.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(6, 12))
         routing.bind("<Configure>", self._fit_footer, add="+")
-        self._log_source = log_source
-        self.log_viewer = None
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        # Set the initial size after all scrollable children exist. CTk can
-        # pump geometry events while constructing widgets; sizing first can
-        # leave the overview's embedded window at the old canvas width.
-        place_toplevel(root, 1080, 760, minimum=(860, 640))
+
+    def show_appearance(self):
+        if self.appearance_dialog is None or not self.appearance_dialog.window.winfo_exists():
+            self.appearance_dialog = AppearanceDialog(
+                self.ctk, self.root, self.theme, self.config,
+                persist=self._persist_appearance, on_saved=self._apply_appearance,
+            )
+        self.appearance_dialog.present()
+
+    def _apply_appearance(self, changed):
+        if "app_icon" in changed:
+            branding.set_app_icon(self.config["app_icon"])
+            if self._on_icon_change is not None:
+                self._on_icon_change()
+        if "appearance" in changed:
+            # Keep an already-open, unsaved Settings editor in sync.
+            for window in self.root._root().winfo_children():
+                if isinstance(window, self.ctk.CTkToplevel):
+                    window.event_generate("<<AppearanceSaved>>")
+        if "design" not in changed:
+            return
+        set_design(self.config["design"])
+        apply_ctk_appearance(self.ctk, self.config.get("appearance", "auto"))
+        self.theme = theme = ctk_theme_for_platform()
+        # Keep the native window, scroll viewport, traffic history and running
+        # background tasks. Only the controls holding the old colors are rebuilt.
+        self.root.after_cancel(self._refresh_id)
+        self._refresh_id = None
+        self.connection_diagnostics.release_widgets()
+        self._sidebar.destroy()
+        self._header.destroy()
+        viewport = self.overview._parent_canvas
+        viewport.unbind("<Configure>", self._fit_binding)
+        for child in self.overview.winfo_children():
+            child.destroy()
+        self.root.configure(fg_color=theme.bg)
+        self.overview.configure(
+            fg_color=theme.bg, scrollbar_button_color=(theme.field_border[0], theme.glass_edge[1]),
+            scrollbar_button_hover_color=theme.text_muted,
+        )
+        self._build_widgets()
+        if self.log_viewer is not None:
+            old = self.log_viewer
+            self.log_viewer = self._create_log_viewer()
+            self.log_viewer.set_filter(level=old.level_menu.get(), query=old.search_var.get())
+            selection = old.text.tag_ranges("sel")
+            if selection:
+                self.log_viewer.text.tag_add("sel", *selection)
+            self.log_viewer.text.yview_moveto(old.text.yview()[0])
+            old.frame.destroy()
+            if self.logs_visible:
+                self.show_logs()
+        self._proxy_controls_state = None
+        self._last_stats_update = 0.0
         self._page_labels()
         self.refresh()
 
@@ -412,12 +489,15 @@ class DashboardView:
             self.log_viewer.refresh_language()
         self._last_stats_update = 0.0
 
+    def _create_log_viewer(self):
+        return LogViewer(
+            self.ctk, self._body, self.theme, self._log_source, self.show_overview,
+            show_back=False, show_header=False,
+        )
+
     def show_logs(self):
         if self.log_viewer is None:
-            self.log_viewer = LogViewer(
-                self.ctk, self._body, self.theme, self._log_source, self.show_overview,
-                show_back=False, show_header=False,
-            )
+            self.log_viewer = self._create_log_viewer()
         self.overview.grid_remove()
         self._main_column.grid(sticky="nsew")
         self.log_viewer.frame.grid(row=0, column=0, sticky="nsew")
@@ -531,6 +611,8 @@ class DashboardView:
         if self.closed:
             return
         self.closed = True
+        if self.appearance_dialog is not None and self.appearance_dialog.window.winfo_exists():
+            self.appearance_dialog.cancel()
         self.connection_diagnostics.close()
         if self._refresh_id is not None:
             self.root.after_cancel(self._refresh_id)
@@ -551,7 +633,9 @@ def build_dashboard(ctk, root, theme: CtkTheme, config: dict, *,
                     get_diagnostics_snapshot: Callable = None,
                     on_routes: Callable[[], None] = None,
                     get_connection_config: Callable = None,
-                    listener_ready: Callable[[], bool] = None) -> DashboardView:
+                    listener_ready: Callable[[], bool] = None,
+                    persist_appearance: Callable[[dict], None] = None,
+                    on_icon_change: Callable[[], None] = None) -> DashboardView:
     return DashboardView(
         ctk, root, theme, config, running=running, on_telegram=on_telegram,
         on_settings=on_settings, on_restart=on_restart,
@@ -559,4 +643,5 @@ def build_dashboard(ctk, root, theme: CtkTheme, config: dict, *,
         on_copy=on_copy, on_update=on_update, on_stop=on_stop,
         get_diagnostics_snapshot=get_diagnostics_snapshot, on_routes=on_routes,
         get_connection_config=get_connection_config, listener_ready=listener_ready,
+        persist_appearance=persist_appearance, on_icon_change=on_icon_change,
     )

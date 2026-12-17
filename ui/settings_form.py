@@ -725,7 +725,7 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
     update_button = glass(ctk.CTkButton)(
         upd_btn_row, text=t("button.update"), height=32,
         font=(theme.ui_font_family, 13, "bold"), corner_radius=8,
-        fg_color=theme.accent, hover_color=theme.accent_hover,
+        fg_color=theme.accent_fill, hover_color=theme.accent_hover,
         text_color=theme.accent_text, text_color_disabled=theme.on_accent_disabled,
         command=on_update_click,
     )

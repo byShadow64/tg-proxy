@@ -57,7 +57,6 @@ def start_manual_check(task, complete, finish):
 class SidebarUpdates:
     def __init__(self, ctk, parent, theme, *, on_update=None):
         self.theme, self.on_update = theme, on_update
-        self.frame = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=0)
         self.task = BackgroundTask(parent.winfo_toplevel())
         self._checking = False
         self._language = get_language()
@@ -66,10 +65,17 @@ class SidebarUpdates:
         self._progress = update_progress.get_progress()
         self._animating = False
         self._closed = False
+        parent.winfo_toplevel().bind("<Destroy>", self._on_destroy, add="+")
+        self.build_widgets(ctk, parent, theme)
+
+    def build_widgets(self, ctk, parent, theme):
+        """Keep the live update task when the sidebar is recolored."""
+        self.theme = theme
+        self.frame = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=0)
         self.button = glass(ctk.CTkButton)(
             self.frame, text="", height=48, width=142, corner_radius=12,
             font=(theme.ui_font_family, 11, "bold"),
-            fg_color=theme.accent_soft, hover_color=(theme.selected_hover[0], theme.field_border[1]),
+            fg_color=theme.accent_soft, hover_color=theme.selected_hover,
             border_width=1, border_color=theme.glass_edge,
             text_color=theme.accent, text_color_disabled=theme.text_muted,
             image=icon_image("restart", theme, 16, color="accent"),
@@ -102,12 +108,11 @@ class SidebarUpdates:
         self.progress_bar.bind("<Destroy>", self._stop_animation, add="+")
         self.action = glass(ctk.CTkButton, primary=True)(
             self.frame, text="", height=34, width=142, corner_radius=8,
-            fg_color=theme.accent, hover_color=theme.accent_hover,
+            fg_color=theme.accent_fill, hover_color=theme.accent_hover,
             text_color=theme.on_accent, text_color_disabled=theme.on_accent_disabled,
             font=(theme.ui_font_family, 11, "bold"), command=self.open_update,
         )
         enable_ctk_button_keyboard(self.action, focus_color=theme.text_primary)
-        parent.winfo_toplevel().bind("<Destroy>", self._on_destroy, add="+")
         self._render()
 
     def check(self):

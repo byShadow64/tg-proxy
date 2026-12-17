@@ -67,11 +67,18 @@ class ConnectionDiagnostics:
         self._identity = None
         self._queue = queue.Queue()
         self.results = []
-        self._rendered_rows = ()
         self.report = None
         self.completed = self.total = 0
         self._copied = False
         self._language = get_language()
+
+        self.owner.bind("<Destroy>", self._destroyed, add="+")
+        self.build_widgets(ctk, parent, theme)
+
+    def build_widgets(self, ctk, parent, theme):
+        """Repaint the dashboard without restarting an active check."""
+        self.theme = theme
+        self._rendered_rows = ()
         self._appearance = ctk.get_appearance_mode().lower()
         self.frame = glass_panel(ctk, parent, theme, radius=20)
         self.frame.grid_columnconfigure(0, weight=1)
@@ -148,7 +155,6 @@ class ConnectionDiagnostics:
         )
         self.copy_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
         self.frame.bind("<Configure>", self._fit, add="+")
-        self.owner.bind("<Destroy>", self._destroyed, add="+")
         self._render()
 
     @property
@@ -413,10 +419,7 @@ class ConnectionDiagnostics:
         self._copied = True
         self._render()
 
-    def close(self):
-        if self.closed:
-            return
-        self.closed = True
+    def release_widgets(self):
         for widget in self._wheel_widgets:
             try:
                 widget.bindtags(tuple(tag for tag in widget.bindtags() if tag != self._wheel_tag))
@@ -428,6 +431,12 @@ class ConnectionDiagnostics:
             except TclError:
                 pass
         self._wheel_widgets.clear()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.release_widgets()
         if self._cancel is not None:
             self._cancel.set()
         if self._pending is not None:

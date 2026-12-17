@@ -40,7 +40,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.TRAFFIC_HISTORY_SIZE
-import io.github.byshadow64.tgproxy.ui.theme.LightGlass
+import io.github.byshadow64.tgproxy.ui.theme.GlassPalette
+import io.github.byshadow64.tgproxy.ui.theme.LocalGlass
 import java.text.NumberFormat
 import java.util.Locale
 
@@ -73,8 +74,7 @@ internal fun NetworkSpeedCard(metrics: UiMetrics, modifier: Modifier = Modifier)
                     SpeedPanel(it, true, upload, metrics.bytesSent, peak, colors.secondary)
                 }
                 val receive: @Composable (Modifier) -> Unit = {
-                    SpeedPanel(it, false, download, metrics.bytesReceived, peak,
-                        if (colors.background.luminance() < 0.42f) Color(0xFF79FF99) else colors.primary)
+                    SpeedPanel(it, false, download, metrics.bytesReceived, peak, LocalGlass.current.download)
                 }
                 if (maxWidth < 278.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -156,7 +156,7 @@ private fun TrafficGraph(samples: List<Long>, peak: Long, color: Color, dark: Bo
         val baseline = (size.height - 6.dp.toPx()).coerceAtLeast(0f)
         if (samples.none { it > 0L }) {
             drawLine(
-                color.copy(alpha = if (dark) 0.24f else LightGlass.GRAPH_BASELINE_ALPHA),
+                color.copy(alpha = if (dark) 0.24f else GlassPalette.GRAPH_BASELINE_ALPHA),
                 Offset(0f, baseline), Offset(size.width, baseline),
                 strokeWidth = 1.dp.toPx(),
             )

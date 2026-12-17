@@ -12,7 +12,8 @@ import ctypes
 from ctypes import wintypes
 import customtkinter as ctk
 from utils.windows_identity import set_application_identity
-from ui.ctk_theme import install_window_icon
+from ui.ctk_theme import install_window_icon, refresh_window_icons
+from ui.branding import set_app_icon
 set_application_identity()
 value=ctypes.c_wchar_p()
 get_identity=ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID
@@ -32,6 +33,14 @@ def check():
     user=ctypes.windll.user32
     hwnd=user.GetAncestor(window.winfo_id(),2)
     assert len(window._tg_native_icons)==2
+    for key in ("sapphire", "pearl", "amber", "emerald"):
+        old = list(window._tg_native_icons)
+        set_app_icon(key)
+        refresh_window_icons()
+        assert len(window._tg_native_icons)==2 and window._tg_native_icons != old
+        assert root._tg_icon_path == window._tg_icon_path
+        for kind,handle in window._tg_native_icons:
+            assert user.SendMessageW(hwnd,0x7F,kind,0)==handle
     for kind,handle in window._tg_native_icons:
         assert user.SendMessageW(hwnd,0x7F,kind,0)==handle
     window.withdraw()
