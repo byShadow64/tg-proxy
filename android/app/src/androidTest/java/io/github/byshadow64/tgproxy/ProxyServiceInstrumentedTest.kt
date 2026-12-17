@@ -165,24 +165,24 @@ class ProxyServiceInstrumentedTest {
                 val loopback = InetAddress.getByName("127.0.0.1")
                 Socket(loopback, requireNotNull(AppRuntime.telegramUri()).getQueryParameter("port")!!.toInt()).use { socket ->
                     waitUntil { AppRuntime.state.value.metrics.activeConnections > 0 }
-                    val compactOnly = NotificationAppearance.needsCompactIcon(context.resources.configuration)
+                    assertEquals(R.mipmap.ic_proxy_system, context.applicationInfo.icon)
+                    assertNull(first.getLargeIcon())
                     fun checkChoice(style: GlassStyle, icon: GlassStyle, color: Int, background: Int, iconColor: Int = color) {
                         val before = requireNotNull(current()).`when`
                         scenario.onActivity {
                             assertTrue(LauncherIcons.apply(it, icon.id))
                             store.save(initial.copy(style = style, icon = icon))
                         }
-                        val expected = requireNotNull(context.getDrawable(LauncherIcons.adaptive(icon.id))).toBitmap(96, 96)
                         waitUntil {
                             val posted = current()
-                            posted != null && posted.`when` != before && if (compactOnly) {
-                                posted.color == context.getColor(iconColor) && posted.getLargeIcon() == null
-                            } else {
-                                posted.color == context.getColor(color) &&
-                                    posted.getLargeIcon()?.loadDrawable(context)?.toBitmap(96, 96)?.sameAs(expected) == true
-                            }
+                            posted != null && posted.`when` != before && posted.color == context.getColor(iconColor)
                         }
                         val posted = requireNotNull(current())
+                        assertNull("Only the icon next to the title should be present", posted.getLargeIcon())
+                        val mark = requireNotNull(posted.smallIcon.loadDrawable(context)).toBitmap(96, 96)
+                        val markPixels = IntArray(96 * 96)
+                        mark.getPixels(markPixels, 0, 96, 0, 0, 96, 96)
+                        assertTrue("The icon must follow the launcher selection", markPixels.any { it == context.getColor(iconColor) })
                         assertEquals(session, AppRuntime.runningSession())
                         assertEquals(first.actions.map { it.actionIntent }, posted.actions.map { it.actionIntent })
                         instrumentation.runOnMainSync {

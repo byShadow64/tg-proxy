@@ -1,17 +1,15 @@
 package io.github.byshadow64.tgproxy
 
 import android.content.Context
-import android.content.res.Configuration
-import android.graphics.drawable.Icon
-import android.os.Build
 import android.widget.RemoteViews
 import androidx.annotation.ColorRes
 import androidx.annotation.DrawableRes
 import androidx.core.app.NotificationCompat
+import androidx.core.graphics.drawable.IconCompat
 import io.github.byshadow64.tgproxy.ui.theme.AppearancePreferences
 import io.github.byshadow64.tgproxy.ui.theme.GlassStyle
 
-/** System UI owns the shade's light/dark mode. The app supplies the palette and the launcher artwork. */
+/** Keep the status icon separate from the palette of the notification controls. */
 internal class NotificationAppearance(context: Context) {
     private val iconId = try {
         LauncherIcons.current(context)
@@ -33,19 +31,12 @@ internal class NotificationAppearance(context: Context) {
         GlassStyle.PEARL -> R.drawable.notification_stop_pearl
         GlassStyle.AMBER -> R.drawable.notification_stop_amber
     }
-    private val artwork = Icon.createWithResource(context, LauncherIcons.adaptive(iconId))
+    private val mark = IconCompat.createWithResource(context, R.drawable.ic_proxy_notification).setTint(iconAccent)
 
-    fun applyTo(builder: NotificationCompat.Builder, compactOnly: Boolean = false) = builder.apply {
-        setSmallIcon(R.drawable.ic_proxy_notification)
-        if (!compactOnly) setLargeIcon(artwork)
-        setColor(if (compactOnly) iconAccent else accent)
-    }
-
-    companion object {
-        // Android 12+ reserves both ends of a decorated notification, leaving very little room
-        // for the title and two touch targets on small displays or with enlarged text.
-        fun needsCompactIcon(config: Configuration) = Build.VERSION.SDK_INT >= 31 &&
-            (config.smallestScreenWidthDp in 1..359 || config.fontScale > 1.3f)
+    fun applyTo(builder: NotificationCompat.Builder) = builder.apply {
+        // A large icon occupies a second slot next to the expand arrow on HyperOS.
+        setSmallIcon(mark)
+        setColor(iconAccent)
     }
 
     fun applyTo(views: RemoteViews) {

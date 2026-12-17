@@ -27,6 +27,22 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable116Phase") -> Baseline(
+            "stable116", 55L, "1.1.5", "1.1.6",
+            "ac613d1a89d3bf3bc9c9bb40f745c0197ee6f7529528a14ee7948ba2ba87b3d9", nextCode = 57,
+        )
+        args.containsKey("upgrade047Phase") -> Baseline(
+            "upgrade047", 54L, "0.1.46-dev", "0.1.47-dev",
+            "9695f10a8c01534cffc1bcbaf70427ba7f91a531d125b0166ed71b7c839da92f", nextCode = 56,
+        )
+        args.containsKey("stableToDev047Phase") -> Baseline(
+            "stableToDev047", 55L, "1.1.5", "0.1.47-dev",
+            "ac613d1a89d3bf3bc9c9bb40f745c0197ee6f7529528a14ee7948ba2ba87b3d9",
+        )
+        args.containsKey("devToStable116Phase") -> Baseline(
+            "devToStable116", 56L, "0.1.47-dev", "1.1.6",
+            requireNotNull(args.getString("expectedDevApkSha256")).also { require(it.matches(Regex("[0-9a-f]{64}"))) },
+        )
         args.containsKey("stable115Phase") -> Baseline(
             "stable115", 53L, "1.1.4", "1.1.5",
             "70d3a88b74fe71bd31ae3dedf8d17687bfe4c08cbc61e4d9ce8931991883d090", nextCode = 55,
@@ -164,9 +180,11 @@ class Upgrade021InstrumentedTest {
         "stable110", "devToStable110", "stable111", "stable112", "stable113", "devToStable113",
         "stable114", "devToStable114",
         "stable115", "devToStable115",
+        "stable116", "devToStable116",
     )
     private val checkSavedHelper get() = testId in setOf(
         "upgrade042", "upgrade043", "upgrade044", "upgrade045", "upgrade046", "stableToDev046",
+        "upgrade047", "stableToDev047",
     ) || recentStable
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -280,7 +298,7 @@ class Upgrade021InstrumentedTest {
         assertTrue(updates.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
         ActivityScenario.launch(MainActivity::class.java).use {
             if (upgrade041 || checkSavedHelper) awaitStoppedProfile() else Thread.sleep(500)
-            if (testId == "stableToDev046") {
+            if (testId == "stableToDev046" || testId == "stableToDev047") {
                 // Reproduce an explicit Dev selection without contacting the public update feed.
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)

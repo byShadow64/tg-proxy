@@ -38,7 +38,6 @@ class ProxyService : Service() {
     private var restartRequested = false
     private var reconnectAction: PendingIntent? = null
     private var notificationNightMode = 0
-    private var compactIcon = false
     private val resumeSettings by lazy { SecureSettingsStore(this, prefsName = "tgproxy.private.running") }
     private val wakePolicy = NetworkWakePolicy(SystemClock::elapsedRealtime)
     private var networkWakeLock: PowerManager.WakeLock? = null
@@ -429,8 +428,7 @@ class ProxyService : Service() {
     }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (notificationNightMode != (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK) ||
-            compactIcon != NotificationAppearance.needsCompactIcon(newConfig)) {
+        if (notificationNightMode != (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK)) {
             refreshRunningNotification()
         }
     }
@@ -459,7 +457,6 @@ class ProxyService : Service() {
                 PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE).also { action -> reconnectAction = action }
         }
         notificationNightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        compactIcon = NotificationAppearance.needsCompactIcon(resources.configuration)
         val appearance = NotificationAppearance(this)
         val compact = RemoteViews(packageName, R.layout.notification_proxy).apply {
             appearance.applyTo(this)
@@ -478,7 +475,7 @@ class ProxyService : Service() {
             setViewVisibility(R.id.notification_stop, android.view.View.GONE)
             setTextViewText(R.id.notification_title, getString(message))
         }
-        val builder = appearance.applyTo(NotificationCompat.Builder(this, CHANNEL), compactOnly = compactIcon)
+        val builder = appearance.applyTo(NotificationCompat.Builder(this, CHANNEL))
             .setContentTitle(getString(R.string.ui_app_title)).setContentText(getString(message))
             .setContentIntent(open).setOngoing(true).setSilent(true)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
