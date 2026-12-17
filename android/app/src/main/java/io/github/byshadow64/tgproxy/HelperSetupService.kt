@@ -105,7 +105,7 @@ class HelperSetupService : Service() {
         val cancel = PendingIntent.getService(this, 3502, Intent(this, HelperSetupService::class.java).setAction(ACTION_CANCEL).putExtra(EXTRA_RUN, run),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val state = AppRuntime.state.value.sshSetup
-        return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_proxy_notification)
+        return NotificationAppearance(this).applyTo(NotificationCompat.Builder(this, CHANNEL))
             .setContentTitle(getString(R.string.ssh_setup_title)).setContentText(state.progressMessage ?: getString(R.string.ssh_connecting))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setProgress(100, state.percent ?: 0, state.percent == null)

@@ -91,7 +91,7 @@ class HelperEnrollmentService : Service() {
         val open = PendingIntent.getActivity(this, 3601, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val cancel = PendingIntent.getService(this, 3602, Intent(this, HelperEnrollmentService::class.java).setAction(ACTION_CANCEL).putExtra(EXTRA_RUN, run),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        return NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_proxy_notification)
+        return NotificationAppearance(this).applyTo(NotificationCompat.Builder(this, CHANNEL))
             .setContentTitle(getString(R.string.enrollment_title)).setContentText(getString(R.string.enrollment_background))
             .setContentIntent(open).setOngoing(true).setSilent(true).setProgress(0, 0, true)
             .addAction(0, getString(R.string.ui_cancel), cancel).build()

@@ -25,6 +25,14 @@ object LauncherIcons {
         else -> R.drawable.tg_proxy_glass
     }
 
+    @DrawableRes
+    fun adaptive(id: String): Int = when (id) {
+        "sapphire" -> R.mipmap.ic_launcher_sapphire
+        "pearl" -> R.mipmap.ic_launcher_pearl
+        "amber" -> R.mipmap.ic_launcher_amber
+        else -> R.mipmap.ic_launcher
+    }
+
     private fun component(context: Context, id: String) = ComponentName(
         context.packageName, "io.github.byshadow64.tgproxy.launcher." + aliases.getValue(id),
     )
