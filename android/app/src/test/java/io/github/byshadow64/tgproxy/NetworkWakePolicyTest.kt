@@ -4,6 +4,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NetworkWakePolicyTest {
+    @Test fun onlyOffscreenQuietSocketsSampleLessOftenAndProgressRestoresLiveUpdates() {
+        var now = 100L
+        val policy = NetworkWakePolicy { now }
+        fun interval() = policy.sampleIntervalMs(visible = false)
+        assertEquals(5_000L, interval())
+        assertEquals(1_000L, policy.sampleIntervalMs(visible = true))
+        policy.connectionOpened(1)
+        assertEquals(1_000L, interval())
+        now += NetworkWakePolicy.SETUP_WINDOW_MS
+        assertFalse(policy.update(1, 0, 0))
+        assertEquals(2_000L, interval())
+        assertEquals(1_000L, policy.sampleIntervalMs(visible = true))
+        assertTrue(policy.update(1, 0, 8))
+        assertEquals(1_000L, interval())
+        now += NetworkWakePolicy.TRANSFER_WINDOW_MS
+        assertFalse(policy.update(1, 0, 8))
+        assertEquals(2_000L, interval())
+        policy.connectionOpened(2)
+        assertEquals(1_000L, interval())
+        assertFalse(policy.update(0, 0, 8))
+        assertEquals(5_000L, interval())
+        policy.reset()
+        assertEquals(5_000L, interval())
+    }
+
     @Test fun quietListenerAndExpiredQuietSocketNeverHoldCpuIndefinitely() {
         var now = 100L; val policy = NetworkWakePolicy { now }
         assertFalse(policy.update(0, 0, 0))

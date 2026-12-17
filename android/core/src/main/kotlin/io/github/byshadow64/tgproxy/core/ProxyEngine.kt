@@ -158,6 +158,8 @@ class ProxyEngine internal constructor(
         val uplinks = boundedExecutor(config.maxConnections, "uplink")
         val watchdog = ScheduledThreadPoolExecutor(1, daemonFactory("deadline")).apply { removeOnCancelPolicy = true }
         private var watchdogTask: ScheduledFuture<*>? = null
+        private var watchdogPeriodMs = 0L
+        private val onShortDeadline = { synchronized(this) { scheduleWatchdog(WATCHDOG_MS) } }
         val keepAlives = java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(64), daemonFactory("keepalive"), ThreadPoolExecutor.AbortPolicy()).apply { allowCoreThreadTimeOut(true) }
         val acceptor = Thread({
             try { accept() } finally { stopRun(this) }
@@ -192,12 +194,26 @@ class ProxyEngine internal constructor(
                     keepAlives.execute { try { if (!io.closed) transport.keepAlive() } catch (_: Exception) { io.close() } }
                 } catch (_: RejectedExecutionException) { /* Bounded best-effort keepalive; never block the deadline watchdog. */ }
             }
+            synchronized(this) {
+                // Only established streams with no outstanding operation may back off.
+                // Setup and proactive Ping/Pong retain the original 100 ms cadence.
+                val idle = sessions.all { transports[it]?.proactivePing == false && !it.hasDeadline() }
+                scheduleWatchdog(if (idle) IDLE_WATCHDOG_MS else WATCHDOG_MS)
+            }
         }
 
         // The Run lock serializes watchdog changes with admission and removal of sessions.
+        private fun scheduleWatchdog(periodMs: Long) {
+            if (closing || sessions.isEmpty() || watchdogPeriodMs == periodMs) return
+            watchdogTask?.cancel(false)
+            watchdogPeriodMs = periodMs
+            watchdogTask = watchdog.scheduleAtFixedRate(::checkSessions, periodMs, periodMs, TimeUnit.MILLISECONDS)
+        }
+
         private fun cancelWatchdog() {
             watchdogTask?.cancel(false)
             watchdogTask = null
+            watchdogPeriodMs = 0L
         }
 
         private fun accept() {
@@ -218,14 +234,12 @@ class ProxyEngine internal constructor(
                     if (!closing) emit(EventCode.CONNECTION_LIMIT)
                     continue
                 }
-                val io = SessionIo()
+                val io = SessionIo(onShortDeadline = onShortDeadline)
                 io.track(client)
                 val networkReplies = synchronized(this) {
                     if (closing) { io.close(); slots.release(); return }
                     sessions.add(io); active.incrementAndGet()
-                    if (watchdogTask == null) {
-                        watchdogTask = watchdog.scheduleAtFixedRate(::checkSessions, 100, 100, TimeUnit.MILLISECONDS)
-                    }
+                    scheduleWatchdog(WATCHDOG_MS)
                     replies
                 }
                 emit(EventCode.CONNECTION_OPENED)
@@ -282,13 +296,15 @@ class ProxyEngine internal constructor(
                 val crypto = Obfuscated2.context(handshake, secret, relay)
                 val upstream = ArrayBlockingQueue<BinaryTransport>(1)
                 // Watch client EOF while dialing instead of holding abandoned Telegram attempts until setup ends.
-                // Only two encrypted read chunks are retained; no transport/crypto bytes are consumed twice.
+                // Fill up to two encrypted blocks regardless of TCP fragmentation. The normal read
+                // buffer can also probe for EOF at the exact limit without another allocation.
                 client.soTimeout = 100
                 uplinks.execute {
                     val splitter = MsgSplitter(handshake.protocol)
                     val pending = ArrayDeque<ByteArray>()
                     try {
-                        val buffer = ByteArray(STREAM_CHUNK_BYTES)
+                        var buffer = ByteArray(STREAM_CHUNK_BYTES)
+                        var buffered = 0
                         var destination: BinaryTransport? = null
                         fun forward(chunk: ByteArray, count: Int, writer: BinaryTransport) {
                             val plain = crypto.clientDecrypt.update(chunk, count)
@@ -301,7 +317,7 @@ class ProxyEngine internal constructor(
                             if (destination == null) {
                                 // With a request queued, wait for the relay instead of blocking
                                 // on a second client read. Telegram may be waiting for our reply.
-                                destination = if (pending.isEmpty()) upstream.poll()
+                                destination = if (pending.isEmpty() && buffered == 0) upstream.poll()
                                     else upstream.poll(50, TimeUnit.MILLISECONDS)
                                 if (io.closed) break
                                 if (destination != null) {
@@ -310,9 +326,16 @@ class ProxyEngine internal constructor(
                                         val chunk = pending.removeFirst()
                                         forward(chunk, chunk.size, destination)
                                     }
-                                } else if (pending.size >= 2) continue
+                                    if (buffered > 0) {
+                                        forward(buffer, buffered, destination)
+                                        buffered = 0
+                                    }
+                                } else if (pending.size == 2 && buffered > 0) continue
                             }
-                            val count = try { input.read(buffer) }
+                            // At the cap a single lookahead byte distinguishes a disconnected client
+                            // from a sender that must be backpressured until the route is ready.
+                            val capacity = if (pending.size == 2) 1 else buffer.size - buffered
+                            val count = try { input.read(buffer, buffered, capacity) }
                             catch (_: SocketTimeoutException) { continue }
                             catch (_: java.io.IOException) {
                                 synchronized(replyGate) { if (!io.closed) clientDisconnected = true }
@@ -328,8 +351,13 @@ class ProxyEngine internal constructor(
                             if (count == 0) continue
                             if (destination == null) {
                                 // Briefly probe for client cancellation between relay waits.
-                                if (pending.isEmpty()) client.soTimeout = 1
-                                pending.addLast(buffer.copyOf(count))
+                                if (pending.isEmpty() && buffered == 0) client.soTimeout = 1
+                                buffered += count
+                                if (buffered == buffer.size) {
+                                    pending.addLast(buffer)
+                                    buffer = ByteArray(STREAM_CHUNK_BYTES)
+                                    buffered = 0
+                                }
                             } else forward(buffer, count, destination)
                         }
                     } catch (failure: Exception) { reportFailure(failure, io) }
@@ -469,6 +497,7 @@ class ProxyEngine internal constructor(
     }
 
     companion object {
+        private const val WATCHDOG_MS = 100L
         private fun domains(handshake: ClientHandshake): List<String> {
             val primary = TelegramRelayPolicy.officialDomain(handshake.dc, handshake.media)
             return if (handshake.media) listOf(primary, TelegramRelayPolicy.officialDomain(handshake.dc, false)) else listOf(primary)

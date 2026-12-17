@@ -20,7 +20,7 @@ internal class WebSocketRateLimited : IOException()
 internal class WebSocketTransport private constructor(
     private val socket: Socket, private val input: InputStream, private val io: SessionIo,
     private val keepAliveClock: () -> Long,
-    private val proactivePing: Boolean,
+    override val proactivePing: Boolean,
 ) : BinaryTransport {
     private val output = socket.getOutputStream()
     private val sendLock = Any()

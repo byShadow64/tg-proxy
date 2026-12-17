@@ -27,10 +27,50 @@ CF_FALLBACK_TIMEOUT = 12.0
 CF_WS_ATTEMPT_TIMEOUT = 3.0
 TCP_SETUP_TIMEOUT = 10.0
 TCP_CLOSE_TIMEOUT = 1.0
-_tcp_failures: Dict[Tuple[str, int], int] = {}
-_tcp_retry_after: Dict[Tuple[str, int], float] = {}
-_tcp_connecting: Dict[Tuple[str, int], asyncio.Event] = {}
+TCP_READY_SLOTS = 4
 _cf_backoff = CfWebSocketBackoff(30.0)
+
+
+class _TcpEndpoint:
+    """One cold probe, then bounded parallel setup on this listener's loop."""
+
+    def __init__(self):
+        self.active = self.successes = self.failures = 0
+        self.retry_after = 0.0
+        self.retired = False
+        self.changed = asyncio.Event()
+
+    async def acquire(self, deadline):
+        async with asyncio.timeout_at(deadline):
+            while not self.retired and time.monotonic() >= self.retry_after:
+                if asyncio.get_running_loop().time() >= deadline:
+                    return False
+                limit = TCP_READY_SLOTS if self.successes and not self.failures else 1
+                if self.active < limit:
+                    self.active += 1
+                    return True
+                self.changed.clear()
+                await self.changed.wait()
+        return False
+
+    def finish(self, started, success):
+        self.active -= 1
+        self.changed.set()
+        if self.retired or success is None:
+            return
+        if success:
+            self.successes += 1
+            self.failures = 0
+            self.retry_after = 0.0
+        elif self.successes == started and time.monotonic() >= self.retry_after:
+            # A burst of failures counts once. A more recent success wins.
+            self.failures += 1
+            delay = min(TCP_BACKOFF_INITIAL * 2 ** min(self.failures - 1, 7),
+                        TCP_BACKOFF_MAX)
+            self.retry_after = time.monotonic() + delay
+
+
+_tcp_endpoints: Dict[Tuple[str, int], _TcpEndpoint] = {}
 
 
 class _SplitterBufferBudget:
@@ -63,9 +103,10 @@ _splitter_buffer_budget = _SplitterBufferBudget()
 
 
 def reset_tcp_backoff() -> None:
-    _tcp_failures.clear()
-    _tcp_retry_after.clear()
-    _tcp_connecting.clear()
+    for endpoint in _tcp_endpoints.values():
+        endpoint.retired = True
+        endpoint.changed.set()
+    _tcp_endpoints.clear()
 
 
 def reset_cf_backoff() -> None:
@@ -475,49 +516,42 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
     key = (dst, port)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TCP_SETUP_TIMEOUT
-    # Keep one dial in flight per address. Concurrent media sessions need
-    # their own sockets if that dial succeeds, within the original budget.
-    while (pending := _tcp_connecting.get(key)) is not None:
-        try:
-            await asyncio.wait_for(pending.wait(), deadline - loop.time())
-        except asyncio.TimeoutError:
+    endpoint = _tcp_endpoints.get(key)
+    if endpoint is None:
+        endpoint = _tcp_endpoints[key] = _TcpEndpoint()
+    try:
+        if not await endpoint.acquire(deadline):
             return False
-    if time.monotonic() < _tcp_retry_after.get(key, 0):
-        log.debug("[%s] TCP fallback to %s:%d skipped (backoff)",
-                  label, dst, port)
+    except asyncio.TimeoutError:
+        # A local queue timeout tells us nothing about the remote address.
         return False
-
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        return False
-    ready = _tcp_connecting[key] = asyncio.Event()
+    started = endpoint.successes
+    success = None
     rw = None
     try:
         try:
             log.info("[%s] TCP fallback to %s:%d", label, dst, port)
-            rr, rw = await asyncio.wait_for(asyncio.open_connection(dst, port),
-                                            remaining)
-            enable_tcp_keepalive(rw)
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise asyncio.TimeoutError()
-            rw.write(relay_init)
-            await asyncio.wait_for(rw.drain(), remaining)
+            async with asyncio.timeout_at(deadline):
+                rr, rw = await asyncio.open_connection(dst, port)
+                if endpoint.retired:
+                    return False
+                enable_tcp_keepalive(rw)
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError()
+                rw.write(relay_init)
+                await rw.drain()
+                if endpoint.retired:
+                    return False
+                if loop.time() >= deadline:
+                    raise asyncio.TimeoutError()
+            success = True
         except Exception as exc:
-            failures = _tcp_failures.get(key, 0) + 1
-            _tcp_failures[key] = failures
-            delay = min(TCP_BACKOFF_INITIAL * 2 ** min(failures - 1, 7),
-                        TCP_BACKOFF_MAX)
-            _tcp_retry_after[key] = time.monotonic() + delay
-            log.warning("[%s] TCP fallback to %s:%d failed: %r; retry in %.0fs",
-                        label, dst, port, exc, delay)
+            success = False
+            log.warning("[%s] TCP fallback to %s:%d failed: %r", label, dst, port, exc)
             return False
         finally:
-            _tcp_connecting.pop(key, None)
-            ready.set()
+            endpoint.finish(started, success)
 
-        _tcp_failures.pop(key, None)
-        _tcp_retry_after.pop(key, None)
         stats.connections_tcp_fallback += 1
         await _bridge_tcp_reencrypt(reader, writer, rr, rw, label, ctx)
         return True

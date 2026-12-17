@@ -17,6 +17,7 @@ internal const val CONNECT_TIMEOUT_MS = 10_000
 internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
+internal const val IDLE_WATCHDOG_MS = 1_000L
 private const val TLS_CHUNK_BYTES = 16 * 1024
 internal const val QUICK_ACK_BYTES = 4
 
@@ -29,6 +30,7 @@ internal interface BinaryTransport : Closeable {
     fun receive(): ByteArray?
     // Called on the receive thread immediately after a non-empty read.
     fun substantiveReply(chunk: ByteArray): Boolean = chunk.size > QUICK_ACK_BYTES
+    val proactivePing: Boolean get() = false
     fun claimKeepAlive(nowNanos: Long): Boolean = false
     fun keepAlive() {}
 }
@@ -37,6 +39,7 @@ internal interface BinaryTransport : Closeable {
 internal class SessionIo(
     private val parent: SessionIo? = null,
     private val nanoTime: () -> Long = System::nanoTime,
+    private val onShortDeadline: (() -> Unit)? = parent?.onShortDeadline,
 ) : Closeable {
     private class Deadline(val until: Long, val abortSocket: Socket?, val fired: AtomicBoolean = AtomicBoolean())
     private val sockets = ConcurrentHashMap.newKeySet<Socket>()
@@ -113,6 +116,9 @@ internal class SessionIo(
         val deadline = Deadline(nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong()), abortSocket)
         deadlines[name] = deadline
         try {
+            // Transfers have at least 20 s to the next deadline. A shorter operation
+            // must also wake an idle watchdog, including operations on child routes.
+            if (timeoutMs <= 2 * IDLE_WATCHDOG_MS) onShortDeadline?.invoke()
             val result = action()
             // A native call can still return normally after the watchdog has
             // retired this individual socket. Only the owner of the deadline
@@ -139,8 +145,11 @@ internal class SessionIo(
         }
         finally { deadlines.remove(name, deadline) }
     }
+    fun hasDeadline(): Boolean = deadlines.isNotEmpty() || children.any { it.hasDeadline() }
+
     fun expire(now: Long) {
-        children.forEach { it.expire(now) }
+        if (children.isNotEmpty()) children.forEach { it.expire(now) }
+        if (deadlines.isEmpty()) return
         val expired = deadlines.entries.filter { now >= it.value.until }.minByOrNull { it.value.until }
         // A read may have completed or renewed this deadline since the scan.
         if (!closed && expired != null && deadlines.remove(expired.key, expired.value)) {

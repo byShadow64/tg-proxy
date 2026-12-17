@@ -19,6 +19,7 @@ internal class RoutedTransport(val delegate: BinaryTransport, val route: DirectR
     override fun send(bytes: ByteArray) = delegate.send(bytes)
     override fun receive() = delegate.receive()
     override fun substantiveReply(chunk: ByteArray) = delegate.substantiveReply(chunk)
+    override val proactivePing get() = delegate.proactivePing
     override fun claimKeepAlive(nowNanos: Long) = delegate.claimKeepAlive(nowNanos)
     override fun keepAlive() = delegate.keepAlive()
     override fun close() = delegate.close()
