@@ -5,12 +5,16 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.ui.ProxySettingsUi
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
+import io.github.byshadow64.tgproxy.ui.theme.AppearancePreferences
+import io.github.byshadow64.tgproxy.ui.theme.GlassStyle
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -90,7 +94,8 @@ class ProxyServiceInstrumentedTest {
                         assertEquals(context.getString(R.string.connection_reconnect), retry.contentDescription.toString())
                         assertTrue(retry.hasOnClickListeners())
                         val button = compact.findViewById<android.widget.TextView>(R.id.notification_stop)
-                        assertEquals(context.getString(R.string.service_stop), button.text.toString())
+                        assertEquals(context.getString(R.string.notification_stop_short), button.text.toString())
+                        assertEquals(context.getString(R.string.service_stop), button.contentDescription.toString())
                         assertEquals(android.view.View.VISIBLE, button.visibility)
                         assertNotNull("Compact Stop needs its own contrasting surface", button.background)
                         val density = context.resources.displayMetrics.density
@@ -133,6 +138,83 @@ class ProxyServiceInstrumentedTest {
                     waitUntil { !AppRuntime.state.value.isSaving && AppRuntime.state.value.settings == originalSettings.ui() }
                     assertTrue(privatePrefs.edit().putString("encrypted_v1", originalCiphertext).commit())
                 }
+            }
+        }
+    }
+
+    @Test fun changingPaletteAndIconReappliesTheLiveNotificationWithoutReconnecting() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val store = AppearancePreferences.from(context)
+        val initial = store.read(LauncherIcons.current(context))
+        fun current() = manager.activeNotifications.singleOrNull { it.id == 1 }?.notification
+        if (Build.VERSION.SDK_INT >= 33)
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            waitUntil { AppRuntime.state.value.hasSavedSettings && !AppRuntime.state.value.isSaving }
+            assertEquals(ProxyStatus.STOPPED, AppRuntime.state.value.status)
+            try {
+                scenario.onActivity { ContextCompat.startForegroundService(it,
+                    Intent(it, ProxyService::class.java).setAction(ProxyService.ACTION_START)) }
+                waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING && current()?.actions?.size == 2 }
+                val session = requireNotNull(AppRuntime.runningSession())
+                val first = requireNotNull(current())
+                lateinit var compact: android.view.View
+                instrumentation.runOnMainSync { compact = first.contentView.apply(context, null) }
+                val loopback = InetAddress.getByName("127.0.0.1")
+                Socket(loopback, requireNotNull(AppRuntime.telegramUri()).getQueryParameter("port")!!.toInt()).use { socket ->
+                    waitUntil { AppRuntime.state.value.metrics.activeConnections > 0 }
+                    assertEquals(R.mipmap.ic_proxy_system, context.applicationInfo.icon)
+                    assertNull(first.getLargeIcon())
+                    fun checkChoice(style: GlassStyle, icon: GlassStyle, color: Int, background: Int, iconColor: Int = color) {
+                        val before = requireNotNull(current()).`when`
+                        scenario.onActivity {
+                            assertTrue(LauncherIcons.apply(it, icon.id))
+                            store.save(initial.copy(style = style, icon = icon))
+                        }
+                        waitUntil {
+                            val posted = current()
+                            posted != null && posted.`when` != before && posted.color == context.getColor(iconColor)
+                        }
+                        val posted = requireNotNull(current())
+                        assertNull("Only the icon next to the title should be present", posted.getLargeIcon())
+                        val mark = requireNotNull(posted.smallIcon.loadDrawable(context)).toBitmap(96, 96)
+                        val markPixels = IntArray(96 * 96)
+                        mark.getPixels(markPixels, 0, 96, 0, 0, 96, 96)
+                        assertTrue("The icon must follow the launcher selection", markPixels.any { it == context.getColor(iconColor) })
+                        assertEquals(session, AppRuntime.runningSession())
+                        assertEquals(first.actions.map { it.actionIntent }, posted.actions.map { it.actionIntent })
+                        instrumentation.runOnMainSync {
+                            posted.contentView.reapply(context, compact)
+                            val retry = compact.findViewById<android.widget.ImageButton>(R.id.notification_reconnect)
+                            val pixels = IntArray(96 * 96)
+                            retry.drawable.toBitmap(96, 96).getPixels(pixels, 0, 96, 0, 0, 96, 96)
+                            assertTrue("Reconnect must follow the palette", pixels.any { it == context.getColor(color) })
+                            val stop = compact.findViewById<android.widget.TextView>(R.id.notification_stop)
+                            val fill = stop.background.toBitmap(240, 120).getPixel(120, 60)
+                            assertEquals(background, fill)
+                            assertTrue(ColorUtils.calculateContrast(stop.currentTextColor, fill) >= 4.5)
+                        }
+                    }
+                    checkChoice(GlassStyle.SAPPHIRE, GlassStyle.SAPPHIRE, R.color.notification_action_sapphire, 0xFF043F99.toInt())
+                    checkChoice(GlassStyle.SAPPHIRE, GlassStyle.AMBER, R.color.notification_action_sapphire, 0xFF043F99.toInt(),
+                        R.color.notification_action_amber)
+                    checkChoice(GlassStyle.PEARL, GlassStyle.AMBER, R.color.notification_action_pearl, 0xFF503392.toInt(),
+                        R.color.notification_action_amber)
+                    checkChoice(GlassStyle.AMBER, GlassStyle.PEARL, R.color.notification_action_amber, 0xFF803300.toInt(),
+                        R.color.notification_action_pearl)
+                    checkChoice(GlassStyle.EMERALD, GlassStyle.EMERALD, R.color.notification_action, 0xFF006B57.toInt())
+                    socket.soTimeout = 250
+                    assertThrows(java.net.SocketTimeoutException::class.java) { socket.getInputStream().read() }
+                }
+            } finally {
+                scenario.onActivity { it.stopService(Intent(it, ProxyService::class.java)) }
+                waitUntil { AppRuntime.state.value.status == ProxyStatus.STOPPED && current() == null }
+                assertTrue(LauncherIcons.apply(context, initial.icon.id))
+                store.save(initial)
+                instrumentation.waitForIdleSync()
+                assertNull(current())
             }
         }
     }

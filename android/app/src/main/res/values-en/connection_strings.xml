@@ -2,6 +2,7 @@
 <resources>
     <string name="connection_offline_body">No network connection. Turn on Wi-Fi or mobile data. You can leave the proxy running.</string>
     <string name="connection_reconnect">Reconnect</string>
+    <string name="notification_stop_short">@string/service_stop</string>
     <string name="connection_waiting">Waiting for Telegram</string>
     <string name="connection_awaiting_reply">Waiting for a server reply</string>
     <string name="connection_reply_now">Last reply · just now</string>

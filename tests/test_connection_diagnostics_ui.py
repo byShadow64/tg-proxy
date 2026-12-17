@@ -586,13 +586,14 @@ if _NATIVE_MODE:
             card.results = [result("direct", dc=2, media=bool(index % 2)) for index in range(100)]
             card.report = report(card.results)
             card._render()
-            # CTkTextbox checks overflow on a timer. The text can already
-            # scroll while Tk still discards wheel events on its unmapped bar.
+            # CTk checks overflow on a timer. Wait for the vertical bar to receive
+            # events and the temporary horizontal bar to stop resizing the viewport.
+            inner = card.result_text._textbox
             scrollbar = card.result_text._y_scrollbar._canvas
             self.until(lambda: scrollbar.winfo_viewable() and scrollbar.winfo_width() > 4
-                       and scrollbar.winfo_height() > 4)
+                       and scrollbar.winfo_height() > 4 and inner.xview() == (0.0, 1.0)
+                       and not card.result_text._x_scrollbar.winfo_ismapped())
             outer = view.overview._parent_canvas
-            inner = card.result_text._textbox
             outer.yview_moveto(0.25)
             inner.yview_moveto(0.4)
             self.pump(30)

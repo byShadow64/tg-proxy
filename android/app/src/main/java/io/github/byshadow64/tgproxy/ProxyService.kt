@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -11,6 +12,7 @@ import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import io.github.byshadow64.tgproxy.core.*
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
+import io.github.byshadow64.tgproxy.ui.theme.AppearancePreferences
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -35,6 +37,7 @@ class ProxyService : Service() {
     // Main-thread state. Android recreation uses a null Intent.
     private var restartRequested = false
     private var reconnectAction: PendingIntent? = null
+    private var notificationNightMode = 0
     private val resumeSettings by lazy { SecureSettingsStore(this, prefsName = "tgproxy.private.running") }
     private val wakePolicy = NetworkWakePolicy(SystemClock::elapsedRealtime)
     private var networkWakeLock: PowerManager.WakeLock? = null
@@ -60,6 +63,9 @@ class ProxyService : Service() {
         AppRuntime.initialize(this)
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.service_channel), NotificationManager.IMPORTANCE_LOW))
+        scope.launch(Dispatchers.Main.immediate) {
+            AppearancePreferences.changes.collect { refreshRunningNotification() }
+        }
         scope.launch {
             AppRuntime.visibleMainActivities.map { it > 0 }.distinctUntilChanged().collect { visible ->
                 if (visible) sampleRequests.trySend(Unit)
@@ -420,6 +426,17 @@ class ProxyService : Service() {
         wakePolicy.reset()
         networkWakeLock?.let { if (it.isHeld) it.release() }; networkWakeLock = null; wakeRenewedAt = 0
     }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (notificationNightMode != (newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK)) {
+            refreshRunningNotification()
+        }
+    }
+    private fun refreshRunningNotification() {
+        if (restartRequested && engine.get() != null && AppRuntime.state.value.status == ProxyStatus.RUNNING) {
+            updateNotification(R.string.service_notification)
+        }
+    }
     private fun updateNotification(message: Int) {
         try { getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification(message)) }
         catch (_: SecurityException) { /* A revoked notification permission must not stop the listener. */ }
@@ -439,12 +456,16 @@ class ProxyService : Service() {
                 .setAction(ACTION_RECONNECT).putExtra(EXTRA_NOTIFICATION_SESSION, it),
                 PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE).also { action -> reconnectAction = action }
         }
+        notificationNightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val appearance = NotificationAppearance(this)
         val compact = RemoteViews(packageName, R.layout.notification_proxy).apply {
+            appearance.applyTo(this)
             // System UI may reapply the same RemoteViews after startup.
             setTextViewText(R.id.notification_title, getString(if (message == R.string.service_notification) R.string.ui_app_title else message))
             setViewVisibility(R.id.notification_reconnect, if (reconnect == null) android.view.View.GONE else android.view.View.VISIBLE)
             if (reconnect != null) setOnClickPendingIntent(R.id.notification_reconnect, reconnect)
-            setTextViewText(R.id.notification_stop, getString(R.string.service_stop))
+            setTextViewText(R.id.notification_stop, getString(R.string.notification_stop_short))
+            setContentDescription(R.id.notification_stop, getString(R.string.service_stop))
             setOnClickPendingIntent(R.id.notification_stop, stop)
             setOnClickPendingIntent(R.id.notification_open, open)
         }
@@ -454,10 +475,9 @@ class ProxyService : Service() {
             setViewVisibility(R.id.notification_stop, android.view.View.GONE)
             setTextViewText(R.id.notification_title, getString(message))
         }
-        val builder = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_proxy_notification)
-            .setContentTitle("TG Proxy").setContentText(getString(message))
+        val builder = appearance.applyTo(NotificationCompat.Builder(this, CHANNEL))
+            .setContentTitle(getString(R.string.ui_app_title)).setContentText(getString(message))
             .setContentIntent(open).setOngoing(true).setSilent(true)
-            .setColor(getColor(R.color.notification_action))
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(compact).setCustomBigContentView(expanded)
             .addAction(R.drawable.ic_proxy_notification, getString(R.string.service_stop), stop)

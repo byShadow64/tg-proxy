@@ -1,3 +1,6 @@
 <resources>
     <color name="notification_action">#69E4C7</color>
+    <color name="notification_action_sapphire">#75D6FF</color>
+    <color name="notification_action_pearl">#DAC7FF</color>
+    <color name="notification_action_amber">#FFBE79</color>
 </resources>

@@ -576,8 +576,8 @@ object UpdateManager {
         val pending = PendingIntent.getActivity(context, NOTIFICATION_ID,
             Intent(context, MainActivity::class.java).putExtra("show_updates", true), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         try {
-            nm.notify(NOTIFICATION_ID, NotificationCompat.Builder(context, "updates")
-                .setSmallIcon(R.drawable.ic_proxy_notification).setContentTitle(context.getString(R.string.update_available, state.value.version))
+            nm.notify(NOTIFICATION_ID, NotificationAppearance(context).applyTo(NotificationCompat.Builder(context, "updates"))
+                .setContentTitle(context.getString(R.string.update_available, state.value.version))
                 .setContentText(context.getString(if (state.value.phase == UpdatePhase.READY) R.string.update_ready else R.string.update_notification_available))
                 .setContentIntent(pending).setAutoCancel(true).setOnlyAlertOnce(true).build())
         } catch (_: SecurityException) { /* Notification permission is optional; the in-app card remains. */ }

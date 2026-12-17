@@ -1,9 +1,13 @@
 package io.github.byshadow64.tgproxy.ui.theme
 
+import android.content.Context
 import android.content.SharedPreferences
 import androidx.annotation.StringRes
 import androidx.core.content.edit
 import io.github.byshadow64.tgproxy.R
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 
 enum class GlassStyle(val id: String, @StringRes val title: Int) {
     EMERALD("emerald", R.string.appearance_emerald),
@@ -32,6 +36,14 @@ data class Appearance(
 
 /** Separate from the encrypted proxy profile. The launcher owns the icon selection. */
 internal class AppearancePreferences(private val prefs: SharedPreferences) {
+    companion object {
+        fun from(context: Context) = AppearancePreferences(context.getSharedPreferences("appearance", Context.MODE_PRIVATE))
+
+        // Changing only the launcher alias does not generate a SharedPreferences callback.
+        private val savedChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val changes = savedChanges.asSharedFlow()
+    }
+
     fun read(launcherIcon: String): Appearance {
         val saved = prefs.all
         return Appearance(
@@ -46,5 +58,6 @@ internal class AppearancePreferences(private val prefs: SharedPreferences) {
             putString("theme", appearance.theme.id)
             putString("style", appearance.style.id)
         }
+        savedChanges.tryEmit(Unit)
     }
 }

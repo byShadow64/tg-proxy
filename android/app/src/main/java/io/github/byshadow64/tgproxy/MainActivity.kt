@@ -55,7 +55,7 @@ class MainActivity : ComponentActivity() {
         }
         acceptLaunchIntent(intent)
         setContent {
-            val preferences = remember { AppearancePreferences(getSharedPreferences("appearance", MODE_PRIVATE)) }
+            val preferences = remember { AppearancePreferences.from(this) }
             var appearance by remember { mutableStateOf(preferences.read(LauncherIcons.current(this))) }
             val dark = appearance.theme.isDark(isSystemInDarkTheme())
             LaunchedEffect(dark) {
