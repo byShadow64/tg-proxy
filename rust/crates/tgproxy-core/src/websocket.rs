@@ -873,24 +873,40 @@ async fn send_request(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inbound {
+    Reading(Instant),
+    Delivering(Instant),
+}
+
 async fn peer_liveness<F: Future<Output = io::Result<()>>>(
-    mut inbound: watch::Receiver<Instant>,
+    mut inbound: watch::Receiver<Inbound>,
     mut send_ping: impl FnMut() -> F,
 ) -> io::Result<()> {
     loop {
-        let last_read = *inbound.borrow_and_update();
-        sleep_until(last_read + KEEPALIVE_INTERVAL).await;
-        if *inbound.borrow() > last_read {
+        let current = *inbound.borrow_and_update();
+        let Inbound::Reading(since) = current else {
+            // While delivering a frame, the local write deadline applies.
+            // We cannot read a Pong until the next socket read.
+            inbound
+                .changed()
+                .await
+                .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+            continue;
+        };
+        sleep_until(since + KEEPALIVE_INTERVAL).await;
+        if *inbound.borrow() != current {
             continue;
         }
         send_ping().await?;
         // A successful local write alone says nothing about the peer. Allow
         // a Pong or other valid incoming progress to satisfy the probe.
         let deadline = Instant::now() + KEEPALIVE_REPLY_TIMEOUT;
-        let received_at = *timeout_at(deadline, inbound.wait_for(|at| *at > last_read))
-            .await
-            .map_err(timed_out)?
-            .map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        let (Inbound::Reading(received_at) | Inbound::Delivering(received_at)) =
+            *timeout_at(deadline, inbound.wait_for(|state| *state != current))
+                .await
+                .map_err(timed_out)?
+                .map_err(|_| io::ErrorKind::ConnectionAborted)?;
         if received_at >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -990,7 +1006,7 @@ async fn transfer(
         .as_ref()
         .map_or(INITIAL_RESPONSE_BUDGET, |route| route.first_reply_window);
     let (reply, replies) = watch::channel(FirstReply::WaitingForRequest);
-    let (inbound, received) = watch::channel(Instant::now());
+    let (inbound, received) = watch::channel(Inbound::Reading(Instant::now()));
     let progress = Arc::clone(&socket.get_ref().write_progress);
     let mut socket = Some(socket);
     let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
@@ -1069,13 +1085,16 @@ async fn transfer(
                 Vec::new()
             };
             loop {
+                if probe_peer {
+                    inbound.send_replace(Inbound::Reading(Instant::now()));
+                }
                 let message = from_relay
                     .next(&mut input)
                     .await
                     .map_err(TransferError::Upstream)?;
                 let received_at = feedback.as_ref().map(|_| Instant::now());
                 if probe_peer && let Some(received_at) = received_at {
-                    inbound.send_replace(received_at);
+                    inbound.send_replace(Inbound::Delivering(received_at));
                 }
                 let mut owned;
                 let shared;

@@ -552,28 +552,29 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                 up_packets += 1
                 plain = ctx.clt_dec.update(chunk)
                 chunk = ctx.tg_enc.update(plain)
-                if splitter:
-                    parts = splitter.split(chunk, plain)
-                    if not parts:
-                        continue
-                    if observation is not None:
-                        observation.requested()
-                    if activity is not None:
-                        activity.send_started()
-                    if len(parts) > 1:
+                parts = splitter.split(chunk, plain) if splitter else None
+                if parts is not None and not parts:
+                    continue
+                if observation is not None:
+                    observation.requested()
+                if activity is not None:
+                    activity.send_started()
+                try:
+                    if parts is None:
+                        await ws.send(chunk)
+                    elif len(parts) > 1:
                         await ws.send_batch(parts)
                     else:
                         await ws.send(parts[0])
-                    if activity is not None:
-                        activity.sent(sum(map(len, parts)))
-                else:
+                except OSError as exc:
+                    # The failed sender can finish first and cancel the receiver
+                    # before it observes EOF. Never replay a partial request.
                     if observation is not None:
-                        observation.requested()
-                    if activity is not None:
-                        activity.send_started()
-                    await ws.send(chunk)
-                    if activity is not None:
-                        activity.sent(len(chunk))
+                        observation.upstream_closed()
+                    close_reason = f"upstream: {type(exc).__name__}"
+                    break
+                if activity is not None:
+                    activity.sent(len(chunk) if parts is None else sum(map(len, parts)))
         except asyncio.CancelledError:
             return
         except (ConnectionError, OSError) as e:
@@ -687,8 +688,13 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     stats.bytes_down += n
                     plain = ctx.tg_dec.update(data)
                     data = ctx.clt_enc.update(plain)
-                dst_w.write(data)
-                await drain_relay(dst_w)
+                try:
+                    dst_w.write(data)
+                    await drain_relay(dst_w)
+                except OSError:
+                    if is_up and observation is not None:
+                        observation.upstream_closed()
+                    raise
                 if not is_up:
                     stats.received(n, "TCP")
                     if observation is not None:

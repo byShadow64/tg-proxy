@@ -4,14 +4,52 @@ import org.junit.Assert.*
 import org.junit.Test
 import java.io.EOFException
 import java.net.InetAddress
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class SharedHostResolverTest {
     private val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+
+    @Test fun queuedLookupsSurviveRouteRefreshButRetireOnNetworkReplacement() {
+        for (replaced in listOf(false, true)) {
+            val executor = dnsExecutor()
+            val release = CountDownLatch(1)
+            val calls = AtomicInteger()
+            val caller = Executors.newSingleThreadExecutor()
+            SharedHostResolver({ calls.incrementAndGet(); listOf(address) }, executor).use { resolver ->
+                try {
+                    // Occupy both workers so the lookup is queued and cannot have used DNS yet.
+                    repeat(2) { executor.execute { release.await() } }
+                    val result = caller.submit<List<InetAddress>> {
+                        SessionIo().use { resolver.resolveAll("waiting.invalid", it) }
+                    }
+                    await { executor.queue.size == 1 }
+                    resolver.networkChanged(replaced)
+                    if (replaced) {
+                        val error = assertThrows(ExecutionException::class.java) { result.get(1, TimeUnit.SECONDS) }
+                        assertTrue(error.cause is CancellationException)
+                        assertTrue(executor.queue.isEmpty())
+                    } else {
+                        resolver.networkChanged(replaced = false)
+                        release.countDown()
+                        assertEquals(listOf(address), result.get(1, TimeUnit.SECONDS))
+                    }
+                    release.countDown()
+                    SessionIo().use { assertEquals(listOf(address), resolver.resolveAll("waiting.invalid", it)) }
+                    assertEquals(1, calls.get())
+                } finally {
+                    release.countDown()
+                    caller.shutdownNow()
+                    caller.awaitTermination(1, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
 
     @Test fun abandonedUninterruptibleDnsRemainsSharedAndItsCompletedResultIsCached() {
         val started = CountDownLatch(1); val release = CountDownLatch(1); val calls = AtomicInteger()

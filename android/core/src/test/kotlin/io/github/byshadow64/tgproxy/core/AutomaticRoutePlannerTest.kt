@@ -8,6 +8,7 @@ import java.net.ConnectException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
@@ -146,6 +147,24 @@ class AutomaticRoutePlannerTest {
         }
     }
 
+    @Test fun saturatedDirectQueueCanUseHelperWithoutCoolingDownDirect() {
+        val dials = mutableListOf<Path>()
+        DirectRoutePlanner({ _, child ->
+            child.operation("dns", 500) { throw RejectedExecutionException() }
+        }, useRelays = false).use { direct ->
+            SessionIo().use { io ->
+                val flow = planner.connect(chat, io) { path, attempt, budget ->
+                    dials += path
+                    if (path == Path.DIRECT) direct.connect(chat, attempt, budget.toLong()) else Idle()
+                }
+                assertEquals(Path.PRIMARY, flow.path)
+                assertEquals(listOf(Path.DIRECT, Path.PRIMARY), dials)
+                assertFalse(io.closed)
+            }
+        }
+        assertEquals(Path.DIRECT, sample(chat, 40))
+    }
+
     @Test fun repeatedSoftRefreshKeepsTheOriginalDeadlineAndDoesNotReplayDials() {
         val dials = mutableListOf<Path>()
         SessionIo().use { io ->
@@ -210,6 +229,8 @@ class AutomaticRoutePlannerTest {
             RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY),
             RegistryException(RegistryFailureCode.CANCELLED),
             RegistryException(RegistryFailureCode.RATE_LIMITED),
+            RejectedExecutionException(),
+            java.util.concurrent.CancellationException(),
         )) {
             val routes = AutomaticRoutePlanner(true, { NetworkClass.UNKNOWN })
             val dials = mutableListOf<Path>()
