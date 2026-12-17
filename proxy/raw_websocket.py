@@ -376,6 +376,8 @@ class RawWebSocket:
         continuation_due = None
         while not self._closed:
             opcode, payload, fin = await self._read_frame(continuation_due)
+            if self._closed:  # close() may have discarded the prefix during a read.
+                return None
 
             if opcode == self.OP_CLOSE:
                 code, reason = self._parse_close(payload)
@@ -394,16 +396,8 @@ class RawWebSocket:
                 continue
 
             if opcode in (self.OP_CONT, self.OP_BINARY):
-                if opcode == self.OP_CONT:
-                    if not self._fragmented:
-                        raise ConnectionError("Unexpected WebSocket continuation")
-                elif self._fragmented:
-                    raise ConnectionError("Interleaved WebSocket messages")
                 if fin and not self._fragmented:
                     return payload
-                # Check before copying, and track empty first fragments too.
-                if len(self._frag) + len(payload) > self.MAX_MESSAGE_LEN:
-                    raise ConnectionError("WS message too large")
                 self._frag.extend(payload)
                 self._fragmented = not fin
                 if not fin:
@@ -540,6 +534,12 @@ class RawWebSocket:
         if opcode not in (self.OP_CONT, self.OP_BINARY, self.OP_CLOSE,
                           self.OP_PING, self.OP_PONG):
             raise ConnectionError("Unsupported WebSocket opcode")
+        # An empty first fragment still starts a message. The opcode alone
+        # can make a frame invalid, even before its extended length arrives.
+        if opcode == self.OP_CONT and not self._fragmented:
+            raise ConnectionError("Unexpected WebSocket continuation")
+        if opcode == self.OP_BINARY and self._fragmented:
+            raise ConnectionError("Interleaved WebSocket messages")
         length = hdr[1] & 0x7F
         if opcode >= 0x8 and (not fin or length > 125):
             raise ConnectionError("Invalid WebSocket control frame")
@@ -553,6 +553,8 @@ class RawWebSocket:
                 raise ConnectionError("Invalid WebSocket frame length")
         if length > self.MAX_MESSAGE_LEN:
             raise ConnectionError(f"WS frame too large: {length} bytes")
+        if opcode == self.OP_CONT and len(self._frag) + length > self.MAX_MESSAGE_LEN:
+            raise ConnectionError("WS message too large")
         return opcode, length, fin
 
     @staticmethod

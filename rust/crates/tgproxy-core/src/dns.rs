@@ -473,6 +473,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_waiters_release_the_full_queue_on_cancellation() {
+        let resolver = Resolver::with_limits(Limits::new());
+        let _workers = resolver.0.limits.workers.acquire_many(2).await.unwrap();
+        let names: Vec<_> = (0..MAX_PENDING_NAMES)
+            .map(|index| format!("relay-{index}.example.org"))
+            .collect();
+        let mut waiters = Vec::new();
+        // A second session for each hostname joins an already full queue.
+        for name in names.iter().chain(&names) {
+            let mut query = Box::pin(resolver.resolve(name, |_| panic!("no worker available")));
+            assert_pending(query.as_mut()).await;
+            waiters.push(query);
+        }
+        let submissions = &resolver.0.limits.submissions;
+        assert_eq!(submissions.available_permits(), 0);
+        let full = resolver
+            .resolve("other.example.org", |_| panic!("queue full"))
+            .await;
+        assert_eq!(full.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(waiters);
+        let _released = tokio::time::timeout(
+            Duration::from_secs(2),
+            submissions.acquire_many(MAX_PENDING_NAMES as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(resolver.0.state.lock().unwrap().pending.is_empty());
+    }
+
+    #[tokio::test]
     async fn cache_and_pending_jobs_are_bounded() {
         let resolver = Resolver::with_limits(Limits::new());
         for number in 0..=MAX_CACHED_NAMES {

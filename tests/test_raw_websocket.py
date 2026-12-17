@@ -139,6 +139,27 @@ class RecvTest(unittest.TestCase):
             with self.subTest(frames=frames), self.assertRaises(ConnectionError):
                 _recv(frames)
 
+    def test_invalid_fragment_headers_are_rejected_without_waiting_for_payload(self):
+        class Capped(RawWebSocket):
+            MAX_MESSAGE_LEN = 1500
+
+        first = _raw_frame(RawWebSocket.OP_BINARY, b'a' * 1024, False)
+        for frames, reason in (
+            ([b'\x80\x7f'], 'Unexpected WebSocket continuation'),
+            ([first, b'\x82\x05'], 'Interleaved WebSocket messages'),
+            ([first, b'\x80\x7e' + (477).to_bytes(2, 'big')], 'WS message too large'),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ConnectionError, reason):
+                _recv(frames, cls=Capped)
+
+        # Control traffic must not use the fragmented message's remaining space.
+        _, message = _recv([
+            first, _raw_frame(RawWebSocket.OP_CONT, b'b' * 475, False),
+            _raw_frame(RawWebSocket.OP_PING, b'ping'),
+            _raw_frame(RawWebSocket.OP_CONT, b'c'),
+        ], cls=Capped)
+        self.assertEqual(message, b'a' * 1024 + b'b' * 475 + b'c')
+
     def test_invalid_frame_header_is_rejected_before_payload_read(self):
         for header in (
             b'\xc2\x01',  # Unnegotiated RSV1.
@@ -255,6 +276,26 @@ class DrainProgressTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CloseCleanupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_close_while_receiving_continuation_does_not_deliver_a_partial_message(self):
+        waiting = asyncio.Event()
+
+        class Reader(asyncio.StreamReader):
+            async def read(self, n):
+                if n == 4:
+                    waiting.set()
+                return await super().read(n)
+
+        reader = Reader()
+        reader.feed_data(_raw_frame(RawWebSocket.OP_BINARY, b'first', False) + b'\x80\x04')
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        ws = RawWebSocket(reader, writer)
+        task = asyncio.create_task(ws.recv())
+        await asyncio.wait_for(waiting.wait(), 1)
+        await ws.close()
+        reader.feed_data(b'last')
+        self.assertIsNone(await asyncio.wait_for(task, 1))
+        writer.close.assert_called_once()
+
     async def test_real_peer_valid_fragments_ping_and_invalid_control(self):
         accepted = asyncio.get_running_loop().create_future()
         server = await asyncio.start_server(

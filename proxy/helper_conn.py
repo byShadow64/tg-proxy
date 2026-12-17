@@ -178,6 +178,8 @@ class HelperConnection:
                     chunk = await self.reader.read(min(size - len(body), 64 * 1024))
                 if not chunk:
                     raise asyncio.IncompleteReadError(bytes(body), size)
+                if len(chunk) == size:
+                    return chunk
                 body.extend(chunk)
             return bytes(body)
         async with asyncio.timeout(timeout):

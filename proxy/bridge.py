@@ -95,13 +95,14 @@ class MsgSplitter:
     # Include a 1 MiB payload, its length field and TDLib's 0..15 padding.
     MAX_COALESCED_PACKET = 1024 * 1024 + 19
     STREAM_CHUNK = 64 * 1024
-    __slots__ = ('_proto', '_cipher_buf', '_plain_buf', '_disabled',
+    __slots__ = ('_proto', '_cipher_buf', '_plain_buf', '_disabled', '_pending_size',
                  '_budget', '_reserved')
 
     def __init__(self, proto_int: int, *, budget=None):
         self._proto = proto_int
         self._cipher_buf = bytearray()
         self._plain_buf = bytearray()
+        self._pending_size = 0
         self._disabled = False
         self._budget = _splitter_buffer_budget if budget is None else budget
         self._reserved = 0
@@ -115,47 +116,67 @@ class MsgSplitter:
         if self._disabled:
             return self._stream_parts(chunk)
 
-        # Production reads are at most 64 KiB. Defend callers that provide
-        # a larger chunk too, without making a second retained copy of it.
-        required = len(chunk) + len(plain)
-        if (len(chunk) > self.MAX_COALESCED_PACKET
-                or not self._budget.reserve(required)):
-            try:
-                buffered = bytes(self._cipher_buf)
-            finally:
-                self.close()
-            return self._stream_parts(buffered) + self._stream_parts(chunk)
-        self._reserved += required
-
         try:
-            return self._split_reserved(chunk, plain)
+            # Scan a fresh read in place. Only a trailing incomplete packet
+            # needs storage from the shared budget.
+            if (not self._cipher_buf and len(chunk) <= self.STREAM_CHUNK
+                    and type(chunk) is bytes):
+                return self._split_packets(chunk, plain)
+            # A known packet boundary can be completed in one copy without
+            # growing both buffers just to discard them immediately.
+            if self._pending_size == len(self._cipher_buf) + len(chunk):
+                packet = b''.join((self._cipher_buf, chunk))
+                self._clear_buffers()
+                return [packet]
+            if not self._retain(chunk, plain, 0):
+                buffered = bytes(self._cipher_buf)
+                self.close()
+                return self._stream_parts(buffered) + self._stream_parts(chunk)
+            if len(self._cipher_buf) < self._pending_size:
+                return []
+            return self._split_packets(self._cipher_buf, self._plain_buf)
         except BaseException:
             self.close()
             raise
 
-    def _split_reserved(self, chunk, plain):
-        self._cipher_buf.extend(chunk)
-        self._plain_buf.extend(plain)
+    def _retain(self, chunk, plain, offset):
+        size = len(chunk) - offset
+        if size > self.MAX_COALESCED_PACKET or not self._budget.reserve(size * 2):
+            return False
+        self._reserved += size * 2
+        self._cipher_buf.extend(chunk[offset:] if offset else chunk)
+        self._plain_buf.extend(plain[offset:] if offset else plain)
+        return True
 
+    def _split_packets(self, chunk, plain):
+        self._pending_size = 0
         parts = []
         offset = 0
-        buf_len = len(self._cipher_buf)
+        buf_len = len(chunk)
         while offset < buf_len:
-            packet_len = self._next_packet_len(offset, buf_len - offset)
-            if packet_len is None:
+            packet_len = self._next_packet_len(plain, offset, buf_len - offset)
+            if packet_len is None or packet_len > buf_len - offset:
+                self._pending_size = packet_len or 0
+                if chunk is not self._cipher_buf and not self._retain(chunk, plain, offset):
+                    self.close()
+                    parts.append(chunk[offset:])
                 break
             if packet_len <= 0:
-                parts.append(bytes(self._cipher_buf) if offset == 0 else bytes(self._cipher_buf[offset:]))
+                parts.append(bytes(chunk) if offset == 0 else bytes(chunk[offset:]))
                 offset = buf_len
                 self._disabled = True
                 break
             if offset == 0 and packet_len == buf_len:
-                parts.append(bytes(self._cipher_buf))
-            else:
-                parts.append(bytes(self._cipher_buf[offset:offset + packet_len]))
+                if chunk is self._cipher_buf:
+                    parts.append(bytes(chunk))
+                    self._clear_buffers()
+                else:
+                    parts.append(chunk)
+                return parts
+            parts.append(bytes(chunk[offset:offset + packet_len]))
             offset += packet_len
 
-        if offset:
+        if offset and chunk is self._cipher_buf:
             # Replace rather than keeping a bytearray's old allocation after
             # consuming its prefix; reservations describe retained bytes.
             self._cipher_buf = self._cipher_buf[offset:]
@@ -173,6 +194,7 @@ class MsgSplitter:
                 for offset in range(0, len(chunk), cls.STREAM_CHUNK)]
 
     def _clear_buffers(self):
+        self._pending_size = 0
         self._cipher_buf.clear()
         self._plain_buf.clear()
         reserved, self._reserved = self._reserved, 0
@@ -199,23 +221,24 @@ class MsgSplitter:
             self._clear_buffers()
         return [tail]
 
-    def _next_packet_len(self, offset: int, avail: int) -> Optional[int]:
+    def _next_packet_len(self, plain, offset: int, avail: int) -> Optional[int]:
+        """Return the declared length, None for a partial header, or 0 to stream."""
         if avail <= 0:
             return None
         if self._proto == PROTO_ABRIDGED_INT:
-            return self._next_abridged_len(offset, avail)
+            return self._next_abridged_len(plain, offset, avail)
         if self._proto in (PROTO_INTERMEDIATE_INT,
                            PROTO_PADDED_INTERMEDIATE_INT):
-            return self._next_intermediate_len(offset, avail)
+            return self._next_intermediate_len(plain, offset, avail)
         return 0
 
-    def _next_abridged_len(self, offset: int, avail: int) -> Optional[int]:
-        first = self._plain_buf[offset]
+    def _next_abridged_len(self, plain, offset: int, avail: int) -> Optional[int]:
+        first = plain[offset]
         if first in (0x7F, 0xFF):
             if avail < 4:
                 return None
             payload_len = int.from_bytes(
-                self._plain_buf[offset + 1:offset + 4], 'little') * 4
+                plain[offset + 1:offset + 4], 'little') * 4
             header_len = 4
         else:
             payload_len = (first & 0x7F) * 4
@@ -225,21 +248,17 @@ class MsgSplitter:
         packet_len = header_len + payload_len
         if packet_len > self.MAX_COALESCED_PACKET:
             return 0
-        if avail < packet_len:
-            return None
         return packet_len
 
-    def _next_intermediate_len(self, offset: int, avail: int) -> Optional[int]:
+    def _next_intermediate_len(self, plain, offset: int, avail: int) -> Optional[int]:
         if avail < 4:
             return None
-        payload_len = _st_I_le.unpack_from(self._plain_buf, offset)[0] & 0x7FFFFFFF
+        payload_len = _st_I_le.unpack_from(plain, offset)[0] & 0x7FFFFFFF
         if payload_len <= 0:
             return 0
         packet_len = 4 + payload_len
         if packet_len > self.MAX_COALESCED_PACKET:
             return 0
-        if avail < packet_len:
-            return None
         return packet_len
 
 

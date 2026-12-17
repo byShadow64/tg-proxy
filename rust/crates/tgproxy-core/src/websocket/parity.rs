@@ -819,6 +819,113 @@ async fn queued_relay_rechecks_host_limit_without_extending_it() {
 }
 
 #[tokio::test]
+async fn waiting_for_dns_leaves_the_last_dial_slot_for_a_fixed_address() {
+    let media = DataCenter { media: true, ..KEY };
+    for mode in [WebSocketMode::Desktop, WebSocketMode::Android(media)] {
+        let (ready, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+        let dns = Destination {
+            address: None,
+            ..ready.clone()
+        };
+        let routes = [dns, ready];
+        let mut route = WebSocketRoute::with_roots(roots);
+        route.resolver = Resolver::saturated(false);
+        let held = route
+            .dial_slots
+            .acquire_many((MAX_DIALS - 1) as u32)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        timeout(Duration::from_secs(3), async {
+            let opened = route
+                .open(mode, &routes, &[0x5a; INIT_LEN])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(opened.destination, routes[1]);
+            assert!(started.elapsed() >= CONNECT_HEDGE);
+            let mut upstream = accepted.await.unwrap().unwrap();
+            assert_eq!(
+                upstream.next().await.unwrap().unwrap().into_data(),
+                [0x5a; INIT_LEN].as_slice()
+            );
+        })
+        .await
+        .unwrap();
+        drop(held);
+        assert_eq!(route.candidates(mode, &routes).len(), routes.len());
+        assert_eq!(route.dial_slots.available_permits(), MAX_DIALS);
+        assert_eq!(route.media_slots.available_permits(), MAX_DIALS - 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cached_dns_waiting_for_a_dial_slot_does_not_cool_down_the_route() {
+    let route = WebSocketRoute::telegram();
+    let host = "kws2.example.org";
+    let routes = [Destination::dns(
+        host.into(),
+        "/apiws".into(),
+        WebSocketKind::Direct,
+    )];
+    route
+        .resolver
+        .resolve(host, |_| Ok(vec![([127, 0, 0, 1], 443).into()]))
+        .await
+        .unwrap();
+    let _held = route
+        .dial_slots
+        .acquire_many(MAX_DIALS as u32)
+        .await
+        .unwrap();
+    let mode = WebSocketMode::Android(KEY);
+    let started = Instant::now();
+    assert!(
+        route
+            .race(mode, &routes, started + SETUP_TIMEOUT, route.generation())
+            .await
+            .is_none()
+    );
+    assert_eq!(started.elapsed(), SETUP_TIMEOUT);
+    assert_eq!(route.candidates(mode, &routes), vec![&routes[0]]);
+}
+
+#[tokio::test]
+async fn resetting_dns_discards_resolved_addresses_while_waiting_for_a_slot() {
+    let route = WebSocketRoute::telegram();
+    let host = "kws2.example.org";
+    let stale = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = stale.local_addr().unwrap();
+    route
+        .resolver
+        .resolve(host, move |_| Ok(vec![address]))
+        .await
+        .unwrap();
+    let target = Destination::dns(host.into(), "/apiws".into(), WebSocketKind::Direct);
+    let held = route
+        .dial_slots
+        .acquire_many(MAX_DIALS as u32)
+        .await
+        .unwrap();
+    let connecting = Arc::new(AtomicBool::new(false));
+    let attempt = route.attempt(
+        &target,
+        Arc::clone(&connecting),
+        WebSocketMode::Android(KEY),
+        route.generation(),
+    );
+    tokio::pin!(attempt);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(attempt.as_mut().poll(&mut cx).is_pending());
+    assert!(!connecting.load(Ordering::Relaxed));
+    route.reset();
+    drop(held);
+    assert!(matches!(attempt.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert_eq!(route.dial_slots.available_permits(), MAX_DIALS);
+    assert!(stale.poll_accept(&mut cx).is_pending());
+}
+
+#[tokio::test]
 async fn stalled_media_dials_leave_a_chat_slot_and_cancellation_returns_capacity() {
     let media = DataCenter { media: true, ..KEY };
     for (chat_mode, media_mode) in [
@@ -837,10 +944,9 @@ async fn stalled_media_dials_leave_a_chat_slot_and_cancellation_returns_capacity
         let connecting: Vec<_> = (0..MAX_DIALS)
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
-        let mut backlog =
-            Box::pin(futures_util::future::join_all(connecting.iter().map(
-                |started| route.attempt(&target, Arc::clone(started), media_mode),
-            )));
+        let mut backlog = Box::pin(futures_util::future::join_all(connecting.iter().map(
+            |started| route.attempt(&target, Arc::clone(started), media_mode, route.generation()),
+        )));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(backlog.as_mut().poll(&mut cx).is_pending());
         assert_eq!(

@@ -29,6 +29,26 @@ from proxy.helper_conn import HelperConnection
 
 
 class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_complete_helper_frame_reuses_read_bytes_and_preserves_next_header(self):
+        class Reader(asyncio.StreamReader):
+            async def read(self, n):
+                self.last_chunk = await super().read(n)
+                return self.last_chunk
+
+        reader = Reader()
+        connection = HelperConnection(reader, Mock(), 'route', 'localhost', 0)
+        frames = [b'a' * 65536, b'b' * 65537, b'', b'end']
+        for frame in frames:
+            reader.feed_data(len(frame).to_bytes(4, 'big') + frame)
+        reader.feed_eof()
+        for frame in frames:
+            received = await connection.recv()
+            self.assertEqual(received, frame)
+            self.assertIsInstance(received, bytes)
+            if 0 < len(frame) <= 65536:
+                self.assertTrue(received is reader.last_chunk)
+        self.assertIsNone(await connection.recv())
+
     async def test_helper_upload_bounds_buffering_and_preserves_frame_order(self):
         queued = bytearray()
         delivered = bytearray()

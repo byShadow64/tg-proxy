@@ -421,7 +421,7 @@ impl WebSocketRoute {
         loop {
             if active.is_empty() {
                 let (target, connecting) = attempts.get(next)?;
-                active.push(self.attempt(target, Arc::clone(connecting), mode));
+                active.push(self.attempt(target, Arc::clone(connecting), mode, generation));
                 next += 1;
                 hedge = Instant::now() + CONNECT_HEDGE;
             }
@@ -448,7 +448,7 @@ impl WebSocketRoute {
                 }
                 _ = sleep_until(hedge), if next < attempts.len() => {
                     let (target, connecting) = &attempts[next];
-                    active.push(self.attempt(target, Arc::clone(connecting), mode));
+                    active.push(self.attempt(target, Arc::clone(connecting), mode, generation));
                     next += 1;
                     hedge = Instant::now() + CONNECT_HEDGE;
                 }
@@ -461,8 +461,28 @@ impl WebSocketRoute {
         target: &'a Destination,
         connecting: Arc<AtomicBool>,
         mode: WebSocketMode,
+        generation: u64,
     ) -> Option<(&'a Destination, io::Result<Socket>)> {
         let key = mode.key();
+        // DNS has its own bounded workers and shared lookups. A stalled lookup
+        // must not take the TCP slot needed by a fixed-address hedge.
+        let resolved;
+        let addresses = if let Some(address) = &target.address {
+            std::slice::from_ref(address)
+        } else {
+            if !self.can_attempt(key, target, generation) {
+                return None;
+            }
+            let result = resolve_dns(&self.resolver, &target.domain, Some(&connecting)).await;
+            // Only a running DNS lookup or a real dial counts at the deadline.
+            // In particular, waiting for a TCP slot after a cache hit does not.
+            let started = connecting.swap(false, Ordering::Relaxed);
+            resolved = match result {
+                Ok(addresses) => addresses,
+                Err(error) => return started.then_some((target, Err(error))),
+            };
+            &resolved
+        };
         // Wait on the media quota first. Queuing on the shared semaphore
         // would otherwise let media take the last permit ahead of a chat.
         let media_slots = key.is_some_and(|dc| dc.media).then_some(&self.media_slots);
@@ -471,24 +491,22 @@ impl WebSocketRoute {
             None => None,
         };
         let _slot = self.dial_slots.acquire().await.expect("route setup pool");
-        // Another session may have received a 429 while this candidate was
-        // waiting for its hedge or its slot. A skipped dial adds no penalty.
-        if !self
-            .state
-            .lock()
-            .expect("WebSocket route state")
-            .allows(key, target, Instant::now())
-        {
+        // DNS may have been reset or a different session may have received
+        // a 429 while this candidate was waiting for a slot.
+        if !self.can_attempt(key, target, generation) {
             return None;
         }
+        connecting.store(true, Ordering::Relaxed);
         let result = self
-            .connect(target, mode.streaming(), media_slots, &connecting)
+            .connect(target, mode.streaming(), media_slots, addresses)
             .await;
-        // A rejected DNS submission never left the local queue. Like a
-        // skipped dial it should advance the race without cooling the route.
-        connecting
-            .swap(false, Ordering::Relaxed)
-            .then_some((target, result))
+        connecting.store(false, Ordering::Relaxed);
+        Some((target, result))
+    }
+
+    fn can_attempt(&self, key: Option<DataCenter>, target: &Destination, generation: u64) -> bool {
+        let state = self.state.lock().expect("WebSocket route state");
+        state.generation == generation && state.allows(key, target, Instant::now())
     }
 
     async fn connect(
@@ -496,11 +514,10 @@ impl WebSocketRoute {
         destination: &Destination,
         streaming: bool,
         media_slots: Option<&Semaphore>,
-        connecting: &AtomicBool,
+        addresses: &[SocketAddr],
     ) -> io::Result<Socket> {
-        let peer = self
-            .connect_address(destination, media_slots, connecting)
-            .await?;
+        let peer =
+            connect_resolved(addresses, &self.dial_slots, media_slots, TcpStream::connect).await?;
         peer.set_nodelay(true)?;
         if destination.kind == WebSocketKind::Direct {
             // Some Telegram API endpoints close the socket on a client Ping.
@@ -566,28 +583,9 @@ impl WebSocketRoute {
         }
         Ok(socket)
     }
-
-    async fn connect_address(
-        &self,
-        destination: &Destination,
-        media_slots: Option<&Semaphore>,
-        connecting: &AtomicBool,
-    ) -> io::Result<TcpStream> {
-        if let Some(address) = destination.address {
-            connecting.store(true, Ordering::Relaxed);
-            return TcpStream::connect(address).await;
-        }
-        connect_dns(
-            &self.resolver,
-            &destination.domain,
-            &self.dial_slots,
-            media_slots,
-            Some(connecting),
-        )
-        .await
-    }
 }
 
+#[cfg(feature = "cf-http2")]
 pub(crate) async fn connect_dns(
     resolver: &Resolver,
     domain: &str,
@@ -595,13 +593,21 @@ pub(crate) async fn connect_dns(
     media_slots: Option<&Semaphore>,
     connecting: Option<&AtomicBool>,
 ) -> io::Result<TcpStream> {
-    let addresses = resolver
+    let addresses = resolve_dns(resolver, domain, connecting).await?;
+    connect_resolved(&addresses, spare_slots, media_slots, TcpStream::connect).await
+}
+
+async fn resolve_dns(
+    resolver: &Resolver,
+    domain: &str,
+    connecting: Option<&AtomicBool>,
+) -> io::Result<Arc<[SocketAddr]>> {
+    resolver
         .resolve_for_attempt(domain, connecting, |name| {
             let source = (name, 443).to_socket_addrs()?;
             Ok(preferred_addresses(source))
         })
-        .await?;
-    connect_resolved(&addresses, spare_slots, media_slots, TcpStream::connect).await
+        .await
 }
 
 fn eligible_dns_address(ip: IpAddr) -> bool {
@@ -665,6 +671,9 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
     media_slots: Option<&Semaphore>,
     connect: impl Fn(SocketAddr) -> F,
 ) -> io::Result<T> {
+    if let [only] = addresses {
+        return connect(*only).await;
+    }
     if addresses.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

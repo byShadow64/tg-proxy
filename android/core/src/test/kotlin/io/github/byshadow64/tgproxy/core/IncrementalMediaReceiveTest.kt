@@ -7,6 +7,22 @@ import java.util.concurrent.TimeUnit
 
 /** A real TLS peer withholds the body tail until the first bytes reach its consumer. */
 class IncrementalMediaReceiveTest {
+    @Test fun largeReadUsesOneTlsRecordAtATimeAndLeavesNextFrameIntact() {
+        val payload = ByteArray(STREAM_CHUNK_BYTES - 7) { (it * 17).toByte() }
+        val source = object : java.io.ByteArrayInputStream(payload + byteArrayOf(91)) {
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                assertTrue("Oversized TLS read buffer", bytes.size <= 16 * 1024)
+                return super.read(bytes, offset, length)
+            }
+        }
+        val output = java.io.ByteArrayOutputStream()
+        while (output.size() < payload.size) {
+            output.write(source.readChunk(payload.size - output.size()))
+        }
+        assertArrayEquals(payload, output.toByteArray())
+        assertEquals(91, source.read())
+    }
+
     @Test fun websocketForwardsAvailablePrefixBeforeTheRestOfItsFrame() {
         val payload = ByteArray(160_003) { (it * 31).toByte() }
         val prefixObserved = CountDownLatch(1)

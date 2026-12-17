@@ -17,7 +17,7 @@ internal const val CONNECT_TIMEOUT_MS = 10_000
 internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
-private const val WRITE_CHUNK_BYTES = 16 * 1024
+private const val TLS_CHUNK_BYTES = 16 * 1024
 internal const val QUICK_ACK_BYTES = 4
 
 internal class ProtocolException : Exception()
@@ -192,13 +192,13 @@ internal fun SessionIo.sendFrame(
     output: OutputStream, header: ByteArray, payload: ByteArray, mask: ByteArray? = null,
 ) {
     val stage = if (mask == null) "helper-write" else "ws-write"
-    val scratch = if (mask == null) null else ByteArray(minOf(WRITE_CHUNK_BYTES, payload.size))
+    val scratch = if (mask == null) null else ByteArray(minOf(TLS_CHUNK_BYTES, payload.size))
     var offset = 0
     do {
         // A slow frame can span many TLS records. Renew only after output.write returns.
         operation(stage, WRITE_TIMEOUT_MS) {
             if (offset == 0) output.write(header)
-            val count = minOf(WRITE_CHUNK_BYTES, payload.size - offset)
+            val count = minOf(TLS_CHUNK_BYTES, payload.size - offset)
             if (scratch != null && mask != null) {
                 for (i in 0 until count) {
                     scratch[i] = (payload[offset + i].toInt() xor mask[(offset + i) and 3].toInt()).toByte()
@@ -230,7 +230,9 @@ internal fun InputStream.exactly(size: Int): ByteArray {
 internal fun InputStream.readChunk(limit: Int): ByteArray {
     if (limit < 0 || limit > STREAM_CHUNK_BYTES) throw ProtocolException()
     if (limit == 0) return ByteArray(0)
-    val bytes = ByteArray(limit)
+    // Both Helper and WSS read from TLS. Allocate for one plaintext record
+    // instead of discarding most of a 64 KiB array on every partial read.
+    val bytes = ByteArray(minOf(limit, TLS_CHUNK_BYTES))
     while (true) {
         val count = read(bytes)
         if (count < 0) throw EOFException()

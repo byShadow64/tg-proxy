@@ -13,7 +13,8 @@ internal class StreamCipher(key: ByteArray, iv: ByteArray) {
     private val cipher = Cipher.getInstance("AES/CTR/NoPadding").apply {
         init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
     }
-    fun update(bytes: ByteArray): ByteArray = if (bytes.isEmpty()) bytes else cipher.update(bytes)
+    fun update(bytes: ByteArray, count: Int = bytes.size): ByteArray =
+        if (count == 0) ByteArray(0) else cipher.update(bytes, 0, count)
     fun skipInit() { update(ByteArray(64)) }
 }
 

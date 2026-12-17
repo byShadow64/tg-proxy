@@ -5,6 +5,23 @@ import org.junit.Test
 import java.security.MessageDigest
 
 class MsgSplitterTest {
+    @Test fun wholePacketTransfersItsCipherBufferAndReleasesItsReservation() {
+        val budget = SplitterBudget(32)
+        val plain = hex("0400000001020304")
+        val cipher = hex("ab1234cd5678ef90")
+        MsgSplitter(TransportProtocol.INTERMEDIATE, budget).use { splitter ->
+            assertSame(cipher, splitter.split(cipher, plain).single())
+            assertEquals(0L, budget.used)
+            val packed = cipher + cipher
+            val packets = splitter.split(packed, plain + plain)
+            assertEquals(2, packets.size)
+            packets.forEach { assertArrayEquals(cipher, it) }
+            assertEquals(3L, splitter.completedPackets)
+            assertEquals(0L, budget.used)
+            assertTrue(splitter.flush().isEmpty())
+        }
+    }
+
     private fun oracle(protocol: TransportProtocol, plain: ByteArray, chunks: List<Int>, expected: List<List<Int>>, sha: String) {
         val budget = SplitterBudget(4L * 1024 * 1024)
         val cipher = ByteArray(plain.size) { (plain[it].toInt() xor 0xa5).toByte() }
