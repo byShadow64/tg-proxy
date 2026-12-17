@@ -16,7 +16,7 @@ import javax.net.ssl.SSLSocketFactory
 
 internal class WebSocketRateLimited : IOException()
 
-/** MTProto WSS is a byte stream across messages, so receive streams even a large frame in 64 KiB pieces. */
+/** MTProto WSS is a byte stream across messages, so receive forwards partial frames. */
 internal class WebSocketTransport private constructor(
     private val socket: Socket, private val input: InputStream, private val io: SessionIo,
     private val keepAliveClock: () -> Long,

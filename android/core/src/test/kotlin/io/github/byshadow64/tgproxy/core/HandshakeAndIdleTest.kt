@@ -20,6 +20,70 @@ import java.util.concurrent.atomic.AtomicLong
 class HandshakeAndIdleTest {
     private val secret = "31".repeat(16)
 
+    @Test fun queuedRequestWakesOnHelperReadyWithoutWaitingForAnotherClientPacket() {
+        val init = clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2)
+        val first = hex("080000000102030405060708")
+        val second = hex("04000000090a0b0c")
+        val key = java.security.MessageDigest.getInstance("SHA-256").digest(init.copyOfRange(8, 40) + hex(secret))
+        val encrypt = StreamCipher(key, init.copyOfRange(40, 56)).also { it.skipInit() }
+        val prefix = ByteArrayInputStream(init + encrypt.update(first))
+        val suffix = ByteArrayInputStream(encrypt.update(second))
+        val probe = CountDownLatch(1)
+        val received = CountDownLatch(1)
+        val maxProbeMs = AtomicInteger()
+        val client = object : Socket() {
+            private var readTimeout = 0
+            override fun setTcpNoDelay(on: Boolean) = Unit
+            override fun setSoTimeout(timeout: Int) { readTimeout = timeout }
+            override fun getOutputStream() = java.io.ByteArrayOutputStream()
+            override fun getInputStream() = object : InputStream() {
+                override fun read(): Int = error("Expected a bulk read")
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                    if (prefix.available() > 0) return prefix.read(bytes, offset, length)
+                    // Report the requested socket wait without relying on scheduler timing.
+                    if (readTimeout > 0) {
+                        maxProbeMs.accumulateAndGet(readTimeout, ::maxOf)
+                        probe.countDown()
+                        throw SocketTimeoutException()
+                    }
+                    if (suffix.available() > 0) return suffix.read(bytes, offset, length)
+                    received.await(3, TimeUnit.SECONDS)
+                    return -1
+                }
+            }
+        }
+        val server = object : ServerSocket() {
+            private var firstAccept = true
+            override fun accept(): Socket {
+                if (!firstAccept) return super.accept()
+                firstAccept = false
+                return client
+            }
+        }
+        val token = "local-helper-test-".repeat(2)
+        TlsFixture.server { peer ->
+            assertEquals(token, readHelper(peer).toString(Charsets.UTF_8))
+            readHelper(peer)
+            assertTrue(probe.await(2, TimeUnit.SECONDS))
+            writeHelper(peer, "OK".toByteArray())
+            val relay = readHelper(peer)
+            val decrypt = StreamCipher(relay.copyOfRange(8, 40), relay.copyOfRange(40, 56)).also { it.skipInit() }
+            assertArrayEquals(first, decrypt.update(readHelper(peer)))
+            assertArrayEquals(second, decrypt.update(readHelper(peer)))
+            received.countDown()
+        }.use { helper ->
+            val config = EngineConfig(freePort(), secret, HelperSettings("127.0.0.1", helper.port, TlsFixture.pin, token))
+            ProxyEngine(config, listenerSocket = { server }).use { engine ->
+                engine.start()
+                try {
+                    helper.assertSuccess()
+                    assertTrue("Queued bytes must not wait on a long socket read", maxProbeMs.get() in 1..5)
+                    await { engine.snapshot().bytesUp == (first.size + second.size).toLong() }
+                } finally { received.countDown() }
+            }
+        }
+    }
+
     @Test fun emptyProbeIsQuietAndTruncatedHeadersNeverDialOrOccupyTheNextSlot() {
         val port = freePort()
         val events = CopyOnWriteArrayList<EngineEvent>()

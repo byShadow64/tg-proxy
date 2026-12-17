@@ -158,6 +158,11 @@ class SetupCancellationTest {
     }
 
     @Test fun clientDisconnectDuringUpstreamSetupReleasesSlotAndPendingSocket() {
+        assertSetupCancelled(ByteArray(0))
+        assertSetupCancelled(ByteArray(8))
+    }
+
+    private fun assertSetupCancelled(queued: ByteArray) {
         val dialing = CountDownLatch(1)
         val peerClosed = CountDownLatch(1)
         LocalServer { remote ->
@@ -174,7 +179,7 @@ class SetupCancellationTest {
             ProxyEngine(EngineConfig(port, "23".repeat(16), maxConnections = 1), connector).use { engine ->
                 engine.start()
                 Socket("127.0.0.1", port).use { client ->
-                    client.getOutputStream().write(clientInit(hex("23".repeat(16)), TransportProtocol.PADDED_INTERMEDIATE, 2))
+                    client.getOutputStream().write(clientInit(hex("23".repeat(16)), TransportProtocol.PADDED_INTERMEDIATE, 2) + queued)
                     assertTrue(dialing.await(1, TimeUnit.SECONDS))
                 }
                 assertTrue("The peer's disconnect must abort its pending upstream dial", peerClosed.await(1, TimeUnit.SECONDS))

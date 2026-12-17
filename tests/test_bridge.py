@@ -40,6 +40,72 @@ def _intermediate(payload: bytes) -> bytes:
 
 
 class MsgSplitterTest(unittest.TestCase):
+    def test_whole_packet_can_pass_without_coalescing_storage(self):
+        for proto, plain in (
+            (PROTO_ABRIDGED_INT, _abridged(b'a' * 4)),
+            (PROTO_ABRIDGED_INT, b'\xff' + _abridged(b'a' * 508)[1:]),
+            (PROTO_INTERMEDIATE_INT, _intermediate(b'b' * 65532)),
+            (PROTO_PADDED_INTERMEDIATE_INT, (0x80000007).to_bytes(4, 'little') + b'c' * 7),
+        ):
+            with self.subTest(proto=proto, size=len(plain)):
+                budget = _SplitterBufferBudget(0)
+                splitter = MsgSplitter(proto, budget=budget)
+                cipher = b'x' * len(plain)
+                result, = splitter.split(cipher, plain)
+                self.assertIs(result, cipher)
+                self.assertFalse(splitter._disabled)
+                self.assertEqual(budget.used, 0)
+
+    def test_whole_packet_fast_path_cannot_skip_a_pending_prefix(self):
+        packet = _intermediate(b'body')
+        prefix = _intermediate(packet)[:4]
+        splitter = MsgSplitter(PROTO_INTERMEDIATE_INT)
+        self.assertEqual(splitter.split(b'head', prefix), [])
+        self.assertEqual(splitter.split(b'payload!', packet), [b'headpayload!'])
+        cipher = b'next-one'
+        self.assertIs(splitter.split(cipher, packet)[0], cipher)
+
+    def test_only_the_trailing_partial_packet_uses_the_shared_budget(self):
+        packet = _intermediate(b'abcd')
+        plain = packet + packet + packet[:3]
+        for limit in (5, 16):
+            with self.subTest(limit=limit):
+                budget = _SplitterBufferBudget(limit)
+                splitter = MsgSplitter(PROTO_INTERMEDIATE_INT, budget=budget)
+                first = splitter.split(b'first---second--abc', plain)
+                if limit == 5:
+                    self.assertEqual(first, [b'first---', b'second--', b'abc'])
+                    self.assertTrue(splitter._disabled)
+                    self.assertEqual(budget.used, 0)
+                    self.assertEqual(splitter.flush(), [])
+                else:
+                    self.assertEqual(first, [b'first---', b'second--'])
+                    self.assertEqual(budget.used, 6)
+                    self.assertEqual(splitter.split(b'defgh', packet[3:]), [b'abcdefgh'])
+                    self.assertEqual(budget.used, 0)
+
+    def test_returned_packet_is_independent_of_reused_mutable_storage(self):
+        splitter = MsgSplitter(PROTO_INTERMEDIATE_INT)
+        cipher = bytearray(b'original')
+        result, = splitter.split(cipher, _intermediate(b'abcd'))
+        cipher[:] = b'modified'
+        self.assertIsInstance(result, bytes)
+        self.assertEqual(result, b'original')
+
+    def test_fragment_completion_does_not_require_another_reservation(self):
+        budget = _SplitterBufferBudget(16)
+        splitter = MsgSplitter(PROTO_INTERMEDIATE_INT, budget=budget)
+        packet = _intermediate(b'abcdefgh')
+        self.assertEqual(splitter.split(b'head', packet[:4]), [])
+        self.assertEqual(splitter.split(b'abcd', packet[4:8]), [])
+        self.assertEqual(budget.used, budget.limit)
+        self.assertEqual(splitter.split(b'efgh', packet[8:]), [b'headabcdefgh'])
+        self.assertEqual(budget.used, 0)
+        self.assertFalse(splitter._disabled)
+        self.assertEqual(splitter.split(b'next', packet[:4]), [])
+        self.assertEqual(splitter.flush(), [b'next'])
+        self.assertEqual(budget.used, 0)
+
     def _split(self, proto_int, packets, chunk_sizes=None):
         relay_init = _relay_init()
         splitter = MsgSplitter(proto_int)

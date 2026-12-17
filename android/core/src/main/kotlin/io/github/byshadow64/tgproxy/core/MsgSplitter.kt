@@ -81,8 +81,12 @@ internal class MsgSplitter(private val protocol: TransportProtocol, private val 
     }
 
     private fun take(size: Int): ByteArray {
-        val output = ByteArray(size)
-        var offset = 0
+        // A whole packet from one read already owns a fresh ciphertext array.
+        // Never reuse a segment containing a prefix or tail of another packet.
+        val head = segments.first
+        val whole = head.offset == 0 && head.cipher.size == size
+        val output = if (whole) segments.removeFirst().cipher else ByteArray(size)
+        var offset = if (whole) size else 0
         while (offset < size) {
             val segment = segments.first
             val count = minOf(size - offset, segment.cipher.size - segment.offset)

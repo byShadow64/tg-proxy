@@ -17,7 +17,6 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import java.util.ArrayDeque
 
 /** Real local MTProto proxy. Call start/stop from a worker thread; stop is bounded. */
@@ -281,7 +280,7 @@ class ProxyEngine internal constructor(
                 client.soTimeout = 0 // A quiet direction is normal while Telegram transfers on the other one.
                 val relay = Obfuscated2.relayInit(handshake)
                 val crypto = Obfuscated2.context(handshake, secret, relay)
-                val upstream = AtomicReference<BinaryTransport?>()
+                val upstream = ArrayBlockingQueue<BinaryTransport>(1)
                 // Watch client EOF while dialing instead of holding abandoned Telegram attempts until setup ends.
                 // Only two encrypted read chunks are retained; no transport/crypto bytes are consumed twice.
                 client.soTimeout = 100
@@ -291,20 +290,27 @@ class ProxyEngine internal constructor(
                     try {
                         val buffer = ByteArray(STREAM_CHUNK_BYTES)
                         var destination: BinaryTransport? = null
-                        fun forward(chunk: ByteArray, writer: BinaryTransport) {
-                            val plain = crypto.clientDecrypt.update(chunk)
+                        fun forward(chunk: ByteArray, count: Int, writer: BinaryTransport) {
+                            val plain = crypto.clientDecrypt.update(chunk, count)
                             val before = splitter.completedPackets
                             splitter.split(crypto.telegramEncrypt.update(plain), plain).forEach(writer::send)
                             if (splitter.completedPackets > before) sentClientPacket()
-                            up.addAndGet(chunk.size.toLong())
+                            up.addAndGet(count.toLong())
                         }
                         while (!io.closed) {
                             if (destination == null) {
-                                destination = upstream.get()
+                                // With a request queued, wait for the relay instead of blocking
+                                // on a second client read. Telegram may be waiting for our reply.
+                                destination = if (pending.isEmpty()) upstream.poll()
+                                    else upstream.poll(50, TimeUnit.MILLISECONDS)
+                                if (io.closed) break
                                 if (destination != null) {
                                     client.soTimeout = 0
-                                    while (pending.isNotEmpty()) forward(pending.removeFirst(), destination)
-                                } else if (pending.size >= 2) { Thread.sleep(10); continue }
+                                    while (pending.isNotEmpty()) {
+                                        val chunk = pending.removeFirst()
+                                        forward(chunk, chunk.size, destination)
+                                    }
+                                } else if (pending.size >= 2) continue
                             }
                             val count = try { input.read(buffer) }
                             catch (_: SocketTimeoutException) { continue }
@@ -320,8 +326,11 @@ class ProxyEngine internal constructor(
                                 break
                             }
                             if (count == 0) continue
-                            val chunk = buffer.copyOf(count)
-                            if (destination == null) pending.addLast(chunk) else forward(chunk, destination)
+                            if (destination == null) {
+                                // Briefly probe for client cancellation between relay waits.
+                                if (pending.isEmpty()) client.soTimeout = 1
+                                pending.addLast(buffer.copyOf(count))
+                            } else forward(buffer, count, destination)
                         }
                     } catch (failure: Exception) { reportFailure(failure, io) }
                     finally { pending.clear(); splitter.close(); io.close() }
@@ -361,7 +370,7 @@ class ProxyEngine internal constructor(
                 }
                 connected.send(relay)
                 relayWritten = true
-                upstream.set(connected)
+                upstream.add(connected)
                 while (!io.closed) {
                     val readStart = if (selection != null && handshake.media) System.nanoTime() else 0L
                     val data = try {

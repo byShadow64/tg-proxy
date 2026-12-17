@@ -677,6 +677,9 @@ async fn relay_client(
     }
     let upstream = timeout_at(deadline, async {
         let mut upstream = TcpStream::connect(address).await?;
+        // The small relay header often immediately precedes a request.
+        // Don't wait for its TCP acknowledgement before sending that request.
+        let _ = upstream.set_nodelay(true);
         upstream.write_all(&relay).await?;
         Ok::<_, io::Error>(upstream)
     })
