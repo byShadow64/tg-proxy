@@ -206,6 +206,59 @@ class AutomaticHelperTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ObservationBridgeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_first_upstream_write_retires_only_the_failed_route(self):
+        for transport in ("ws", "batch", "tcp-write", "tcp-drain"):
+            with self.subTest(transport=transport):
+                routes = HelperRoutes(network=lambda dc: 1)
+                helpers, direct = routes.select(2, False, False)
+                target = direct if transport.startswith("tcp") else helpers[0][1]
+                identity = SimpleNamespace(update=lambda data: data)
+                ctx = SimpleNamespace(observation=routes.observe(target, False),
+                                      clt_dec=identity, tg_enc=identity)
+                reader = asyncio.StreamReader()
+                reader.feed_data(b"request")
+                client = Mock(wait_closed=AsyncMock())
+                if transport.startswith("tcp"):
+                    remote = Mock(wait_closed=AsyncMock(), drain=AsyncMock(), transport=None)
+                    if transport == "tcp-write":
+                        remote.write.side_effect = ConnectionResetError
+                    else:
+                        remote.drain.side_effect = asyncio.TimeoutError
+                    pump = _bridge_tcp_reencrypt(reader, client, asyncio.StreamReader(), remote, "test", ctx)
+                else:
+                    remote = Mock(send=AsyncMock(side_effect=ConnectionResetError),
+                                  send_batch=AsyncMock(side_effect=asyncio.TimeoutError),
+                                  recv=AsyncMock(side_effect=asyncio.Event().wait), close=AsyncMock())
+                    splitter = None
+                    if transport == "batch":
+                        splitter = Mock()
+                        splitter.split.return_value = [b"a", b"b"]
+                    pump = bridge_ws_reencrypt(reader, client, remote, "test", ctx, splitter=splitter)
+                await asyncio.wait_for(pump, 1)
+                self.assertGreater(target.retry_after, 0)
+                other = helpers[0][1] if target is direct else direct
+                self.assertEqual(other.retry_after, 0)
+                remote.close.assert_called_once()
+                client.close.assert_called_once()
+
+    async def test_local_read_failure_after_request_does_not_penalize_upstream(self):
+        for transport in ("ws", "tcp"):
+            with self.subTest(transport=transport):
+                identity = SimpleNamespace(update=lambda data: data)
+                ctx = SimpleNamespace(observation=Mock(), clt_dec=identity, tg_enc=identity)
+                reader = Mock(read=AsyncMock(side_effect=[b"request", ConnectionResetError]))
+                client = Mock(wait_closed=AsyncMock())
+                if transport == "tcp":
+                    remote = Mock(wait_closed=AsyncMock(), drain=AsyncMock(), transport=None)
+                    pump = _bridge_tcp_reencrypt(reader, client, asyncio.StreamReader(), remote, "test", ctx)
+                else:
+                    remote = Mock(send=AsyncMock(), close=AsyncMock(),
+                                  recv=AsyncMock(side_effect=asyncio.Event().wait))
+                    pump = bridge_ws_reencrypt(reader, client, remote, "test", ctx)
+                await asyncio.wait_for(pump, 1)
+                ctx.observation.requested.assert_called_once()
+                ctx.observation.upstream_closed.assert_not_called()
+
     async def test_credit_after_data_reaches_client_only(self):
         identity = SimpleNamespace(update=lambda data: data)
         for transport in ("ws", "tcp"):

@@ -41,6 +41,25 @@ def peer(data):
 
 
 class HelperRecoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_receiving_last_chunk_and_stop_in_same_turn_preserves_cancellation(self):
+        async def read(size):
+            loop = asyncio.get_running_loop()
+            ready = loop.create_future()
+            loop.call_soon(ready.set_result, b"data")
+            loop.call_soon(owner.cancel)
+            return await ready
+
+        reader = Mock(readexactly=AsyncMock(side_effect=[b"\x00", b"\x00\x00\x04"]), read=read)
+        _, writer = peer(b"")
+        conn = HelperConnection(reader, writer, DOMAIN, HOST, 8444)
+        owner = asyncio.create_task(conn.recv())
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                await owner
+        finally:
+            await conn.close()
+        writer.close.assert_called_once()
+
     async def test_helper_setup_does_not_restart_the_budget_after_each_step(self):
         loop = asyncio.get_running_loop()
         clock = loop.time
@@ -197,6 +216,26 @@ class HelperRecoveryTest(unittest.IsolatedAsyncioTestCase):
         ws.close.assert_awaited_once()
         pool.assert_not_awaited()
         fallback.assert_not_awaited()
+
+    async def test_rejected_handshake_cannot_hold_retry_until_tls_shutdown(self):
+        for reply in (b"BZ", b"EX"):
+            refused = peer(struct.pack(">I2s", 2, reply))
+            refused[1].wait_closed.side_effect = asyncio.Event().wait
+            accepted = peer(struct.pack(">I2s", 2, b"OK"))
+            with (self.subTest(reply=reply),
+                  patch("asyncio.open_connection", side_effect=[refused, accepted]) as dial,
+                  patch.object(registry, "discover_helper", return_value=lease()) as discover,
+                  patch("proxy.helper_conn.random.uniform", return_value=0)):
+                async with asyncio.timeout(1):
+                    conn = await HelperConnection.connect_registered(HOST, DOMAIN)
+                await conn.close()
+                self.assertEqual(dial.await_count, 2)
+                self.assertEqual(discover.call_count, 2 if reply == b"EX" else 1)
+                refused[1].close.assert_called_once()
+                refused[1].wait_closed.assert_not_awaited()
+                refused[1].transport.abort.assert_called_once()
+                accepted[1].wait_closed.assert_awaited_once()
+                accepted[1].transport.abort.assert_not_called()
 
     async def test_no_retry_for_denial_or_unsupported_route(self):
         for error in (PermissionError, HelperRouteUnsupported):

@@ -100,6 +100,15 @@ class HelperConnection:
                 # Waiting for TLS shutdown here would consume the reserve's time.
                 conn._abort()
                 raise
+            except PermissionError:
+                # The peer has rejected authorization. No application frames
+                # are pending. Keep the retry budget even if TLS never closes.
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                conn._abort()
+                raise
             except BaseException:
                 await conn.close()
                 raise
@@ -154,23 +163,25 @@ class HelperConnection:
 
     async def _read_frame(self, timeout: float = FRAME_TIMEOUT, *,
                           allow_idle: bool = False) -> Optional[bytes]:
-        if allow_idle:
-            first = await self.reader.readexactly(1)
-            header = first + await asyncio.wait_for(self.reader.readexactly(3), timeout=timeout)
-        else:
-            header = await asyncio.wait_for(self.reader.readexactly(4), timeout=timeout)
+        # Keep I/O in the owner's task. On Python 3.11 wait_for can lose
+        # cancellation when its inner read completes in the same loop turn.
+        first = await self.reader.readexactly(1) if allow_idle else b""
+        async with asyncio.timeout(timeout):
+            header = first + await self.reader.readexactly(4 - len(first))
         size = _HEADER.unpack(header)[0]
         if size > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
         if allow_idle:
             body = bytearray()
             while len(body) < size:
-                chunk = await asyncio.wait_for(self.reader.read(min(size - len(body), 64 * 1024)), timeout=timeout)
+                async with asyncio.timeout(timeout):
+                    chunk = await self.reader.read(min(size - len(body), 64 * 1024))
                 if not chunk:
                     raise asyncio.IncompleteReadError(bytes(body), size)
                 body.extend(chunk)
             return bytes(body)
-        return await asyncio.wait_for(self.reader.readexactly(size), timeout=timeout)
+        async with asyncio.timeout(timeout):
+            return await self.reader.readexactly(size)
 
     async def send(self, data: bytes) -> None:
         if len(data) > MAX_FRAME_SIZE:

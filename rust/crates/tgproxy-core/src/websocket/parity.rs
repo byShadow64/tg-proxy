@@ -193,6 +193,63 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
 }
 
 #[tokio::test]
+async fn relay_does_not_time_out_a_peer_while_delivering_to_a_slow_client() {
+    let (mut active, roots, accepted) = serve_test_socket(false, "kws2.web.telegram.org").await;
+    active.kind = WebSocketKind::Relay;
+    let route = WebSocketRoute::with_roots(roots);
+    let opened = route
+        .open(WebSocketMode::Android(KEY), &[active], &[0x5a; INIT_LEN])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut upstream = accepted.await.unwrap().unwrap();
+    assert_eq!(
+        upstream.next().await.unwrap().unwrap().into_data(),
+        [0x5a; INIT_LEN].as_slice()
+    );
+    let (mut client, mut relay) = tokio::io::duplex(1);
+    let stats = ProxyStats::default();
+    let transfer = route.relay(
+        opened,
+        &mut relay,
+        [cipher(), cipher(), cipher(), cipher()],
+        Packets::new(Transport::Intermediate, Arc::new(BufferBudget::default())),
+        &stats,
+    );
+    tokio::pin!(transfer);
+    upstream
+        .send(Message::Binary(vec![9; 12].into()))
+        .await
+        .unwrap();
+    tokio::select! {
+        result = &mut transfer => panic!("relay ended before delivery: {result:?}"),
+        first = timeout(Duration::from_secs(3), client.read_u8()) => {
+            assert_eq!(first.unwrap().unwrap(), 9);
+        }
+    }
+
+    // The local reader makes progress, but forwarding one chunk takes
+    // longer than an entire Ping/Pong cycle. The relay cannot read a Pong yet.
+    tokio::time::pause();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for _ in 1..12 {
+        advance(WRITE_TIMEOUT / 3).await;
+        assert!(transfer.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(client.read_u8().await.unwrap(), 9);
+    }
+    assert_eq!(stats.snapshot().bytes_down, 12);
+    // After delivery the idle watchdog must still detect a dead upstream.
+    let error = timeout(
+        KEEPALIVE_INTERVAL + KEEPALIVE_REPLY_TIMEOUT + Duration::from_secs(1),
+        transfer,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
 async fn stalled_media_client_releases_the_websocket_in_both_modes() {
     let media = DataCenter { media: true, ..KEY };
     for mode in [
@@ -647,7 +704,7 @@ async fn idle_websocket_needs_peer_progress_after_each_probe() {
     use std::future::ready;
 
     let mut context = Context::from_waker(std::task::Waker::noop());
-    let (inbound, received) = watch::channel(Instant::now());
+    let (inbound, received) = watch::channel(Inbound::Reading(Instant::now()));
     let probes = Cell::new(0);
     let keepalive = peer_liveness(received, || {
         probes.set(probes.get() + 1);
@@ -662,7 +719,7 @@ async fn idle_websocket_needs_peer_progress_after_each_probe() {
 
     // A healthy idle peer keeps the session open by responding to the probe.
     advance(KEEPALIVE_REPLY_TIMEOUT / 2).await;
-    inbound.send_replace(Instant::now());
+    inbound.send_replace(Inbound::Reading(Instant::now()));
     assert!(keepalive.as_mut().poll(&mut context).is_pending());
     advance(KEEPALIVE_INTERVAL).await;
     assert!(keepalive.as_mut().poll(&mut context).is_pending());

@@ -179,7 +179,7 @@ class ProxyEngine internal constructor(
 
         @Synchronized fun refreshRoutes(replaced: Boolean = false) {
             if (closing) return
-            BoundedDns.networkChanged()
+            BoundedDns.networkChanged(replaced)
             directRoutes.networkChanged(replaced)
             automatic?.networkChanged(replaced)
         }

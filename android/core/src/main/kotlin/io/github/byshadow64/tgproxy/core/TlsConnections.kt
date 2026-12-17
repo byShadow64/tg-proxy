@@ -22,7 +22,7 @@ internal object BoundedDns {
     private val executor = dnsExecutor()
     private val shared = SharedHostResolver(executor = executor)
 
-    fun networkChanged() = shared.networkChanged()
+    fun networkChanged(replaced: Boolean = true) = shared.networkChanged(replaced)
 
     fun resolve(host: String, io: SessionIo): InetAddress = resolveAll(host, io).first()
 

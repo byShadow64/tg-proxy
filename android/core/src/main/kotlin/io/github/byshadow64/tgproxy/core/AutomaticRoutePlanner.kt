@@ -4,6 +4,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.util.concurrent.RejectedExecutionException
 import javax.net.ssl.SSLException
 
 /** One decision per new Telegram socket. Never sends traffic just to measure a route. */
@@ -143,8 +144,13 @@ internal class AutomaticRoutePlanner(
                     onSample = { latency, speed -> measured(state, path, latency, speed) })
             } catch (failure: Exception) {
                 attempt.close()
-                if (io.closed || Thread.currentThread().isInterrupted || !retryable(failure, attempt.timedOut)) throw failure
-                failed(state, path)
+                if (io.closed || Thread.currentThread().isInterrupted) throw failure
+                // Local DNS or dial queue pressure says nothing about endpoint health.
+                // An IP-based Helper can still be reached within the remaining budget.
+                if (path != Path.DIRECT || failure !is RejectedExecutionException) {
+                    if (!retryable(failure, attempt.timedOut)) throw failure
+                    failed(state, path)
+                }
                 last = failure
             }
         }
