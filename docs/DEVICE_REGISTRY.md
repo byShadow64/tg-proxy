@@ -66,7 +66,7 @@ conditions, including a full connection quota.
 
 | Reply | Meaning | Registered client behaviour |
 | --- | --- | --- |
-| `BZ` | Valid lease, no free slot | Wait briefly, then retry once with the same lease. |
+| `BZ` | Valid credentials, no free connection slot or relay buffer capacity | Wait briefly, then retry once with the same lease. |
 | `EX` | A verified, correctly bound lease has expired | Request a fresh lease and retry once if the token changed. |
 | `RT` | Authenticated client requested an unsupported route | Report the route failure. |
 | `NO` | Unspecified refusal | Android can refresh an older cached lease near expiry. Windows reports the refusal. |
@@ -127,11 +127,17 @@ Download uses 64 KiB admission chunks. Closed device buckets remain until the fu
 burst-refill interval has passed, so reconnecting does not grant fresh credit.
 Waiting for quota is cancellable. Private-token and legacy traffic retain the
 16 MiB wire limit. All relay modes share a 512 MiB frame-buffer budget by default.
-The Helper reserves capacity before opening an upstream WebSocket and before
-reading a large client frame. The owner can set `--relay-memory-mib` between
-96 and 2048 for a manually managed service. This setting covers relay buffers.
+Before opening a WebSocket, the Helper checks that the pool has room for
+the new relay and one additional 2 MiB upload, including buffering overhead.
+During admission, authenticated TLS v2 clients receive `BZ` if the pool is
+full. Established streams never receive a control reply in the data channel.
+Each connection has space for a 64 KiB upload. Larger uploads can wait in
+arrival order for up to two seconds before reading the frame body. If the
+wait expires, only that connection closes. The owner can set
+`--relay-memory-mib` between 96 and 2048 for a manually managed service.
 The OS, TLS and process also need memory.
-A FIFO bounded to two waiters per registered connection admits against both budgets
+
+A separate FIFO bounded to two waiters per registered connection admits against both bandwidth budgets
 atomically. Only the first request waits on a refill timer. Completion or cancellation
 wakes the next request immediately. Small downloads cannot overtake an older
 whole-message upload. Cancelled requests spend no quota credit.

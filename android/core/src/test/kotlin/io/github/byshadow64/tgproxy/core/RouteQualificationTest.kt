@@ -10,6 +10,27 @@ import java.util.concurrent.atomic.AtomicLong
 class RouteQualificationTest {
     private val media = ClientHandshake(2, true, TransportProtocol.PADDED_INTERMEDIATE, ByteArray(48))
 
+    @Test fun delayedFirstReplyFailureCannotBlacklistRouteProvenByAnotherSession() {
+        val transport = object : BinaryTransport {
+            override fun send(bytes: ByteArray) {}
+            override fun receive(): ByteArray? = null
+            override fun close() {}
+        }
+        DirectRoutePlanner({ _, _ -> transport }, useRelays = false, hedgeMillis = 60_000).use { planner ->
+            SessionIo().use { io ->
+                val old = planner.connect(media, io)
+                val recent = planner.connect(media, io)
+                assertEquals(old.route, recent.route)
+                recent.confirmedResponse()
+                old.failedFirstReply()
+                assertEquals(recent.route, planner.plan(media).first())
+                // Explicit host throttling still wins over a newer observation.
+                planner.fail(old.route, rateLimited = true, dialId = 1L)
+                assertFalse(recent.route in planner.plan(media))
+            }
+        }
+    }
+
     @Test fun ordinaryDc2And4CanUseOfficialDnsWhenTheFixedAddressFails() {
         val transport = object : BinaryTransport {
             override fun send(bytes: ByteArray) {}

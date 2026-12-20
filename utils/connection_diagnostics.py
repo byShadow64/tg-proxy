@@ -24,7 +24,9 @@ from urllib.parse import urlencode
 
 from proxy import __version__
 from proxy.config import CFPROXY_DEFAULT_DOMAINS, coerce_domain_list, parse_dc_ip_list
-from proxy.helper_conn import HelperConnection, normalize_fingerprint
+from proxy.helper_conn import (
+    HelperBusy, HelperConnection, HelperLeaseExpired, HelperRouteUnsupported, normalize_fingerprint,
+)
 from proxy.raw_websocket import RawWebSocket, WsHandshakeError
 from proxy.utils import DC_DEFAULT_IPS, DC_TEST_IPS, WS_PATH, WS_PATH_TEST, ws_domains
 from utils.helper_config import effective_helper_mode
@@ -41,7 +43,8 @@ _DNS_SLOTS = threading.BoundedSemaphore(MAX_PARALLEL)
 _DCS = (1, 2, 3, 4, 5, 203)
 _KINDS = frozenset(("local", "direct", "fronted", "helper", "cf", "worker", "h2", "tcp"))
 _STATUSES = frozenset(("ok", "error", "skipped", "cancelled", "incomplete"))
-_ERRORS = frozenset(("", "proxy_stopped", "invalid_config", "dns", "timeout", "refused",
+ERROR_CODES = frozenset(("", "proxy_stopped", "invalid_config", "dns", "timeout", "refused",
+    "permission", "helper_busy", "helper_expired", "helper_route", "helper_registry", "helper_missing",
     "unreachable", "tls", "helper_rejected", "http_forbidden", "http_rate_limited",
     "http_server_error", "http_redirect", "ws_upgrade", "http_error", "connection",
     "not_configured", "disabled", "legacy_unconfirmed", "h2_unconfirmed", "tcp_unconfirmed",
@@ -318,15 +321,31 @@ class _DaemonResolver:
         return await future
 
 
-def _error_code(exc):
+def _error_code(exc, *, kind=None):
     if isinstance(exc, socket.gaierror):
         return "dns"
     if isinstance(exc, TimeoutError):
         return "timeout"
     if isinstance(exc, ssl.SSLError):
         return "tls"
+    if isinstance(exc, HelperBusy):
+        return "helper_busy"
+    if isinstance(exc, HelperLeaseExpired):
+        return "helper_expired"
+    if isinstance(exc, HelperRouteUnsupported):
+        return "helper_route"
     if isinstance(exc, PermissionError):
-        return "helper_rejected"
+        return "helper_rejected" if kind == "helper" else "permission"
+    if kind == "helper" and isinstance(exc, RuntimeError):
+        from utils.helper_registry import RegistryError
+        if isinstance(exc, RegistryError):
+            if exc.args == ("helper_not_found",):
+                return "helper_missing"
+            if exc.args == ("lease_expired",):
+                return "helper_expired"
+            if exc.args == ("rate_limited",):
+                return "http_rate_limited"
+            return "helper_registry"
     if isinstance(exc, WsHandshakeError):
         code = exc.status_code
         return ("http_forbidden" if code == 403 else "http_rate_limited" if code == 429 else
@@ -339,6 +358,54 @@ def _error_code(exc):
     if getattr(exc, "errno", None) in (errno.ENETUNREACH, errno.EHOSTUNREACH):
         return "unreachable"
     return "connection"
+
+
+def guidance(results, status, running):
+    """Return one action and a localized hint key, without probing or changing routes."""
+    if status == "cancelled":
+        return "retry", "retry"
+    if not running:
+        return "start_proxy", "start_proxy"
+    local = next((r for r in results if r.kind == "local"), None)
+    if local is None or local.status not in ("ok", "error"):
+        return "retry", "local_pending"
+    if local.status == "error":
+        return "retry", "local_failed"
+    routes = [r for r in results if r.kind in ("direct", "fronted", "helper", "cf", "worker")]
+    working = [r for r in routes if r.status == "ok"]
+    errors = [r for r in routes if r.status == "error"]
+    if working:
+        # A failed media endpoint doesn't imply a failed file transfer.
+        if (any(r.media is True for r in errors) and not any(r.media is True for r in working)
+                and any(r.media is False for r in working)):
+            return "open_telegram", "check_media"
+        return "open_telegram", "alternative" if errors else "open_telegram"
+
+    codes = {r.error_code for r in errors}
+    helper = {r.error_code for r in errors if r.kind == "helper"}
+    if "tls" in helper:
+        return "open_routes", "helper_tls"
+    if "helper_missing" in helper:
+        return "open_routes", "helper_missing"
+    if "helper_rejected" in helper or "helper_route" in helper:
+        return "open_routes", "helper_access"
+    if "invalid_config" in codes:
+        return "open_routes", "open_routes"
+    if "helper_expired" in helper:
+        return "retry", "helper_expired"
+    if "helper_busy" in helper or "http_rate_limited" in codes:
+        return "retry", "busy"
+    if "helper_registry" in helper:
+        return "retry", "registry"
+    if "tls" in codes:
+        return "retry", "tls"
+    if "dns" in codes:
+        return "retry", "dns"
+    if codes and codes <= {"timeout", "unreachable", "refused", "connection", "permission"}:
+        return "retry", "network"
+    if not codes and status == "partial":
+        return "retry", "retry"
+    return "open_routes", "open_routes"
 
 
 async def _close_connection(connection):
@@ -466,7 +533,7 @@ async def _run(snapshot, cancel, emit, started_at, start):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                status, code = "error", _error_code(exc)
+                status, code = "error", _error_code(exc, kind=probe.kind)
             finally:
                 if connection is not None:
                     await _close_connection(connection)
@@ -501,16 +568,7 @@ async def _run(snapshot, cancel, emit, started_at, start):
         coverage.append(Coverage(kind, attempted, total))
         if attempted < total:
             run_status = "partial" if run_status == "complete" else run_status
-    if run_status == "cancelled":
-        recommendation = "retry"
-    elif not snapshot.running:
-        recommendation = "start_proxy"
-    elif any(r.kind == "local" and r.status == "error" for r in values):
-        recommendation = "open_routes"
-    elif any(r.kind in ("direct", "fronted", "helper", "cf", "worker") and r.status == "ok" for r in values):
-        recommendation = "open_telegram"
-    else:
-        recommendation = "open_routes"
+    recommendation, _ = guidance(values, run_status, snapshot.running)
     log.info("Connection check finished: %s; completed=%d/%d", run_status, completed, len(probes))
     return DiagnosticsReport(values, run_status, recommendation, started_at, __version__,
         (time.monotonic() - start) * 1000, tuple(coverage), snapshot.identity, snapshot.running,
@@ -570,7 +628,7 @@ def format_report(report: DiagnosticsReport) -> str:
     for result in report.results:
         kind = result.kind if result.kind in _KINDS else "unknown"
         state = result.status if result.status in _STATUSES else "incomplete"
-        code = result.error_code if result.error_code in _ERRORS else "connection"
+        code = result.error_code if result.error_code in ERROR_CODES else "connection"
         lines.append(f"{_label(kind, result.dc, result.media, result.candidate_index)}: {state}; code={code or 'none'}; setup_ms={_milliseconds(result.setup_ms)}")
     for coverage in report.coverage:
         if coverage.kind in _KINDS:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from proxy import tg_ws_proxy as server
 from proxy.bridge import _bridge_tcp_reencrypt, bridge_ws_reencrypt
 from proxy.config import ProxyConfig
-from proxy.helper_conn import HelperConnection
+from proxy.helper_conn import HelperBusy, HelperConnection
 from proxy.helper_routes import HelperRoutes
 from tests.test_telegram_only import SECRET, client_init
 from ui.settings import prepare_settings
@@ -93,6 +93,142 @@ class HelperRoutesTest(unittest.TestCase):
         self.now += 121
         self.assertEqual(self.choose(backup=True)[0], "direct")
 
+    def test_equal_clock_ticks_do_not_hide_a_new_failure_after_a_reply(self):
+        helpers, _ = self.routes.select(2, False, False)
+        route = helpers[0][1]
+        old = self.routes.observe(route, False)
+        current = self.routes.observe(route, False)
+        current.connected()
+        current.requested()
+        current.delivered(32)
+        old.failed()
+        self.assertEqual(route.retry_after, 0)
+        self.routes.observe(route, False).failed()
+        self.assertGreater(route.retry_after, self.now)
+
+    def test_recovery_allows_one_primary_before_returning_the_burst(self):
+        self.choose(backup=True)[1].failed()
+        self.assertEqual(self.choose(backup=True)[0], "backup")
+        self.now += 31
+        path, trial = self.choose(backup=True)
+        self.assertEqual(path, "primary")
+        for _ in range(8):
+            self.assertNotEqual(self.choose(backup=True)[0], "primary")
+        trial.connected()
+        trial.requested()
+        trial.delivered(32)
+        self.assertEqual(self.choose(backup=True)[0], "primary")
+
+    def test_parallel_media_compares_only_one_unproven_path(self):
+        self.sample("primary", .05, transfer=.2)
+        burst = [self.choose(media=True)[0] for _ in range(16)]
+        self.assertEqual(burst, ["direct"] + ["primary"] * 15)
+
+    def test_cold_media_burst_shares_both_paths_in_one_clock_tick(self):
+        paths = [self.choose(media=True)[0] for _ in range(16)]
+        self.assertEqual(paths, ["primary", "direct"] * 8)
+
+    def test_late_old_reply_cannot_clear_a_newer_failure(self):
+        helpers, _ = self.routes.select(2, True, False)
+        route = helpers[0][1]
+        old = self.routes.observe(route, True)
+        old.connected()
+        old.requested()
+        self.routes.observe(route, True).failed()
+        old.delivered(32)
+        self.assertGreater(route.retry_after, self.now)
+        self.assertIsNone(route.latency)
+
+    def test_confirmed_parallel_download_still_contributes_its_transfer_rate(self):
+        helpers, _ = self.routes.select(2, True, False)
+        route = helpers[0][1]
+        old, newer = (self.routes.observe(route, True) for _ in range(2))
+        for flow in (old, newer):
+            flow.connected()
+            flow.requested()
+            flow.delivered(32)
+        self.now += .1
+        old.delivered(128 * 1024)
+        self.assertAlmostEqual(route.transfer, .4)
+        old.upstream_closed(interrupted=True)
+        self.assertLess(route.last_interruption, 0)
+
+    def test_healthy_direct_beats_unknown_reserve_after_primary_outage(self):
+        self.sample("primary", .05)
+        self.sample("direct", .2)
+        self.choose()[1].failed()
+        self.assertEqual(self.choose(backup=True)[0], "direct")
+
+    def test_jitter_does_not_displace_a_confirmed_primary(self):
+        self.sample("primary", .10)
+        self.sample("direct", .09)
+        self.assertEqual(self.choose()[0], "primary")
+
+    def test_waiting_for_local_writes_never_inflates_network_cost(self):
+        helpers, _ = self.routes.select(2, True, False)
+        route = helpers[0][1]
+        active = self.routes.observe(route, True)
+        active.connected()
+        active.requested()
+        for size in (32, 128 * 1024, 128 * 1024):
+            self.now += .1
+            active.received()
+            self.now += 4
+            active.delivered(size)
+        self.assertAlmostEqual(route.latency, .1)
+        self.assertAlmostEqual(route.transfer, .4)
+        self.assertEqual(route.degraded_until, 0)
+
+    def test_repeated_stalls_move_only_new_media_connections(self):
+        self.sample("primary", .05, transfer=.1)
+        self.sample("direct", .5, transfer=.8)
+        _, active = self.choose(media=True)
+        active.connected()
+        active.requested()
+        active.delivered(32)
+        for expected in ("primary", "direct"):
+            self.now += .1
+            active.delivered(128 * 1024)
+            self.now += 2
+            active.delivered(512)
+            self.assertEqual(self.choose(media=True)[0], expected)
+        self.assertEqual(self.choose()[0], "primary")
+        self.now += 31
+        self.assertEqual(self.choose(media=True)[0], "primary")
+        self.assertEqual(self.choose(media=True)[0], "direct")
+
+    def test_idle_seek_and_ack_cannot_accumulate_stalls(self):
+        self.sample("primary", .05, transfer=.1)
+        self.sample("direct", .5, transfer=.8)
+        _, active = self.choose(media=True)
+        active.connected()
+        active.requested()
+        active.delivered(32)
+        for _ in range(3):
+            self.now += .1
+            active.delivered(128 * 1024)
+            self.now += 2
+            active.delivered(4)
+            active.requested()
+            active.delivered(32)
+            self.now += 12
+            active.delivered(128 * 1024)
+        self.assertEqual(self.choose(media=True)[0], "primary")
+
+    def test_repeated_resets_count_once_per_connection_and_expire(self):
+        self.sample("primary", .05)
+        self.sample("direct", .5)
+        for elapsed, expected in ((0, "primary"), (31, "primary"), (1, "direct")):
+            self.now += elapsed
+            _, flow = self.choose()
+            flow.connected()
+            flow.requested()
+            self.now += .05
+            flow.delivered(32)
+            flow.upstream_closed(interrupted=True)
+            flow.upstream_closed(interrupted=True)
+            self.assertEqual(self.choose()[0], expected)
+
     def test_backup_cannot_point_to_local_or_duplicate_host(self):
         for value in ("::1", "localhost", "127.0.0.1", "10.0.0.1", "224.1.1.1",
                       "fe80::1%12", "::ffff:1.1.1.1", "8.8.8.8", None):
@@ -154,6 +290,51 @@ class AutomaticHelperTest(unittest.IsolatedAsyncioTestCase):
         self.bridge.assert_awaited_once()
         self.pool.assert_not_awaited()
         self.legacy.assert_not_awaited()
+
+    async def test_busy_primary_can_use_reserve_on_media_without_duplicate_init(self):
+        self.primary.side_effect = HelperBusy
+        await self.session(dc=-2)
+        self.primary.assert_awaited_once()
+        self.reserve.assert_awaited_once()
+        self.pool.assert_not_awaited()
+        self.ws.send.assert_awaited_once()
+        self.bridge.assert_awaited_once()
+
+    async def test_seek_during_media_setup_skips_unneeded_backup_and_init(self):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                reader = asyncio.StreamReader()
+                reader.feed_data(client_init(dc=-2))
+                writer = Mock(wait_closed=AsyncMock())
+                writer.get_extra_info.return_value = None
+
+                async def dial(*args):
+                    reader.feed_eof()
+                    if failure:
+                        raise TimeoutError
+                    return self.ws
+
+                self.primary.side_effect = dial
+                routes = HelperRoutes(network=lambda dc: 1)
+                helpers, _ = routes.select(2, True, True)
+                primary = helpers[0][1]
+                await server._handle_client(reader, writer, SECRET, helper_routes=routes)
+                self.reserve.assert_not_awaited()
+                self.pool.assert_not_awaited()
+                self.ws.send.assert_not_awaited()
+                writer.close.assert_called_once()
+                self.assertEqual(primary.retry_after, 0)
+        self.ws.close.assert_awaited_once()
+
+    async def test_empty_helper_eof_differs_from_interrupted_frame(self):
+        for body, interrupted in ((b"", False), (b"\x00", True), (b"\x00\x00\x00\x01", True)):
+            with self.subTest(body=body):
+                reader = asyncio.StreamReader()
+                reader.feed_data(body)
+                reader.feed_eof()
+                endpoint = HelperConnection(reader, Mock(), "test", "example.org", 8444)
+                self.assertIsNone(await endpoint.recv())
+                self.assertIs(endpoint.interrupted, interrupted)
 
     async def test_after_init_failure_no_replay_and_new_connection_uses_direct(self):
         self.ws.send.side_effect = ConnectionResetError

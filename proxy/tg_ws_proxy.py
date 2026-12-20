@@ -356,11 +356,18 @@ async def _handle_client(reader, writer, secret: bytes, *, client_allowed=None, 
                     else:
                         ws = await _open_helper(helper_mode, route_domain, False)
                 except Exception as exc:
+                    if automatic and is_media and (reader.at_eof() or reader.exception()):
+                        # A seek can abandon the socket during discovery. Do not
+                        # spend a second setup slot or blame the upstream for it.
+                        return
                     if observation is not None:
                         observation.failed()
                     log.warning("[%s] %s helper connection failed (%s)",
                                 label, "backup" if backup else helper_mode, type(exc).__name__)
                     continue
+                if automatic and is_media and (reader.at_eof() or reader.exception()):
+                    await ws.close()
+                    return
                 stats.connections_helper = getattr(stats, "connections_helper", 0) + 1
                 route = "Helper"
                 log.info("[%s] DC%d%s -> helper (%s)",

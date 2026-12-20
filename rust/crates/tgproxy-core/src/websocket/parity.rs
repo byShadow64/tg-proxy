@@ -742,6 +742,92 @@ async fn idle_websocket_needs_peer_progress_after_each_probe() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_parallel_failure_cannot_hide_a_confirmed_destination_or_cancel_a_429() {
+    let route = WebSocketRoute::telegram();
+    let routes = [
+        Destination::dns(
+            "a.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+        Destination::dns(
+            "b.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+    ];
+    let media = DataCenter { media: true, ..KEY };
+    for mode in [
+        WebSocketMode::Desktop,
+        WebSocketMode::Android(KEY),
+        WebSocketMode::DesktopMedia(media),
+    ] {
+        let earlier = route.generation();
+        route.confirm(mode.key(), &routes[0], earlier);
+        route.cool_down(mode.key(), &routes[0], earlier, false);
+        assert_eq!(
+            route.candidates(mode, &routes),
+            vec![&routes[0], &routes[1]]
+        );
+        route.cool_down(mode.key(), &routes[1], earlier, false);
+        assert_eq!(route.candidates(mode, &routes), vec![&routes[0]]);
+        route.cool_down(mode.key(), &routes[0], earlier, true);
+        assert!(route.candidates(mode, &routes).is_empty());
+        route.network_changed();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_media_interruptions_change_priority_only_until_recovery() {
+    let route = WebSocketRoute::telegram();
+    let key = DataCenter { media: true, ..KEY };
+    let mode = WebSocketMode::DesktopMedia(key);
+    let routes = [
+        Destination::dns(
+            "a.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+        Destination::dns(
+            "b.example.org".into(),
+            "/apiws".into(),
+            WebSocketKind::Relay,
+        ),
+    ];
+    let feedback = RouteFeedback {
+        streaming: false,
+        route: &route,
+        key,
+        destination: &routes[0],
+        generation: route.generation(),
+        first_reply_window: INITIAL_RESPONSE_BUDGET,
+    };
+    let old = route.confirm(key, &routes[0], feedback.generation);
+    let current = route.confirm(key, &routes[0], feedback.generation);
+    feedback.interrupted(current, Instant::now());
+    feedback.interrupted(old, Instant::now());
+    assert_eq!(
+        route.candidates(mode, &routes),
+        vec![&routes[0], &routes[1]]
+    );
+    feedback.interrupted(current, Instant::now());
+    assert_eq!(
+        route.candidates(mode, &routes),
+        vec![&routes[1], &routes[0]]
+    );
+    assert_eq!(route.candidates(mode, &routes[..1]), vec![&routes[0]]);
+    assert_eq!(
+        route.candidates(WebSocketMode::Desktop, &routes)[0],
+        &routes[0]
+    );
+    advance(COOLDOWN).await;
+    assert_eq!(
+        route.candidates(mode, &routes),
+        vec![&routes[0], &routes[1]]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_change() {
     let routes = [
         Destination::dns(
@@ -771,7 +857,7 @@ async fn preference_and_cooldown_are_per_dc_and_media_and_reset_on_network_chang
         );
     }
 
-    planner.cool_down(Some(KEY), &routes[1], generation, false);
+    planner.cool_down(Some(KEY), &routes[1], planner.generation(), false);
     assert_eq!(
         planner.candidates(WebSocketMode::Android(KEY), &routes),
         vec![&routes[0]]

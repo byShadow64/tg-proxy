@@ -16,6 +16,7 @@ internal class HelperTransport private constructor(private val socket: Socket, p
     private var remaining = 0
     private var frameSize = 0
     override fun substantiveReply(chunk: ByteArray) = frameSize - remaining > QUICK_ACK_BYTES
+    override val incompleteFrame get() = remaining > 0
 
     override fun send(bytes: ByteArray) = synchronized(sendLock) {
         if (bytes.size > MAX_FRAME_BYTES) throw ProtocolException()

@@ -32,23 +32,33 @@ internal class WebSocketTransport private constructor(
     private var messageBytes = 0L
     private var remaining = 0
     override fun substantiveReply(chunk: ByteArray) = messageBytes - remaining > QUICK_ACK_BYTES
+    override val incompleteFrame get() = fragmented || remaining > 0
     @Volatile private var closed = false
 
     override fun send(bytes: ByteArray) {
         if (bytes.size > MAX_FRAME_BYTES) throw ProtocolException()
         writeFrame(2, bytes)
     }
+    private fun remainingPingDelay(nowNanos: Long): Long {
+        val sent = pingStarted
+        return if (sent == null) maxOf(
+            KEEP_ALIVE_INTERVAL - (nowNanos - lastInbound),
+            KEEP_ALIVE_INTERVAL - (nowNanos - lastPingClaim),
+        ) else KEEP_ALIVE_REPLY_TIMEOUT - (nowNanos - sent)
+    }
+
+    override fun keepAliveDelayNanos(nowNanos: Long): Long =
+        if (!proactivePing || closed) Long.MAX_VALUE
+        else synchronized(keepAliveLock) { remainingPingDelay(nowNanos) }
+
     override fun claimKeepAlive(nowNanos: Long): Boolean {
         if (!proactivePing) return false
         synchronized(keepAliveLock) {
-            if (closed) return false
-            val sent = pingStarted
-            if (sent == null) {
-                if (nowNanos - lastInbound < KEEP_ALIVE_INTERVAL || nowNanos - lastPingClaim < KEEP_ALIVE_INTERVAL) return false
+            if (closed || remainingPingDelay(nowNanos) > 0) return false
+            if (pingStarted == null) {
                 lastPingClaim = nowNanos
                 return true
             }
-            if (nowNanos - sent < KEEP_ALIVE_REPLY_TIMEOUT) return false
             closed = true
         }
         io.abort(socket)

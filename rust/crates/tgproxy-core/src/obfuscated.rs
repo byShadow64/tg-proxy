@@ -189,10 +189,15 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn relay_peer(init: &[u8; INIT_LEN]) -> (Cipher, Cipher) {
+        relay_peer_for_dc(init, 2)
+    }
+
+    pub(crate) fn relay_peer_for_dc(init: &[u8; INIT_LEN], signed_dc: i16) -> (Cipher, Cipher) {
         let mut incoming = cipher(&init[MATERIAL_START..TAIL_START], None);
         let mut clear = *init;
         incoming.apply_keystream(&mut clear);
-        assert_eq!(&clear[56..62], &[0xdd, 0xdd, 0xdd, 0xdd, 2, 0]);
+        assert_eq!(&clear[56..60], &[0xdd, 0xdd, 0xdd, 0xdd]);
+        assert_eq!(&clear[60..62], &signed_dc.to_le_bytes());
         let mut reverse = init[MATERIAL_START..TAIL_START].to_vec();
         reverse.reverse();
         (incoming, cipher(&reverse, None))

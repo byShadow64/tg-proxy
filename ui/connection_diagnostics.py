@@ -15,13 +15,6 @@ from utils import connection_diagnostics as diagnostics
 log = logging.getLogger("tg-diagnostics")
 
 _KINDS = frozenset({"local", "direct", "fronted", "helper", "cf", "worker", "h2", "tcp"})
-_ERRORS = frozenset({
-    "proxy_stopped", "invalid_config", "dns", "timeout", "refused", "unreachable", "tls",
-    "helper_rejected", "http_forbidden", "http_rate_limited", "http_server_error",
-    "http_redirect", "ws_upgrade", "http_error", "connection", "not_configured", "disabled",
-    "legacy_unconfirmed", "h2_unconfirmed", "tcp_unconfirmed", "insecure_skipped",
-    "not_applicable", "cancelled", "deadline",
-})
 _UNCONFIRMED = frozenset({"legacy_unconfirmed", "h2_unconfirmed", "tcp_unconfirmed"})
 _TRANSPORT_KINDS = frozenset({"direct", "fronted", "helper", "cf", "worker"})
 
@@ -43,6 +36,8 @@ def _outcome_key(results, report_status):
     """An alternative transport succeeding does not erase other failures."""
     if any(item.kind == "local" and item.status == "error" for item in results):
         return "local_unavailable"
+    if any(item.kind == "local" and item.status != "ok" for item in results):
+        return "local_pending"
     counts = _result_counts(results)
     if any(item.kind in _TRANSPORT_KINDS and item.status == "ok" for item in results):
         if counts["error"]:
@@ -122,7 +117,7 @@ class ConnectionDiagnostics:
             border_width=1, border_color=theme.glass_edge, activate_scrollbars=True,
         )
         cancel_ctk_timers_on_destroy(self.result_text)
-        self.result_text.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 10))
+        self.result_text.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 10))
         self._wheel_tag = f"DiagnosticsWheel:{self.result_text}"
         self._wheel_sequences = ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>")
         for sequence in self._wheel_sequences:
@@ -142,12 +137,12 @@ class ConnectionDiagnostics:
             pending.extend(widget.winfo_children())
         self.coverage = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
                                      font=(theme.ui_font_family, 12), text_color=theme.text_muted)
-        self.coverage.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.coverage.grid(row=8, column=0, sticky="ew", padx=20, pady=(0, 16))
         self.advice = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
                                    font=(theme.ui_font_family, 13), text_color=theme.text_secondary)
-        self.advice.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.advice.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 8))
         actions = self.actions = ctk.CTkFrame(self.frame, fg_color="transparent")
-        actions.grid(row=8, column=0, sticky="ew", padx=20, pady=(0, 16))
+        actions.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 12))
         actions.grid_columnconfigure(0, weight=1)
         self.action_button = glass(ctk.CTkButton)(
             actions, text="", height=36, width=166, corner_radius=10,
@@ -201,6 +196,9 @@ class ConnectionDiagnostics:
             log.warning("Could not prepare connection check (%s)", type(exc).__name__)
             self._failed = True
             self.report = None
+            self.results = []
+            self.stale = self._copied = False
+            self._identity = None
             self._render()
             return
         self._run_id += 1
@@ -353,10 +351,16 @@ class ConnectionDiagnostics:
         self.action_button.grid_remove()
         self.advice.grid_remove()
         if recommendation in {"start_proxy", "open_routes", "open_telegram", "retry"} and not self.checking:
-            self.advice.configure(text=t(f"connection_diagnostics.advice.{recommendation}"))
+            action, hint = diagnostics.guidance(
+                self.results, self.report.status, getattr(self.report, "running", True))
+            if action != recommendation:
+                hint = recommendation
+            self.advice.configure(text=t(f"connection_diagnostics.advice.{hint}"))
             self.advice.grid()
-            self.action_button.configure(text=t(f"connection_diagnostics.action.{recommendation}"))
-            self.action_button.grid()
+            # The header already offers a retry. Keep only the next useful action.
+            if recommendation != "retry":
+                self.action_button.configure(text=t(f"connection_diagnostics.action.{recommendation}"))
+                self.action_button.grid()
         self.copy_button.configure(text=t("connection_diagnostics.copied" if self._copied
                                          else "connection_diagnostics.copy"),
                                    state="normal" if self.report is not None and not self.stale
@@ -390,7 +394,7 @@ class ConnectionDiagnostics:
             if result.setup_ms is not None:
                 line += t("connection_diagnostics.milliseconds", milliseconds=round(result.setup_ms))
             if result.error_code:
-                code = result.error_code if result.error_code in _ERRORS else "connection"
+                code = result.error_code if result.error_code in diagnostics.ERROR_CODES else "connection"
                 line += ": " + t(f"connection_diagnostics.error.{code}")
             rows.append((line + "\n", status))
         rows = tuple(rows)

@@ -288,6 +288,7 @@ class HandshakeAndIdleTest {
                     val socket = io.track(Socket("127.0.0.1", server.port)).apply { soTimeout = 3_000 }
                     WebSocketTransport.upgrade(socket, domain, io, keepAliveClock = { 0L }).use { ws ->
                         assertFalse(ws.proactivePing)
+                        assertEquals(Long.MAX_VALUE, ws.keepAliveDelayNanos(0L))
                         assertFalse(ws.claimKeepAlive(TimeUnit.MINUTES.toNanos(5)))
                         ws.keepAlive()
                         assertArrayEquals(byteArrayOf(42), ws.receive())
@@ -323,9 +324,11 @@ class HandshakeAndIdleTest {
                     val reader = FutureTask<ByteArray?> { transport.receive() }
                     Thread(reader).apply { isDaemon = true; start() }
                     assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(29)))
+                    assertEquals(TimeUnit.SECONDS.toNanos(1), transport.keepAliveDelayNanos(TimeUnit.SECONDS.toNanos(29)))
                     repeat(60) { index ->
                         val tick = TimeUnit.SECONDS.toNanos((index + 1L) * 30)
                         clock.set(tick)
+                        assertEquals(0L, transport.keepAliveDelayNanos(tick))
                         assertTrue(transport.claimKeepAlive(tick)); assertFalse(transport.claimKeepAlive(tick))
                         transport.keepAlive()
                         assertNotNull(pongs.poll(2, TimeUnit.SECONDS))
@@ -357,6 +360,8 @@ class HandshakeAndIdleTest {
                     clock.set(TimeUnit.SECONDS.toNanos(30))
                     assertTrue(transport.claimKeepAlive(clock.get()))
                     transport.keepAlive()
+                    assertEquals(TimeUnit.SECONDS.toNanos(15), transport.keepAliveDelayNanos(clock.get()))
+                    assertEquals(TimeUnit.SECONDS.toNanos(1), transport.keepAliveDelayNanos(TimeUnit.SECONDS.toNanos(44)))
                     assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(44)))
                     assertFalse(socket.isClosed)
                     assertFalse(transport.claimKeepAlive(TimeUnit.SECONDS.toNanos(45)))

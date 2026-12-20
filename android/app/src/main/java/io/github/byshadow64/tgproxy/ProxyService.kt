@@ -92,6 +92,7 @@ class ProxyService : Service() {
                         }
                     }
                 }
+                sampleRequests.trySend(Unit)
             }
         }
         networkMonitor.start()

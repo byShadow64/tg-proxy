@@ -247,6 +247,27 @@ class RegistryHelperTLSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self._assert_clients_released()
         self.assertEqual(2, self.relay_calls)
 
+    async def test_busy_relay_pool_releases_lease_and_keeps_auth_errors_distinct(self):
+        did = p.device_id(self.device.public_key())
+        token = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=1000)
+        self.helper._relay = HelperServer._relay.__get__(self.helper, HelperServer)
+        self.authorizer.max_registered_connections = 1
+        pool = self.helper._relay_memory
+        with pool.reservation() as occupied, patch("helper_server._telegram_connect") as dial:
+            occupied.reserve(pool.limit)
+            for credential, route, expected in (
+                (token, b"kws2.web.telegram.org", b"BZ"),
+                (token + "x", b"kws2.web.telegram.org", b"NO"),
+                (token, b"invalid", b"RT"),
+                (token, b"kws2.web.telegram.org", b"BZ"),
+            ):
+                await self._assert_refusal(credential, expected, route)
+                await self._assert_clients_released()
+                self.assertEqual(pool.used, pool.limit)
+            dial.assert_not_called()
+        self.assertEqual(pool.used, 0)
+        self.assertEqual(self.helper._active, 0)
+
     async def test_expired_reply_requires_signed_bound_lease_and_fresh_config(self):
         did = p.device_id(self.device.public_key())
         expired = p.issue_lease(self.registry, self.helper_id, did, self.pin, now=400)

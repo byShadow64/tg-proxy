@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -45,10 +46,9 @@ class SavedHelperStartUiTest {
         val state = stopped.copy(settings = saved.copy(helperEnabled = true))
         compose.setContent { TgProxyApp(state, TgProxyActions(onSaveSettings = { saves += it })) }
         compose.onNodeWithTag("nav_1").performClick()
-        val routes = compose.onNodeWithTag("routes_content")
-        fun field(tag: String) = compose.onNodeWithTag(tag).also {
-            routes.performScrollToNode(hasTestTag(tag))
-            it.performScrollTo()
+        fun field(tag: String): SemanticsNodeInteraction {
+            scrollAboveRail(compose, "routes_content", tag)
+            return compose.onNodeWithTag(tag)
         }
         field("automatic_helper").assertIsEnabled()
         compose.onNodeWithTag("field_backupHelperHost").assertDoesNotExist()

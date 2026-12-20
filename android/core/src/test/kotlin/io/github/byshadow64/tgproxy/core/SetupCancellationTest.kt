@@ -120,7 +120,57 @@ class SetupCancellationTest {
     }
 
     @Test fun clientCancellingAfterUploadDoesNotPenalizeAnUnansweredRoute() {
-        val handshake = ClientHandshake(2, false, TransportProtocol.INTERMEDIATE, ByteArray(48))
+        verifyClientCancellation(media = false)
+    }
+
+    @Test fun mediaSeekCancelsOldRequestsAndReleasesSlotsWithoutCoolingTheRoute() {
+        repeat(3) { verifyClientCancellation(media = true) }
+    }
+
+    @Test fun cancelledLocalQuickAckWriteDoesNotReportAnUpstreamFailure() {
+        val writes = CountDownLatch(1)
+        val listener = object : java.net.ServerSocket() {
+            override fun accept(): Socket {
+                val client = super.accept()
+                return object : Socket() {
+                    override fun setTcpNoDelay(on: Boolean) { client.tcpNoDelay = on }
+                    override fun setSoTimeout(timeout: Int) { client.soTimeout = timeout }
+                    override fun getInputStream() = client.getInputStream()
+                    override fun getOutputStream() = object : java.io.OutputStream() {
+                        override fun write(value: Int) {
+                            writes.countDown()
+                            throw java.net.SocketException("Loopback cancelled")
+                        }
+                    }
+                    override fun close() { client.close(); super.close() }
+                }
+            }
+        }
+        val events = java.util.concurrent.CopyOnWriteArrayList<EngineEvent>()
+        TlsFixture.server { peer ->
+            readHelper(peer); readHelper(peer)
+            writeHelper(peer, "OK".toByteArray())
+            assertEquals(64, readHelper(peer).size)
+            writeHelper(peer, ByteArray(QUICK_ACK_BYTES))
+        }.use { helper ->
+            val config = EngineConfig(freePort(), "31".repeat(16),
+                HelperSettings("127.0.0.1", helper.port, TlsFixture.pin, "test-".repeat(8)))
+            ProxyEngine(config, listenerSocket = { listener }, listener = events::add).use { engine ->
+                engine.start()
+                Socket("127.0.0.1", config.port).use { client ->
+                    client.getOutputStream().write(clientInit(hex(config.secretHex), TransportProtocol.INTERMEDIATE, -2))
+                    assertTrue(writes.await(3, TimeUnit.SECONDS))
+                    await { engine.snapshot().activeConnections == 0 }
+                    assertEquals(0L, engine.snapshot().bytesDown)
+                    assertTrue(events.none { it.code == EventCode.UPSTREAM_UNAVAILABLE || it.code == EventCode.TIMEOUT })
+                }
+            }
+            helper.assertSuccess()
+        }
+    }
+
+    private fun verifyClientCancellation(media: Boolean) {
+        val handshake = ClientHandshake(2, media, TransportProtocol.INTERMEDIATE, ByteArray(48))
         val sent = java.util.concurrent.CopyOnWriteArrayList<Int>()
         DirectRoutePlanner({ _, child ->
             object : BinaryTransport {
@@ -143,7 +193,7 @@ class SetupCancellationTest {
                     Socket("127.0.0.1", config.port).use { client ->
                         if (reset) client.setSoLinger(true, 0)
                         val secret = hex(config.secretHex)
-                        val init = clientInit(secret, handshake.protocol, handshake.dc)
+                        val init = clientInit(secret, handshake.protocol, if (media) -handshake.dc else handshake.dc)
                         val key = java.security.MessageDigest.getInstance("SHA-256").digest(init.copyOfRange(8, 40) + secret)
                         val cipher = StreamCipher(key, init.copyOfRange(40, 56)).also { it.skipInit() }
                         client.getOutputStream().write(init + cipher.update(byteArrayOf(4, 0, 0, 0, 1, 2, 3, 4)))

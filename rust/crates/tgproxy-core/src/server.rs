@@ -594,15 +594,41 @@ async fn accept_masked(
     Ok(Some((client, init)))
 }
 
+/// A seek can abandon a media socket before setup finishes. Drop the pending
+/// dial as soon as the client closes. Preserve a bounded prefix for the one
+/// transport that wins, including desktop's final TCP fallback.
+async fn setup_while_connected<T>(
+    client: &mut (impl AsyncRead + Unpin),
+    buffered: &mut Vec<Vec<u8>>,
+    opening: impl Future<Output = T>,
+) -> io::Result<Option<T>> {
+    if buffered.len() >= 2 {
+        return Ok(Some(opening.await));
+    }
+    tokio::pin!(opening);
+    let mut scratch = vec![0; COPY_BUFFER_SIZE];
+    loop {
+        tokio::select! {
+            biased;
+            read = client.read(&mut scratch), if buffered.len() < 2 => {
+                let read = read?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                buffered.push(scratch[..read].to_vec());
+            }
+            selected = &mut opening => return Ok(Some(selected)),
+        }
+    }
+}
+
 async fn relay_client(
-    client: impl AsyncRead + AsyncWrite + Unpin + Send,
+    mut client: impl AsyncRead + AsyncWrite + Unpin + Send,
     init: [u8; INIT_LEN],
     config: &ProxyConfig,
     dialer: &Dialer,
     stats: &ProxyStats,
 ) -> io::Result<()> {
-    #[cfg(any(feature = "helper", feature = "websocket"))]
-    let mut client = client;
     let Ok(handshake) = obfuscated::inspect(&init, &config.secret, config.force_test_dc) else {
         stats.invalid_handshakes.fetch_add(1, Relaxed);
         return Ok(());
@@ -623,31 +649,22 @@ async fn relay_client(
         let packets = Packets::new(handshake.transport, Arc::clone(&config.packet_budget));
         return helper::relay(&mut client, &mut socket, ciphers, packets, stats).await;
     }
+    let mut buffered = Vec::new();
     #[cfg(feature = "websocket")]
     if let Some(websocket) = &config.websocket {
         let mode = config.routes.websocket_mode(handshake.data_center);
         let groups = config
             .routes
             .websocket_groups(handshake.data_center, websocket.rotation());
-        let mut buffered = Vec::new();
         for destinations in groups {
             let opening = websocket.open(mode, &destinations, &relay);
-            let selected = if mode.streaming() {
-                tokio::pin!(opening);
-                let mut scratch = vec![0; COPY_BUFFER_SIZE];
-                loop {
-                    tokio::select! {
-                        biased;
-                        read = client.read(&mut scratch), if buffered.len() < 2 => {
-                            let read = read?;
-                            if read == 0 {
-                                return Ok(());
-                            }
-                            buffered.push(scratch[..read].to_vec());
-                        }
-                        selected = &mut opening => break selected,
-                    }
-                }
+            let selected = if mode.streaming() || handshake.data_center.media {
+                let Some(result) =
+                    setup_while_connected(&mut client, &mut buffered, opening).await?
+                else {
+                    return Ok(());
+                };
+                result
             } else {
                 opening.await
             };
@@ -674,7 +691,16 @@ async fn relay_client(
         upstream.write_all(&relay).await?;
         Ok(upstream)
     };
-    let Some(mut upstream) = dialer.connect(address, UPSTREAM_SETUP_TIMEOUT, open).await else {
+    let opening = dialer.connect(address, UPSTREAM_SETUP_TIMEOUT, open);
+    let selected = if handshake.data_center.media {
+        let Some(result) = setup_while_connected(&mut client, &mut buffered, opening).await? else {
+            return Ok(());
+        };
+        result
+    } else {
+        opening.await
+    };
+    let Some(mut upstream) = selected else {
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     };
@@ -685,8 +711,8 @@ async fn relay_client(
     let [client_read, relay_write, relay_read, client_write] =
         handshake.ciphers(&config.secret, &relay);
     tokio::select! {
-        result = forward(client_reader, relay_writer, client_read, relay_write, &stats.bytes_up) => result,
-        result = forward(relay_reader, client_writer, relay_read, client_write, &stats.bytes_down) => result,
+        result = forward(client_reader, relay_writer, client_read, relay_write, &stats.bytes_up, buffered) => result,
+        result = forward(relay_reader, client_writer, relay_read, client_write, &stats.bytes_down, Vec::new()) => result,
     }
 }
 
@@ -696,7 +722,14 @@ async fn forward(
     mut decode: Cipher,
     mut encode: Cipher,
     counter: &AtomicU64,
+    buffered: Vec<Vec<u8>>,
 ) -> io::Result<()> {
+    for mut bytes in buffered {
+        decode.apply_keystream(&mut bytes);
+        encode.apply_keystream(&mut bytes);
+        write_relay_chunk(&mut destination, &bytes).await?;
+        counter.fetch_add(bytes.len() as u64, Relaxed);
+    }
     let mut buffer = vec![0; COPY_BUFFER_SIZE];
     loop {
         let received = source.read(&mut buffer).await?;

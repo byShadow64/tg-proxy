@@ -8,7 +8,7 @@ class NetworkWakePolicyTest {
         var now = 100L
         val policy = NetworkWakePolicy { now }
         fun interval() = policy.sampleIntervalMs(visible = false)
-        assertEquals(5_000L, interval())
+        assertEquals(60_000L, interval())
         assertEquals(1_000L, policy.sampleIntervalMs(visible = true))
         policy.connectionOpened(1)
         assertEquals(1_000L, interval())
@@ -24,9 +24,26 @@ class NetworkWakePolicyTest {
         policy.connectionOpened(2)
         assertEquals(1_000L, interval())
         assertFalse(policy.update(0, 0, 8))
-        assertEquals(5_000L, interval())
+        assertEquals(60_000L, interval())
         policy.reset()
-        assertEquals(5_000L, interval())
+        assertEquals(60_000L, interval())
+    }
+
+    @Test fun eightHoursWithoutClientsUseOnlyHealthChecksAndNewTrafficIsImmediate() {
+        var now = 0L
+        val policy = NetworkWakePolicy { now }
+        var checks = 0
+        while (now < 8 * 60 * 60 * 1_000L) {
+            assertFalse(policy.update(0, 0, 0))
+            now += policy.sampleIntervalMs(false)
+            checks++
+        }
+        assertEquals(480, checks)
+        policy.connectionOpened(1)
+        assertTrue(policy.update(1, 0, 0))
+        assertEquals(1_000L, policy.sampleIntervalMs(false))
+        assertFalse(policy.update(0, 0, 0))
+        assertEquals(1_000L, policy.sampleIntervalMs(true))
     }
 
     @Test fun quietListenerAndExpiredQuietSocketNeverHoldCpuIndefinitely() {

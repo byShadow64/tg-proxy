@@ -39,6 +39,18 @@ def report(results=(), status="complete", recommendation="open_routes"):
 
 
 class DiagnosticsOutcomeTest(unittest.TestCase):
+    def test_actionable_hints_and_safe_error_codes_are_localized(self):
+        self.addCleanup(set_language, get_config_language())
+        hints = ("start_proxy", "open_routes", "open_telegram", "retry", "local_failed", "local_pending",
+                 "network", "dns", "busy", "helper_access", "helper_tls", "helper_missing", "registry",
+                 "helper_expired", "tls", "alternative", "check_media")
+        for language in ("ru", "en"):
+            set_language(language)
+            for group, values in (("advice", hints), ("error", diagnostics.ERROR_CODES - {""})):
+                for code in values:
+                    key = f"connection_diagnostics.{group}.{code}"
+                    self.assertNotEqual(t(key), key, (language, key))
+
     def test_counts_keep_unconfirmed_protocols_separate_from_skips_and_failures(self):
         rows = (result(), result("cf"), result("direct", "error", "tls"),
                 result("h2", "skipped", "h2_unconfirmed"),
@@ -52,6 +64,8 @@ class DiagnosticsOutcomeTest(unittest.TestCase):
 
     def test_local_success_alone_does_not_confirm_a_transport_or_hide_failures(self):
         self.assertEqual(_outcome_key((result(),), "complete"), "partial")
+        self.assertEqual(_outcome_key((result("local", "incomplete", "deadline"), result("cf")), "partial"),
+                         "local_pending")
         self.assertEqual(_outcome_key((result(), result("direct", "error", "tls")), "complete"),
                          "issues")
         self.assertEqual(_outcome_key((result("local", "error", "refused"), result("cf")), "complete"),
@@ -224,6 +238,7 @@ if _NATIVE_MODE:
             self.until(lambda: not card.checking)
             self.assertEqual(card.report.status, "cancelled")
             self.assertEqual(card.check_button.cget("state"), "normal")
+            self.assertFalse(card.action_button.winfo_ismapped())
             worker.side_effect = None
             worker.return_value = report((local, result("direct", dc=2)))
             card.start()
@@ -407,6 +422,9 @@ if _NATIVE_MODE:
                     self.pump(40)
                     for widget in (card.title, card.hint, card.summary, card.result_text, card.advice):
                         self.assertLessEqual(widget.winfo_x() + widget.winfo_width(), card.frame.winfo_width() + 1)
+                    self.assertEqual(card.advice.cget("text"), t("connection_diagnostics.advice.helper_tls"))
+                    self.assertLess(card.advice.winfo_y(), card.result_text.winfo_y())
+                    self.assertLess(card.actions.winfo_y(), card.result_text.winfo_y())
                     self.assertLessEqual(view.endpoint.master.winfo_rootx() + view.endpoint.master.winfo_width(),
                                          view.overview._parent_canvas.winfo_rootx() +
                                          view.overview._parent_canvas.winfo_width() + 1)
@@ -605,6 +623,15 @@ if _NATIVE_MODE:
             card.start()
             self.until(lambda: not card.checking)
             self.assertIsNotNone(card.report)
+            card.get_snapshot = mock.Mock(side_effect=RuntimeError("private-token-and-address"))
+            card.start()
+            self.assertEqual(card.summary.cget("text"), t("connection_diagnostics.failed"))
+            self.assertEqual(card.results, [])
+            self.assertIsNone(card.report)
+            self.assertFalse(card.advice.winfo_ismapped())
+            self.assertFalse(card.result_text.winfo_ismapped())
+            self.assertEqual(card.copy_button.cget("state"), "disabled")
+            self.assertEqual(worker.call_count, 2)
 
         def scrolling_card(self):
             view, _, _ = self.view()

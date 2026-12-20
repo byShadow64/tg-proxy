@@ -55,6 +55,7 @@ class HelperConnection:
         self.host = host
         self.port = port
         self._closed = False
+        self.interrupted = False
         self._send_lock = asyncio.Lock()
         self.last_pong = time.monotonic()
         enable_tcp_keepalive(writer)
@@ -166,8 +167,12 @@ class HelperConnection:
         # Keep I/O in the owner's task. On Python 3.11 wait_for can lose
         # cancellation when its inner read completes in the same loop turn.
         first = await self.reader.readexactly(1) if allow_idle else b""
-        async with asyncio.timeout(timeout):
-            header = first + await self.reader.readexactly(4 - len(first))
+        try:
+            async with asyncio.timeout(timeout):
+                header = first + await self.reader.readexactly(4 - len(first))
+        except asyncio.IncompleteReadError:
+            self.interrupted = True
+            raise
         size = _HEADER.unpack(header)[0]
         if size > MAX_FRAME_SIZE:
             raise ValueError("Helper frame exceeds 16 MiB")
@@ -177,6 +182,7 @@ class HelperConnection:
                 async with asyncio.timeout(timeout):
                     chunk = await self.reader.read(min(size - len(body), 64 * 1024))
                 if not chunk:
+                    self.interrupted = True
                     raise asyncio.IncompleteReadError(bytes(body), size)
                 if len(chunk) == size:
                     return chunk
@@ -223,6 +229,7 @@ class HelperConnection:
             self._closed = True
             return None
         except (ConnectionError, OSError, asyncio.TimeoutError):
+            self.interrupted = True
             self._closed = True
             return None
 

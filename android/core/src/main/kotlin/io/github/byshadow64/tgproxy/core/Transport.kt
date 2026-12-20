@@ -17,7 +17,7 @@ internal const val CONNECT_TIMEOUT_MS = 10_000
 internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
-internal const val IDLE_WATCHDOG_MS = 1_000L
+internal const val IDLE_WATCHDOG_MS = 5_000L
 private const val TLS_CHUNK_BYTES = 16 * 1024
 internal const val QUICK_ACK_BYTES = 4
 
@@ -30,7 +30,11 @@ internal interface BinaryTransport : Closeable {
     fun receive(): ByteArray?
     // Called on the receive thread immediately after a non-empty read.
     fun substantiveReply(chunk: ByteArray): Boolean = chunk.size > QUICK_ACK_BYTES
+    // EOF between complete frames can be a normal end of stream.
+    val incompleteFrame: Boolean get() = false
     val proactivePing: Boolean get() = false
+    // Unknown ping schedules must retain the fast watchdog.
+    fun keepAliveDelayNanos(nowNanos: Long): Long = if (proactivePing) 0L else Long.MAX_VALUE
     fun claimKeepAlive(nowNanos: Long): Boolean = false
     fun keepAlive() {}
 }
@@ -95,7 +99,8 @@ internal class SessionIo(
     }
 
     fun expectFirstReply() {
-        if (!closed) deadlines.putIfAbsent("first-reply", Deadline(nanoTime() + TimeUnit.SECONDS.toNanos(20), null))
+        if (!closed && deadlines.putIfAbsent("first-reply", Deadline(nanoTime() + TimeUnit.SECONDS.toNanos(20), null)) == null)
+            onShortDeadline?.invoke()
     }
     fun receivedFirstReply() { deadlines.remove("first-reply") }
 
