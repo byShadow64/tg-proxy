@@ -3,10 +3,28 @@ from __future__ import annotations
 
 from collections import deque
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw
 
 
-_CHART_HEIGHT = 52
+_CHART_HEIGHT = 62
+
+
+def _trace(points):
+    """Monotone cubic interpolation, preserving each recorded peak and dip."""
+    slopes = [(b[1] - a[1]) / (b[0] - a[0]) for a, b in zip(points, points[1:])]
+    tangents = [slopes[0]]
+    for left, right in zip(slopes, slopes[1:]):
+        tangents.append(2 * left * right / (left + right) if left * right > 0 else 0)
+    tangents.append(slopes[-1])
+    curve = [points[0]]
+    for index, ((x1, y1), (x2, y2)) in enumerate(zip(points, points[1:])):
+        dx = x2 - x1
+        for t in (.25, .5, .75, 1.0):
+            u = 1 - t
+            y = y1 + (y2 - y1) * (3 - 2 * t) * t * t
+            y += dx * t * u * (u * tangents[index] - t * tangents[index + 1])
+            curve.append((x1 + dx * t, y))
+    return curve
 
 
 class TrafficHistory:
@@ -54,7 +72,7 @@ class TrafficChart:
         return token[mode] if isinstance(token, (tuple, list)) else token
 
     def refresh(self):
-        if self._width < 1:
+        if self._width < 12:
             return
         width, height, scale = self._width, _CHART_HEIGHT, 2
         points = tuple((moment[0], moment[self.series]) for moment in self.history.points)
@@ -62,7 +80,7 @@ class TrafficChart:
         render_key = (width, self.history.duration, points if peak else ())
         if render_key == self._render_key:
             return
-        ceiling = max(1.0, 1.2 * peak)
+        ceiling = max(1.0, 1.1 * peak)
 
         def render(mode):
             def color(token):
@@ -70,14 +88,16 @@ class TrafficChart:
             background = color(self.background)
             image = Image.new("RGB", (width * scale, height * scale), background)
             draw = ImageDraw.Draw(image)
-            left, right = 0, image.width - 1
-            top, bottom = 3 * scale, (height - 4) * scale
-            # Keep the measured trace prominent even at small window sizes.
+            left, right = 0, image.width - 5 * scale
+            top, bottom = 4 * scale, (height - 6) * scale
             guide = color(self.theme.glass_edge)
             middle = (top + bottom) // 2
             for x in range(left, right, 7 * scale):
-                draw.line((x, middle, x + 3 * scale, middle), fill=guide, width=scale)
+                draw.line((x, middle, x + 2 * scale, middle), fill=guide, width=scale)
             draw.line((left, bottom, right, bottom), fill=guide, width=scale)
+            for step in (1, 2, 3):
+                x = right * step // 4
+                draw.line((x, bottom, x, bottom + 3 * scale), fill=guide, width=scale)
             if len(points) < 2 or not peak:
                 return image
             end = points[-1][0]
@@ -86,25 +106,19 @@ class TrafficChart:
                  bottom - (sample / ceiling) * (bottom - top))
                 for stamp, sample in points
             ]
-            curve = [coordinates[0]]
-            # Interpolate between measured samples without introducing false peaks.
-            for (x1, y1), (x2, y2) in zip(coordinates, coordinates[1:]):
-                for fraction in (0.25, 0.5, 0.75, 1.0):
-                    ease = fraction * fraction * (3 - 2 * fraction)
-                    curve.append((x1 + (x2 - x1) * fraction, y1 + (y2 - y1) * ease))
+            curve = _trace(coordinates)
             line_color = color(self.accent)
             # The fill and the high-contrast trace use separate shades of the same hue.
             area_color = color(self.theme.upload_fill if self.series == 1 else self.theme.download_fill)
             area = Image.new("L", image.size)
             ImageDraw.Draw(area).polygon([(curve[0][0], bottom), *curve, (curve[-1][0], bottom)], fill=255)
             fade = Image.linear_gradient("L").transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize(image.size)
-            fade = fade.point(lambda value: round(10 + value * 0.54) if mode else round(4 + value * 0.45))
+            fade = fade.point(lambda value: round(4 + value * (.44 if mode else .38)))
             image.paste(area_color, (0, 0, image.width, image.height), ImageChops.multiply(area, fade))
-            glow = Image.new("L", image.size)
-            ImageDraw.Draw(glow).line(curve, fill=104 if mode else 60, width=4 * scale, joint="curve")
-            image.paste(line_color, (0, 0, image.width, image.height),
-                        glow.filter(ImageFilter.GaussianBlur(radius=2 * scale)))
             draw.line(curve, fill=line_color, width=2 * scale, joint="curve")
+            x, y = curve[-1]
+            r = 4 * scale
+            draw.ellipse((x - r, y - r, x + r, y + r), fill=line_color, outline=background, width=scale)
             return image
 
         self._image = self.ctk.CTkImage(light_image=render(0), dark_image=render(1), size=(width, height))

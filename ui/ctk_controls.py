@@ -81,7 +81,7 @@ def create_label(ctk, parent, theme, text, *, size=12, bold=False, secondary=Tru
 
 def create_labeled_entry(ctk, parent, theme, label_text, value, *, tip="", width=0, pack_fill=False):
     col = ctk.CTkFrame(parent, fg_color="transparent")
-    lbl = create_label(ctk, col, theme, label_text)
+    lbl = create_label(ctk, col, theme, label_text, size=13)
     lbl.pack(anchor="w", pady=(0, 6))
     var = ctk.StringVar(master=parent, value=str(value))
     ent = create_entry(ctk, col, theme, var=var, width=width)
@@ -106,8 +106,8 @@ def create_config_section(
     card.pack(fill="x", pady=(0, bottom_spacer))
     inner = ctk.CTkFrame(card, fg_color="transparent")
     inner.pack(fill="x", padx=18, pady=14)
-    create_label(ctk, inner, theme, title, size=15, secondary=False, bold=True).pack(
-        anchor="w", pady=(0, 10))
+    create_label(ctk, inner, theme, title, size=17, secondary=False, bold=True).pack(
+        anchor="w", pady=(0, 12))
     return inner
 
 

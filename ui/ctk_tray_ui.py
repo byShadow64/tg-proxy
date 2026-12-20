@@ -40,14 +40,12 @@ def install_tray_config_buttons(
     on_cancel: Callable[[], None],
     busy_var: Any = None,
 ) -> Tuple[Any, Any]:
-    panel = glass_panel(ctk, frame, theme, radius=18)
-    panel.pack(fill="x", pady=(10, 0))
-    btn_frame = ctk.CTkFrame(panel, fg_color="transparent")
-    btn_frame.pack(fill="x", padx=12, pady=10)
+    btn_frame = ctk.CTkFrame(frame, fg_color="transparent")
+    btn_frame.pack(fill="x", padx=2, pady=(14, 0))
     hint_frame = ctk.CTkFrame(btn_frame, fg_color="transparent")
     hint_frame.pack(side="left", fill="x", expand=True, padx=(0, 12))
     hint = create_label(
-        ctk, hint_frame, theme, t("settings.save_hint"), size=11,
+        ctk, hint_frame, theme, t("settings.save_hint"), size=13,
         wraplength=220, justify="left",
     )
     hint.pack(fill="x")

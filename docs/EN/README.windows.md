@@ -21,8 +21,9 @@ and English, light/dark themes, startup and tray operation are supported. Settin
 open in front of the dashboard. Closing the panel keeps the tray process running;
 use the application Exit action to stop it completely.
 
-The **Network speed** card shows upload and download through TG Proxy. Each
-direction has a current rate, a session total and a graph of recent traffic.
+The top of the dashboard shows when Telegram last responded and which route
+it used. **Transfer speed** shows download and upload rates through TG Proxy,
+session totals and a graph of the last 60 seconds for each direction.
 
 In **Settings → Connection → App restriction**, you can choose the installed
 Telegram executable. This restriction requires a loopback IPv4 address, such as

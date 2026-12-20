@@ -60,6 +60,31 @@ def test_menu_actions_still_work_before_starting_the_listener(tray, monkeypatch)
         copy.assert_called_once_with("tg://proxy?server=127.0.0.1&port=1443&secret=dd" + "a" * 32)
 
 
+def test_menu_keeps_connection_actions_first_and_separates_restart_from_quit(tray, monkeypatch):
+    module, _, _ = tray
+    menu = mock.Mock()
+    menu.MenuItem.side_effect = lambda name, callback, **kw: (name, callback, kw)
+    monkeypatch.setattr(module, "pystray", menu)
+    linux = module.__name__ == "linux"
+    if linux:
+        monkeypatch.setattr(module, "get_status", lambda: {"has_update": True, "latest": "99.0.0"})
+    module._build_menu()
+    sep = menu.Menu.SEPARATOR
+    commands = [
+        (module.t("dashboard.open_telegram"), module._on_open_in_telegram, {"default": True}),
+        (module.t("tray.copy_link"), module._on_copy_link, {}),
+        sep,
+        (module.t("tray.settings"), module._on_edit_config, {}),
+        (module.t("tray.log_file"), module._on_open_logs, {}),
+        sep,
+        (module.t("tray.restart"), module._on_restart, {}),
+    ]
+    if linux:
+        commands.append((module.t("tray.update", current=module.__version__, new="99.0.0"),
+                         module._trigger_update_flow, {}))
+    menu.Menu.assert_called_once_with(*commands, sep, (module.t("tray.quit_app"), module._on_exit, {}))
+
+
 @pytest.mark.parametrize("clipboard_available", [True, False])
 def test_native_open_failure_falls_back_without_exposing_link(tray, clipboard_available):
     module, opener, _ = tray

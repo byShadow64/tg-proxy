@@ -110,7 +110,7 @@ def _ambient_light():
             d = x - axis
             reflection = exp(-((d / .019) ** 2)) * (1 - y)
             glow = exp(-((d / .068) ** 2) - ((y - .34) / .48) ** 2)
-            data.append(round(29 * reflection + 41 * glow))
+            data.append(round(12 * reflection + 24 * glow))
     return Image.frombytes("L", (128, 48), bytes(data))
 
 
@@ -118,21 +118,18 @@ def lens(size, radius, scale, dark, raised, primary=False, ambient=False, design
     """A transparent overlay. The flat center preserves native text contrast."""
     design = normalize_design(design)
     radius = max(1, min(round(radius * scale), min(size) // 2))
-    depth = 12 if raised else 20 if design == "emerald" else 15
+    depth = 6 if raised else 9
     rim = _rim(size, radius, min(radius, depth * scale), scale)
     lighting = Image.new("L", (8, 3))
     lighting.putdata((
-        84, 105, 57, 34, 20, 33, 54, 72,
-        34, 24, 21, 14, 14, 24, 31, 36,
-        46, 34, 26, 32, 48, 69, 84, 105,
+        66, 50, 29, 21, 15, 13, 16, 20,
+        17, 12, 10,  6,  6,  8, 10, 12,
+         9,  8,  6,  8, 12, 17, 21, 26,
     ))
-    if design != "emerald":
-        # A narrower, brighter rim leaves room for opaque native labels.
-        lighting = lighting.point(lambda x: x * 1.45)
     if raised:
-        lighting = lighting.point(lambda x: 24 + x * .93)
+        lighting = lighting.point(lambda x: 6 + x * .8)
     if primary:
-        lighting = lighting.point(lambda x: 60 + x * 1.35)
+        lighting = lighting.point(lambda x: 20 + x * 1.4)
     strength = ImageChops.multiply(rim, lighting.resize(size))
     optics = _LIGHTS[design][dark]
     surface = _corner_lights(optics, raised, primary).resize(size)

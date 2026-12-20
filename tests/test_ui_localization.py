@@ -221,10 +221,13 @@ class NativeDashboardTest(NativeUiTest):
             self.assertEqual(view.log_viewer.copy_button.cget("text"), t("logs.copy_all"))
             # A full IPv6 listener address must wrap instead of widening the
             # overview beyond its viewport at the smallest supported size.
-            view.config["host"] = "2001:db8:85a3:8d3:1319:8a2e:370:7348"
+            view.config.update(host="2001:0db8:85a3:08d3:1319:8a2e:0370:7348", port=65535)
             refresh()
             self.show(root, "860x640")
             self.assertInside(view.endpoint, root)
+            for widget in (view.endpoint, view.endpoint_port, view.copy_button):
+                self.assertInside(widget, view.endpoint.master)
+                self.assertGreaterEqual(widget.winfo_width(), widget.winfo_reqwidth() - 1)
             self.assertInside(view.telegram_button, root)
             self.assertLessEqual(view.overview.winfo_width(),
                                  view.overview._parent_canvas.winfo_width() + 2)
@@ -278,6 +281,9 @@ class NativeLogViewerTest(NativeUiTest):
         self.assertGreater(view.search_entry.winfo_width(), 140)
 
         view.set_filter(level="ERROR", query="VALUEERROR")
+        self.assertEqual(view._keyboard(SimpleNamespace(keysym="f", keycode=70)), "break")
+        self.assertEqual(view.search_entry.index("sel.first"), 0)
+        self.assertEqual(view.search_entry.index("sel.last"), len("VALUEERROR"))
         visible = view.text.get("1.0", "end-1c")
         self.assertIn("Соединение потеряно", visible)
         self.assertIn("Retry later", visible)
@@ -514,6 +520,12 @@ class NativeSettingsAndOnboardingTest(NativeUiTest):
                 navigation.set(label)
                 navigation.cget("command")(label)
                 self.pump()
+                hints = [widget for widget in descendants(root)
+                         if isinstance(widget, self.ctk.CTkLabel)
+                         and widget.cget("text") == t(f"settings.{key}_hint")]
+                self.assertEqual(len(hints), 1)
+                self.assertInside(hints[0], root)
+                self.assertLess(hints[0].winfo_rooty(), navigation.winfo_rooty())
                 pages = [widget for widget in descendants(root)
                          if isinstance(widget, self.ctk.CTkScrollableFrame)
                          and widget._parent_frame.winfo_ismapped()]

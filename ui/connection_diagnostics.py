@@ -7,7 +7,7 @@ import threading
 from tkinter import TclError
 
 from ui.glass import glass
-from ui.ctk_theme import glass_panel
+from ui.ctk_theme import cancel_ctk_timers_on_destroy, enable_ctk_button_keyboard, glass_panel
 from ui.i18n import get_language, t
 from ui.icons import icon_image
 from utils import connection_diagnostics as diagnostics
@@ -82,39 +82,46 @@ class ConnectionDiagnostics:
         self._appearance = ctk.get_appearance_mode().lower()
         self.frame = glass_panel(ctk, parent, theme, radius=20)
         self.frame.grid_columnconfigure(0, weight=1)
-        self.title = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", compound="left",
-                                  image=icon_image("shield", theme, 18, color="accent"),
-                                  font=(theme.ui_font_family, 16, "bold"))
-        self.title.grid(row=0, column=0, sticky="ew", padx=18, pady=(12, 0))
-        self.hint = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                               font=(theme.ui_font_family, 12), text_color=theme.text_secondary)
-        self.hint.grid(row=1, column=0, sticky="ew", padx=20, pady=(5, 12))
-        controls = ctk.CTkFrame(self.frame, fg_color="transparent")
-        controls.grid(row=2, column=0, sticky="w", padx=20)
+        header = ctk.CTkFrame(self.frame, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 6))
+        header.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(header, text="", width=22, height=22,
+                     image=icon_image("shield", theme, 20, color="accent")).grid(row=0, column=0, padx=(0, 7))
+        self.title = ctk.CTkLabel(header, text="", width=1, anchor="w", text_color=theme.text_primary,
+                                  font=(theme.ui_font_family, 17, "bold"))
+        self.title.grid(row=0, column=1, sticky="ew")
+        self.hint = ctk.CTkLabel(self.frame, text="", width=1, height=20, anchor="w", justify="left",
+                                 wraplength=520, font=(theme.ui_font_family, 13), text_color=theme.text_secondary)
+        self.hint.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 16))
+        controls = ctk.CTkFrame(header, fg_color="transparent")
+        controls.grid(row=0, column=2, sticky="e")
         self.check_button = glass(ctk.CTkButton)(
-            controls, text="", height=36, width=180, corner_radius=9,
-            font=(theme.ui_font_family, 12, "bold"), fg_color=theme.accent_soft,
+            controls, text="", height=36, width=146, corner_radius=10,
+            font=(theme.ui_font_family, 13, "bold"), fg_color=theme.accent_soft,
             hover_color=theme.selected_hover, text_color=theme.accent,
-            image=icon_image("connection", theme, 16, color="accent"), command=self.start,
+            image=icon_image("connection", theme, 16, color="accent"), command=self._check_and_reveal,
         )
         self.check_button.grid(row=0, column=0, sticky="w")
         self.cancel_button = glass(ctk.CTkButton)(
-            controls, text="", height=34, width=100, corner_radius=9,
-            font=(theme.ui_font_family, 11), fg_color="transparent",
-            hover_color=theme.surface_alt, text_color=theme.text_secondary, command=self.cancel,
+            controls, text="", height=36, width=96, corner_radius=10,
+            font=(theme.ui_font_family, 13), fg_color=theme.surface_alt,
+            hover_color=theme.field_hover, text_color=theme.text_primary, command=self.cancel,
         )
         self.cancel_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        self.summary = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                                  font=(theme.ui_font_family, 12), text_color=theme.text_secondary)
-        self.summary.grid(row=3, column=0, sticky="ew", padx=20, pady=(8, 4))
-        self.progress = ctk.CTkProgressBar(self.frame, height=4, corner_radius=2)
+        self.summary = ctk.CTkLabel(self.frame, text="", width=1, height=20, anchor="w", justify="left", wraplength=520,
+                                    font=(theme.ui_font_family, 13, "bold"), text_color=theme.text_secondary)
+        self.summary.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 12))
+        self.progress = ctk.CTkProgressBar(self.frame, height=4, corner_radius=2,
+                                           fg_color=theme.surface_alt, progress_color=theme.accent)
         self.progress.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 10))
         self.progress.set(0)
         self.result_text = ctk.CTkTextbox(
-            self.frame, height=210, corner_radius=9, fg_color=theme.code_bg,
-            font=(theme.ui_font_family, 11), wrap="word", state="disabled",
+            self.frame, height=210, corner_radius=10, fg_color=theme.code_bg,
+            font=(theme.ui_font_family, 13), wrap="word", state="disabled", spacing1=3, spacing3=3,
+            text_color=theme.text_primary, border_spacing=10,
             border_width=1, border_color=theme.glass_edge, activate_scrollbars=True,
         )
+        cancel_ctk_timers_on_destroy(self.result_text)
         self.result_text.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 10))
         self._wheel_tag = f"DiagnosticsWheel:{self.result_text}"
         self._wheel_sequences = ("<MouseWheel>", "<Shift-MouseWheel>", "<Button-4>", "<Button-5>")
@@ -134,26 +141,29 @@ class ConnectionDiagnostics:
             self._wheel_widgets.append(widget)
             pending.extend(widget.winfo_children())
         self.coverage = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                                   font=(theme.ui_font_family, 10), text_color=theme.text_muted)
+                                     font=(theme.ui_font_family, 12), text_color=theme.text_muted)
         self.coverage.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 8))
         self.advice = ctk.CTkLabel(self.frame, text="", width=1, anchor="w", justify="left", wraplength=520,
-                                 font=(theme.ui_font_family, 11), text_color=theme.text_secondary)
+                                   font=(theme.ui_font_family, 13), text_color=theme.text_secondary)
         self.advice.grid(row=7, column=0, sticky="ew", padx=20, pady=(0, 8))
-        actions = ctk.CTkFrame(self.frame, fg_color="transparent")
-        actions.grid(row=8, column=0, sticky="w", padx=20, pady=(0, 12))
+        actions = self.actions = ctk.CTkFrame(self.frame, fg_color="transparent")
+        actions.grid(row=8, column=0, sticky="ew", padx=20, pady=(0, 16))
+        actions.grid_columnconfigure(0, weight=1)
         self.action_button = glass(ctk.CTkButton)(
-            actions, text="", height=32, width=160, corner_radius=8,
-            font=(theme.ui_font_family, 11), fg_color="transparent",
-            hover_color=theme.surface_alt, text_color=theme.accent, command=self.act,
+            actions, text="", height=36, width=166, corner_radius=10,
+            font=(theme.ui_font_family, 13, "bold"), fg_color=theme.accent_soft,
+            hover_color=theme.selected_hover, text_color=theme.accent, command=self.act,
         )
         self.action_button.grid(row=0, column=0, sticky="w")
         self.copy_button = glass(ctk.CTkButton)(
-            actions, text="", height=32, width=175, corner_radius=8,
-            font=(theme.ui_font_family, 11), fg_color="transparent",
+            actions, text="", height=36, width=166, corner_radius=10,
+            font=(theme.ui_font_family, 13), fg_color="transparent",
             hover_color=theme.surface_alt, text_color=theme.text_secondary,
             image=icon_image("copy", theme, 14), command=self.copy_report,
         )
         self.copy_button.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        for button in (self.check_button, self.cancel_button, self.action_button, self.copy_button):
+            enable_ctk_button_keyboard(button, focus_color=theme.accent)
         self.frame.bind("<Configure>", self._fit, add="+")
         self._render()
 
@@ -164,13 +174,23 @@ class ConnectionDiagnostics:
     def _fit(self, event):
         canvas = self.parent._parent_canvas
         available = min(event.width, canvas.winfo_width())
-        width = max(220, min(680, int(available / self.frame._get_widget_scaling()) - 40))
+        width = max(220, int(available / self.frame._get_widget_scaling()) - 44)
         for widget in (self.hint, self.summary, self.coverage, self.advice):
-            widget.configure(wraplength=width)
+            if widget.cget("wraplength") != width:
+                widget.configure(wraplength=width)
 
     def _destroyed(self, event):
         if event.widget is self.owner:
             self.close()
+
+    def _check_and_reveal(self):
+        self.start()
+        # A check adds several rows below the fold. Reveal the result area
+        # once on user action, then leave both scroll positions to the reader.
+        self.frame.update_idletasks()
+        if not self.closed and self.frame.winfo_ismapped():
+            height = max(1, self.parent.winfo_height())
+            self.parent._parent_canvas.yview_moveto(self.frame.winfo_y() / height)
 
     def start(self):
         if self.closed or self.checking:
@@ -286,6 +306,10 @@ class ConnectionDiagnostics:
         self.cancel_button.configure(text=t("connection_diagnostics.cancel"),
                                      state="normal" if self.checking and not self._cancelling and not self.stale
                                      else "disabled")
+        if self.checking:
+            self.cancel_button.grid()
+        else:
+            self.cancel_button.grid_remove()
         if self.stale:
             key, color = "stale", theme.warning
         elif self._cancelling:
@@ -307,12 +331,13 @@ class ConnectionDiagnostics:
             summary += "\n" + t("connection_diagnostics.counts", **_result_counts(self.results))
         self.summary.configure(text=summary, text_color=color)
         self.progress.set(min(1, self.completed / self.total) if self.total else 0)
-        if self._identity is None:
-            self.progress.grid_remove()
-            self.result_text.grid_remove()
-        else:
-            self.progress.grid()
-            self.result_text.grid()
+        for widget, visible in ((self.summary, key != "idle"), (self.progress, self.checking),
+                                (self.result_text, bool(self.results) and not self.stale),
+                                (self.actions, self.report is not None and not self.stale and not self.checking)):
+            if visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
         self._render_results()
         coverage = self.report.coverage if self.report is not None and not self.stale else ()
         if coverage:

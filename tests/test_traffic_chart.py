@@ -5,7 +5,7 @@ from PIL import ImageColor
 
 from ui.ctk_theme import ctk_theme_for_platform
 from ui.design import DESIGNS, current_design, set_design
-from ui.traffic_chart import TrafficChart, TrafficHistory
+from ui.traffic_chart import TrafficChart, TrafficHistory, _trace
 from ui.glass import glass, lens
 
 
@@ -43,6 +43,18 @@ class SurfaceTest(unittest.TestCase):
 
 
 class TrafficHistoryTest(unittest.TestCase):
+    def test_smoothing_keeps_measured_points_and_cannot_overshoot_irregular_samples(self):
+        samples = [(1, 20), (2, 2), (9, 1), (10, 1), (10.01, 50), (41, 52), (43, 0)]
+        curve = _trace(samples)
+        self.assertEqual(len(curve), 4 * (len(samples) - 1) + 1)
+        for i, ((x0, y0), (x1, y1)) in enumerate(zip(samples, samples[1:])):
+            segment = curve[4 * i:4 * i + 5]
+            self.assertEqual(segment[0], (x0, y0))
+            self.assertEqual(segment[-1], (x1, y1))
+            for x, y in segment:
+                self.assertTrue(x0 <= x <= x1)
+                self.assertTrue(min(y0, y1) <= y <= max(y0, y1))
+
     def test_trace_and_fill_are_both_colored_by_the_active_design(self):
         history = TrafficHistory()
         for second in (0, 30, 60):
