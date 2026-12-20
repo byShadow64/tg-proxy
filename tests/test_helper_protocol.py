@@ -799,6 +799,11 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HelperBusy):
                 await HelperConnection.connect_v2("127.0.0.1", self.port, self.fingerprint,
                                                   "a" * 64, "kws2.web.telegram.org")
+            # The client may read BZ while the server is still draining its
+            # reply. Keep both observers installed until the handler finishes.
+            handlers = tuple(self.helper._tasks)
+            if handlers:
+                await asyncio.wait_for(asyncio.gather(*handlers), 5)
         connect.assert_not_called()
         self.assertEqual([record.getMessage() for record in logged.records], [
             "Helper rejected request category=relay_memory_limit suppressed=0",
