@@ -529,9 +529,13 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
     success = None
     rw = None
     try:
+        remaining = deadline - loop.time()
+        setup = asyncio.timeout_at(deadline)
         try:
+            if remaining <= 0:
+                return False
             log.info("[%s] TCP fallback to %s:%d", label, dst, port)
-            async with asyncio.timeout_at(deadline):
+            async with setup:
                 rr, rw = await asyncio.open_connection(dst, port)
                 if endpoint.retired:
                     return False
@@ -546,7 +550,13 @@ async def _tcp_fallback(reader, writer, dst, port, relay_init, label, ctx: Crypt
                     raise asyncio.TimeoutError()
             success = True
         except Exception as exc:
-            success = False
+            # A queued client may get a slot just before its deadline. Like
+            # the native dialer, ignore a timeout dominated by local waiting.
+            # A real socket failure, even an early OS timeout, still counts.
+            budget_expired = (isinstance(exc, asyncio.TimeoutError)
+                              and (setup.expired() or loop.time() >= deadline))
+            if not budget_expired or remaining >= TCP_SETUP_TIMEOUT / 2:
+                success = False
             log.warning("[%s] TCP fallback to %s:%d failed: %r", label, dst, port, exc)
             return False
         finally:

@@ -118,6 +118,38 @@ class TcpFallbackTest(unittest.IsolatedAsyncioTestCase):
             release.set()
             self.assertTrue(await first)
 
+    async def test_long_queue_only_exempts_the_shared_deadline_from_backoff(self):
+        loop = asyncio.get_running_loop()
+        for error in (None, ConnectionRefusedError(), asyncio.TimeoutError()):
+            with self.subTest(error=type(error).__name__):
+                endpoint = bridge._tcp_endpoints[self.key] = bridge._TcpEndpoint()
+                now = loop.time()
+                deadline = now + bridge.TCP_SETUP_TIMEOUT
+                self.assertTrue(await endpoint.acquire(deadline))
+
+                async def connect(*args):
+                    nonlocal now
+                    if error is not None:
+                        raise error
+                    now = deadline
+                    await asyncio.sleep(0)
+                    return Mock(), self.remote
+
+                with patch.object(loop, 'slow_callback_duration', bridge.TCP_SETUP_TIMEOUT * 2), \
+                        patch.object(loop, 'time', lambda: now), \
+                        patch.object(bridge.asyncio, 'open_connection', side_effect=connect) as dial:
+                    waiting = asyncio.create_task(self.fallback())
+                    await asyncio.sleep(0)
+                    dial.assert_not_awaited()
+                    now = deadline - .05
+                    endpoint.finish(0, True)
+                    self.assertFalse(await waiting)
+                dial.assert_awaited_once()
+                self.remote.write.assert_not_called()
+                self.assertEqual(endpoint.active, 0)
+                self.assertEqual(endpoint.failures, int(error is not None))
+                self.assertEqual(endpoint.retry_after > time.monotonic(), error is not None)
+
     async def test_verified_endpoint_has_four_slots_and_cancel_returns_a_slot(self):
         entries = asyncio.Queue()
         release = asyncio.Event()

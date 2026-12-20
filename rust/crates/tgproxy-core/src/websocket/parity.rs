@@ -217,10 +217,13 @@ async fn relay_does_not_time_out_a_peer_while_delivering_to_a_slow_client() {
         &stats,
     );
     tokio::pin!(transfer);
-    upstream
-        .send(Message::Binary(vec![9; 12].into()))
-        .await
-        .unwrap();
+    // Both fragments are already on the wire. The local client takes
+    // longer than a continuation timeout to consume the first one.
+    let mut frames = vec![0x02, 14];
+    frames.extend_from_slice(&[9; 14]);
+    frames.extend_from_slice(&[0x80, 1, 10]);
+    upstream.get_mut().write_all(&frames).await.unwrap();
+    upstream.get_mut().flush().await.unwrap();
     tokio::select! {
         result = &mut transfer => panic!("relay ended before delivery: {result:?}"),
         first = timeout(Duration::from_secs(3), client.read_u8()) => {
@@ -232,12 +235,20 @@ async fn relay_does_not_time_out_a_peer_while_delivering_to_a_slow_client() {
     // longer than an entire Ping/Pong cycle. The relay cannot read a Pong yet.
     tokio::time::pause();
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    for _ in 1..12 {
+    for _ in 1..14 {
         advance(WRITE_TIMEOUT / 3).await;
         assert!(transfer.as_mut().poll(&mut cx).is_pending());
         assert_eq!(client.read_u8().await.unwrap(), 9);
     }
-    assert_eq!(stats.snapshot().bytes_down, 12);
+    assert!(transfer.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        timeout(Duration::from_secs(1), client.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        10
+    );
+    assert_eq!(stats.snapshot().bytes_down, 15);
     // After delivery the idle watchdog must still detect a dead upstream.
     let error = timeout(
         KEEPALIVE_INTERVAL + KEEPALIVE_REPLY_TIMEOUT + Duration::from_secs(1),

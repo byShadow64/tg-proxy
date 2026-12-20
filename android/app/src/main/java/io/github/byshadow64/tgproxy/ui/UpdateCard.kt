@@ -75,17 +75,21 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 )
             }
             when (state.phase) {
-                UpdatePhase.AVAILABLE -> GlassButton(primary = true, onClick = actions.onDownloadUpdate, modifier = Modifier.fillMaxWidth().testTag("update_download")) {
+                UpdatePhase.AVAILABLE -> GlassButton(primary = true, enabled = !state.taskActive,
+                    onClick = actions.onDownloadUpdate, modifier = Modifier.fillMaxWidth().testTag("update_download")) {
                     Text(stringResource(R.string.update_download))
                 }
-                UpdatePhase.READY, UpdatePhase.CONFIRM -> GlassButton(primary = true, onClick = actions.onInstallUpdate, modifier = Modifier.fillMaxWidth().testTag("update_install")) {
+                UpdatePhase.READY, UpdatePhase.CONFIRM -> GlassButton(primary = true,
+                    enabled = !state.taskActive || state.phase == UpdatePhase.CONFIRM,
+                    onClick = actions.onInstallUpdate, modifier = Modifier.fillMaxWidth().testTag("update_install")) {
                     Text(stringResource(R.string.update_install))
                 }
                 UpdatePhase.CHECKING, UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING -> TextButton(onClick = actions.onCancelUpdate, modifier = Modifier.fillMaxWidth().testTag("update_cancel")) {
                     Text(stringResource(R.string.update_cancel))
                 }
                 UpdatePhase.INSTALLING -> Unit
-                else -> GlassButton(onClick = actions.onCheckUpdate, modifier = Modifier.fillMaxWidth().testTag("update_check")) {
+                else -> GlassButton(enabled = !state.taskActive, onClick = actions.onCheckUpdate,
+                    modifier = Modifier.fillMaxWidth().testTag("update_check")) {
                     Text(stringResource(R.string.update_check))
                 }
             }
@@ -123,7 +127,7 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                     Text(stringResource(R.string.update_stable_hint), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (!state.busy && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) TextButton(onClick = actions.onCheckUpdate,
+                if (!state.busy && state.phase in setOf(UpdatePhase.AVAILABLE, UpdatePhase.READY)) TextButton(enabled = !state.taskActive, onClick = actions.onCheckUpdate,
                     modifier = Modifier.fillMaxWidth().testTag("update_check_again")) { Text(stringResource(R.string.update_check)) }
             }
         }

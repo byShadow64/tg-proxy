@@ -37,6 +37,14 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         self.message_bytes - self.remaining as usize
     }
 
+    // Local backpressure while forwarding real payload is covered by the
+    // client's write deadline. Resume timing the peer after delivery.
+    pub(super) fn payload_progress(&mut self) {
+        if self.remaining == 0 && self.continuation_deadline.is_some() {
+            self.continuation_deadline = Some(Instant::now() + FRAME_PROGRESS_TIMEOUT);
+        }
+    }
+
     /// Only the first byte of a new message can wait indefinitely. Interleaved
     /// control frames and empty fragments cannot extend a pending continuation.
     pub(super) async fn next(&mut self, data: &mut [u8]) -> io::Result<Frame> {
@@ -82,9 +90,7 @@ impl<R: AsyncRead + Unpin> Frames<R> {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.remaining -= count as u32;
-        if self.remaining == 0 && self.continuation_deadline.is_some() {
-            self.continuation_deadline = Some(Instant::now() + FRAME_PROGRESS_TIMEOUT);
-        }
+        self.payload_progress();
         Ok(Frame::Data(count))
     }
 

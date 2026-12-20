@@ -666,26 +666,15 @@ async fn relay_client(
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let deadline = Instant::now() + UPSTREAM_SETUP_TIMEOUT;
-    let Ok(Some(attempt)) = timeout_at(deadline, dialer.begin(address)).await else {
-        stats.upstream_failures.fetch_add(1, Relaxed);
-        return Ok(());
-    };
-    if Instant::now() >= deadline {
-        stats.upstream_failures.fetch_add(1, Relaxed);
-        return Ok(());
-    }
-    let upstream = timeout_at(deadline, async {
+    let open = async {
         let mut upstream = TcpStream::connect(address).await?;
         // The small relay header often immediately precedes a request.
         // Don't wait for its TCP acknowledgement before sending that request.
         let _ = upstream.set_nodelay(true);
         upstream.write_all(&relay).await?;
-        Ok::<_, io::Error>(upstream)
-    })
-    .await;
-    attempt.record(matches!(&upstream, Ok(Ok(_))));
-    let Ok(Ok(mut upstream)) = upstream else {
+        Ok(upstream)
+    };
+    let Some(mut upstream) = dialer.connect(address, UPSTREAM_SETUP_TIMEOUT, open).await else {
         stats.upstream_failures.fetch_add(1, Relaxed);
         return Ok(());
     };

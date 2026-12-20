@@ -79,6 +79,20 @@ internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase:
     )
 }
 
+/** Limit the receiver lifetime without cancelling delivery during slow cold-start verification. */
+internal fun CoroutineScope.deliverInstallResult(
+    done: () -> Unit,
+    receiverBudgetMs: Long = 8_000,
+    deliver: suspend () -> Unit,
+): Job = launch {
+    val delivery = launch { deliver() }
+    try {
+        withTimeoutOrNull(receiverBudgetMs) { delivery.join() }
+    } finally {
+        done()
+    }
+}
+
 /** Separate from the proxy profile/lifecycle. Only authenticated public update metadata is persisted. */
 object UpdateManager {
     private const val NOTIFICATION_ID = 6107
@@ -494,17 +508,18 @@ object UpdateManager {
 
     fun installerResultWhenReady(intent: Intent, done: () -> Unit = {}) {
         if (!::context.isInitialized) { done(); return }
-        scope.launch {
+        scope.deliverInstallResult(done) {
             try {
-                withTimeout(8_000) { initializedReady.await(); installerResult(intent) }
-            } catch (_: CancellationException) {
-                // The receiver must finish within its budget; startup reconciliation can clear an orphan.
+                initializedReady.await()
+                installerResult(intent)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 val session = preferences.getInt("session", -1)
                 if (session >= 0 && intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -2) == session) {
                     runCatching { finishFailedInstallation(session) }
                 }
-            } finally { done() }
+            }
         }
     }
 
