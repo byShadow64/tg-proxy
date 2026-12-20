@@ -42,6 +42,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.ComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -75,6 +76,28 @@ import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+
+internal fun scrollAboveRail(compose: ComposeTestRule, containerTag: String, targetTag: String) {
+    val container = compose.onNodeWithTag(containerTag)
+    container.performScrollToNode(hasTestTag(targetTag))
+    compose.onNodeWithTag(targetTag).performScrollTo()
+    // The IME can resize the lazy list and replace its semantics nodes during scrolling.
+    compose.waitForIdle()
+    // Keep the entire target above the floating rail, including the bottom of a switch.
+    // Large panels can exceed the viewport, so only center those.
+    val bounds = compose.onNodeWithTag(targetTag).getUnclippedBoundsInRoot()
+    val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
+    val viewport = container.getUnclippedBoundsInRoot()
+    val edge = if (bounds.bottom - bounds.top <= safeBottom - viewport.top) bounds.bottom
+        else (bounds.top + bounds.bottom) / 2
+    val overlap = edge - safeBottom
+    if (overlap > 0.dp) {
+        container.performSemanticsAction(SemanticsActions.ScrollBy) { action ->
+            action(0f, with(compose.density) { overlap.toPx() })
+        }
+        compose.waitForIdle()
+    }
+}
 
 /** Fake state and callbacks only: these tests never start a service or open a network connection. */
 @OptIn(ExperimentalTestApi::class)
@@ -1625,27 +1648,8 @@ class TgProxyUiTest {
         button.performClick()
     }
 
-    private fun scrollTo(containerTag: String, targetTag: String) {
-        val container = compose.onNodeWithTag(containerTag)
-        container.performScrollToNode(hasTestTag(targetTag))
-        compose.onNodeWithTag(targetTag).performScrollTo()
-        // The IME can resize the lazy list and replace its semantics nodes during scrolling.
-        compose.waitForIdle()
-        // Keep the entire target above the floating rail, including the bottom of a switch.
-        // Large panels can exceed the viewport, so only center those.
-        val bounds = compose.onNodeWithTag(targetTag).getUnclippedBoundsInRoot()
-        val safeBottom = compose.onNodeWithTag("nav_0").getUnclippedBoundsInRoot().top - 10.dp
-        val viewport = container.getUnclippedBoundsInRoot()
-        val edge = if (bounds.bottom - bounds.top <= safeBottom - viewport.top) bounds.bottom
-            else (bounds.top + bounds.bottom) / 2
-        val overlap = edge - safeBottom
-        if (overlap > 0.dp) {
-            container.performSemanticsAction(SemanticsActions.ScrollBy) { action ->
-                action(0f, with(compose.density) { overlap.toPx() })
-            }
-            compose.waitForIdle()
-        }
-    }
+    private fun scrollTo(containerTag: String, targetTag: String) =
+        scrollAboveRail(compose, containerTag, targetTag)
 
     private fun assertNoLegacyHelperEditors() {
         for (tag in listOf("advanced_settings_toggle", "field_pairCode", "pair_helper", "field_pairHost_manual",
