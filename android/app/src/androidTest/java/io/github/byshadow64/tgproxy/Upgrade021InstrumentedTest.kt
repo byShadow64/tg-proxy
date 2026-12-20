@@ -27,6 +27,14 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("upgrade049Phase") -> Baseline(
+            "upgrade049", 58L, "0.1.48-dev", "0.1.49-dev",
+            "b15ef7cd62fa1eee97c764e22563d9d3d3f012e34013251ecea5a785bc52629b", nextCode = 62,
+        )
+        args.containsKey("stableToDev049Phase") -> Baseline(
+            "stableToDev049", 61L, "1.1.9", "0.1.49-dev",
+            "33a534c93a3a39340e22d165e0b448aa55467cf630615f75e802ebe6f30a3a6d",
+        )
         args.containsKey("stable119Phase") -> Baseline(
             "stable119", 60L, "1.1.8", "1.1.9",
             "421964ba746adc5b148e532feca66d3735a8d58913759b2b6ca664412eabca0a",
@@ -221,6 +229,7 @@ class Upgrade021InstrumentedTest {
         "upgrade042", "upgrade043", "upgrade044", "upgrade045", "upgrade046", "stableToDev046",
         "upgrade047", "stableToDev047",
         "upgrade048", "stableToDev048",
+        "upgrade049", "stableToDev049",
     ) || recentStable
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -334,7 +343,7 @@ class Upgrade021InstrumentedTest {
         assertTrue(updates.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
         ActivityScenario.launch(MainActivity::class.java).use {
             if (upgrade041 || checkSavedHelper) awaitStoppedProfile() else Thread.sleep(500)
-            if (testId in setOf("stableToDev046", "stableToDev047", "stableToDev048")) {
+            if (testId in setOf("stableToDev046", "stableToDev047", "stableToDev048", "stableToDev049")) {
                 // Reproduce an explicit Dev selection without contacting the public update feed.
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)

@@ -47,8 +47,9 @@ android {
         minSdk = 26
         targetSdk = 36
         val stable = providers.gradleProperty("tgproxy.stable").getOrElse("false").toBooleanStrict()
-        versionCode = if (stable) 61 else 58
-        versionName = if (stable) "1.1.9" else "0.1.48-dev"
+        check(!stable) { "Build Stable from the main branch. This branch contains the Android UI preview." }
+        versionCode = 62
+        versionName = "0.1.49-dev"
         buildConfigField("boolean", "STABLE", stable.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("boolean", "RUST_PROXY", "false")
