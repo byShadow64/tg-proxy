@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -45,15 +46,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Switch
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -73,12 +74,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -90,6 +89,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -101,6 +101,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -116,7 +117,6 @@ import io.github.byshadow64.tgproxy.ui.theme.Appearance
 import io.github.byshadow64.tgproxy.ui.theme.GlassPalette
 import io.github.byshadow64.tgproxy.ui.theme.TgProxyTheme
 import kotlinx.coroutines.launch
-import java.text.NumberFormat
 
 /** All service effects are dispatched through explicit actions. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -241,12 +241,14 @@ fun TgProxyApp(
         }
         val compactEditor = LocalConfiguration.current.screenHeightDp < 480 && keyboardVisible
         val hideHeader = compactEditor || (keyboardVisible && density.fontScale >= 1.5f)
+        val screenWidth = LocalConfiguration.current.screenWidthDp
+        val margin = pageMargin(screenWidth)
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding().glassAtmosphere().testTag("app_root"),
             containerColor = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onBackground,
             topBar = {
-                if (!hideHeader) AppHeader {
+                if (!hideHeader) AppHeader(screenWidth) {
                     releaseEditor()
                     showAppearance = true
                 }
@@ -265,7 +267,7 @@ fun TgProxyApp(
         ) { padding ->
             val direction = LocalLayoutDirection.current
             // Lists can pass behind the glass, but their final item can scroll fully above it.
-            val pagePadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp,
+            val pagePadding = PaddingValues(start = margin, end = margin, top = 6.dp,
                 bottom = padding.calculateBottomPadding() + 24.dp)
             val railClearance = with(LocalDensity.current) { padding.calculateBottomPadding().toPx() }
             val bringAboveRail = remember(railClearance) {
@@ -436,20 +438,44 @@ private fun Help(
     }
     LazyColumn(Modifier.fillMaxSize().testTag("help_content"),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item(key = "help_title") { ScreenTitle(stringResource(R.string.help_tab), stringResource(R.string.help_subtitle)) }
         item(key = "help_quick_start") {
             AppCard {
                 CardHeading(AppIcon.TELEGRAM, stringResource(R.string.help_start_title))
                 BodyText(stringResource(R.string.help_intro_body))
                 Spacer(Modifier.height(12.dp))
-                BodyText(stringResource(R.string.help_start_body), Modifier.testTag("help_start_steps"))
+                Column(Modifier.testTag("help_start_steps"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    listOf(R.string.help_start_body, R.string.help_start_open, R.string.help_start_confirm)
+                        .forEachIndexed { index, step ->
+                            Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top) {
+                                Box(Modifier.background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
+                                    .widthIn(min = 24.dp).heightIn(min = 24.dp).padding(horizontal = 5.dp),
+                                    contentAlignment = Alignment.Center) {
+                                    Text((index + 1).toString(), style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                }
+                                Text(stringResource(step), Modifier.weight(1f).padding(top = 2.dp),
+                                    style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                }
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
                 Spacer(Modifier.height(12.dp))
-                BodyText(stringResource(R.string.help_local_body))
-                Spacer(Modifier.height(12.dp))
-                BodyText(stringResource(R.string.help_stop_body))
-                Spacer(Modifier.height(8.dp))
-                GlassButton(onClick = { onNavigate(0) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_overview")) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Glyph(AppIcon.LOCK, Modifier.size(17.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(R.string.help_local_body), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(stringResource(R.string.help_stop_body), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                GlassButton(primary = true, onClick = { onNavigate(0) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("help_overview")) {
                     Text(stringResource(R.string.help_overview_button))
                 }
             }
@@ -536,7 +562,8 @@ private fun Help(
         item(key = "help_version") {
             Text(stringResource(R.string.ui_app_version, BuildConfig.VERSION_NAME),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.testTag("app_version"))
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("app_version"))
         }
     }
 }
@@ -551,34 +578,42 @@ private fun HelpTopic(
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     val expansionDescription = stringResource(if (expanded) R.string.help_expanded else R.string.help_collapsed)
-    GlassPanel(Modifier.fillMaxWidth().testTag("${tag}_panel")) {
+    GlassPanel(Modifier.fillMaxWidth().testTag("${tag}_panel"), radius = 18.dp) {
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
             // The panel clips the ripple. Keep the padding inside the touch target.
             Row(
                 modifier = Modifier.fillMaxWidth().testTag(tag)
                     .semantics { stateDescription = expansionDescription }
                     .clickable(role = Role.Button, onClick = onToggle)
-                    .padding(horizontal = 17.dp, vertical = 15.dp)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
                     .heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Glyph(icon, Modifier.size(22.dp))
                 Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold)
-                Glyph(if (expanded) AppIcon.CHEVRON_UP else AppIcon.CHEVRON_DOWN, Modifier.size(20.dp))
+                    color = MaterialTheme.colorScheme.onSurface)
+                Glyph(if (expanded) AppIcon.CHEVRON_UP else AppIcon.CHEVRON_DOWN, Modifier.size(18.dp),
+                    MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (expanded) {
-            Column(Modifier.padding(start = 17.dp, end = 17.dp, bottom = 15.dp), content = content)
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), content = content)
         }
     }
 }
 
+private fun pageMargin(width: Int) = when (width) {
+    in 0..340 -> 12.dp
+    in 341..400 -> 16.dp
+    else -> maxOf(20.dp, (width.dp - 640.dp) / 2)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AppHeader(onAppearance: () -> Unit) {
-    val resources = LocalContext.current.resources
+private fun AppHeader(screenWidth: Int, onAppearance: () -> Unit) {
+    val resources = LocalResources.current
+    val margin = pageMargin(screenWidth)
     // Keep the owner's original artwork intact; decode only a small header thumbnail.
     val brandLogo = remember(resources) {
         BitmapFactory.decodeResource(resources, R.drawable.header_byshadow64, BitmapFactory.Options().apply {
@@ -588,15 +623,15 @@ private fun AppHeader(onAppearance: () -> Unit) {
     }
     Row(
         Modifier.fillMaxWidth().statusBarsPadding()
-            .padding(start = 16.dp, top = 10.dp, end = 10.dp, bottom = 7.dp),
+            .padding(start = margin, top = 8.dp, end = margin, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Image(
             bitmap = brandLogo,
             contentDescription = null,
-            modifier = Modifier.size(if (LocalConfiguration.current.screenWidthDp <= 360) 40.dp else 44.dp).clip(CircleShape)
-                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.44f), CircleShape)
+            modifier = Modifier.size(if (screenWidth <= 360) 40.dp else 44.dp).clip(CircleShape)
+                .border(0.8.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.32f), CircleShape)
                 .testTag("header_brand_logo"),
         )
         Column(Modifier.weight(1f)) {
@@ -648,7 +683,13 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        item { StatusHero(state) }
+        item(key = "proxy_controls") {
+            StatusHero(
+                state, actions, busy,
+                canToggle = !busy && !waitingForSsh && (running || !state.checkingHelper),
+                canReconnect = !busy && !waitingForSsh && !checkingHelper,
+            )
+        }
         if (waitingForSsh) {
             item(key = "ssh_pending_notice") {
                 Column(
@@ -667,34 +708,11 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                 }
             }
         }
-        if (state.connection == ConnectionAvailability.OFFLINE) {
-            item(key = "offline_notice") { Notice(stringResource(R.string.connection_offline_body), false) }
-        }
         if (state.update.phase in setOf(io.github.byshadow64.tgproxy.UpdatePhase.AVAILABLE,
             io.github.byshadow64.tgproxy.UpdatePhase.DOWNLOADING, io.github.byshadow64.tgproxy.UpdatePhase.VERIFYING,
             io.github.byshadow64.tgproxy.UpdatePhase.READY, io.github.byshadow64.tgproxy.UpdatePhase.INSTALLING,
             io.github.byshadow64.tgproxy.UpdatePhase.CONFIRM)) {
             if (BuildConfig.APPLICATION_ID == AndroidUpdateProtocol.PACKAGE_NAME) item(key = "overview_update") { UpdateCard(state.update, actions) }
-        }
-        item {
-            GlassButton(
-                primary = true,
-                onClick = if (running) actions.onStop else actions.onStart,
-                enabled = !busy && !waitingForSsh && (running || !state.checkingHelper),
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("proxy_action"),
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(Modifier.size(20.dp).testTag("proxy_progress"), color = LocalContentColor.current, strokeWidth = 2.dp)
-                } else {
-                    Glyph(if (running) AppIcon.STOP else AppIcon.PLAY, Modifier.size(20.dp))
-                }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    stringResource(if (busy) R.string.ui_please_wait else if (running) R.string.ui_stop else R.string.ui_start),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
         }
         state.statusMessage?.let { message -> item { Notice(message, state.status == ProxyStatus.ERROR) } }
         if (checkingHelper) {
@@ -729,95 +747,9 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
                 }
             }
         }
-        item { TelegramConnectionCard(running, !busy && !waitingForSsh && !checkingHelper, actions) }
-        item {
-            Column(Modifier.testTag("session_metrics"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                NetworkSpeedCard(state.metrics)
-                AppCard {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(R.string.ui_active_connections), style = MaterialTheme.typography.bodyMedium)
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                stringResource(R.string.ui_route_counts, state.metrics.directConnections, state.metrics.helperConnections),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Text(
-                            NumberFormat.getIntegerInstance().format(state.metrics.activeConnections.coerceAtLeast(0)),
-                            style = MaterialTheme.typography.headlineLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(start = 12.dp),
-                        )
-                    }
-                }
-            }
+        item(key = "session_metrics") {
+            Box(Modifier.testTag("session_metrics")) { NetworkSpeedCard(state.metrics) }
         }
-    }
-}
-
-@Composable
-private fun TelegramConnectionCard(running: Boolean, canReconnect: Boolean, actions: TgProxyActions) {
-    AppCard {
-        CardHeading(AppIcon.TELEGRAM, stringResource(R.string.ui_telegram_title))
-        BodyText(stringResource(R.string.ui_telegram_body))
-        Spacer(Modifier.height(12.dp))
-        GlassButton(
-            onClick = actions.onOpenTelegram,
-            enabled = running,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_telegram"),
-        ) { Text(stringResource(R.string.ui_open_telegram)) }
-        Spacer(Modifier.height(10.dp))
-        GlassButton(
-            onClick = actions.onCopyTelegramLink,
-            enabled = running,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("copy_telegram_link"),
-        ) {
-            Glyph(AppIcon.COPY, Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.ui_copy_telegram_link))
-        }
-        if (running) {
-            TextButton(onClick = actions.onReconnect, enabled = canReconnect,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy"), contentPadding = PaddingValues(0.dp)) {
-                Text(stringResource(R.string.connection_reconnect))
-            }
-        }
-        if (!running) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                stringResource(R.string.ui_telegram_stopped_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
-
-private fun Modifier.routeArtwork(accent: Color): Modifier = drawWithCache {
-    val unit = minOf(size.width * 0.32f, size.height * 0.76f) / 210f
-    val x = size.width - 218f * unit
-    val y = size.height - 179f * unit
-    fun wing(ax: Float, ay: Float, bx: Float, by: Float) = Path().apply {
-        moveTo(x + ax * unit, y + ay * unit)
-        lineTo(x + 207 * unit, y + 8 * unit)
-        lineTo(x + bx * unit, y + by * unit)
-        close()
-    }
-    val top = wing(4f, 74f, 68f, 96f)
-    val fold = wing(68f, 96f, 75f, 158f)
-    val bottom = wing(86f, 110f, 160f, 159f)
-    val glow = Brush.radialGradient(
-        listOf(accent.copy(alpha = 0.17f), accent.copy(alpha = 0f)),
-        center = Offset(size.width, size.height), radius = size.width * 0.65f,
-    )
-    onDrawBehind {
-        drawRect(glow)
-        drawPath(top, accent, alpha = 0.20f)
-        drawPath(fold, accent, alpha = 0.07f)
-        drawPath(bottom, accent, alpha = 0.14f)
     }
 }
 
@@ -842,57 +774,185 @@ internal fun statusTitles(status: ProxyStatus) = when (status) {
     ProxyStatus.ERROR -> R.string.ui_status_error to R.string.ui_status_error_body
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StatusHero(state: TgProxyUiState) {
+private fun StatusHero(
+    state: TgProxyUiState,
+    actions: TgProxyActions,
+    busy: Boolean,
+    canToggle: Boolean,
+    canReconnect: Boolean,
+) {
     val colors = MaterialTheme.colorScheme
-    val statusColor = when (state.status) {
-        ProxyStatus.RUNNING -> colors.primary
-        ProxyStatus.ERROR -> colors.error
-        else -> colors.onSurfaceVariant
-    }
+    val running = state.status == ProxyStatus.RUNNING
+    val offline = state.connection == ConnectionAvailability.OFFLINE
+    val accent = if (state.status == ProxyStatus.ERROR) colors.error else colors.primary
     val titles = statusTitles(state.status)
+    val port = if (running) state.runningPort?.toString() else state.settings.localPort
     Column(
-        Modifier.fillMaxWidth()
-            .glassSurface(
-                radius = 22.dp,
-                tint = when (state.status) {
-                    ProxyStatus.RUNNING -> colors.primary
-                    ProxyStatus.ERROR -> colors.error
-                    else -> Color.Unspecified
-                },
-            )
-            .routeArtwork(if (state.status == ProxyStatus.ERROR) colors.error else colors.primary)
-            .padding(horizontal = 18.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        Modifier.fillMaxWidth().testTag("connection_controls")
+            .glassSurface(radius = 24.dp, tint = accent).padding(16.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-            Box(Modifier.size(22.dp).background(statusColor.copy(alpha = 0.16f), CircleShape), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(11.dp).background(Brush.linearGradient(listOf(Color.White, statusColor, statusColor)), CircleShape)
-                    .border(0.7.dp, colors.onSurface.copy(alpha = 0.38f), CircleShape))
+        // Availability comes from the device. Only an actual reply confirms a Telegram route.
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            val networkLabel = when (state.connection) {
+                ConnectionAvailability.AVAILABLE -> R.string.ui_network_available
+                ConnectionAvailability.OFFLINE -> R.string.ui_network_offline
+                ConnectionAvailability.UNKNOWN -> R.string.ui_network_unknown
             }
-            Text(
-                stringResource(titles.first),
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.4).sp,
-                color = colors.onSurface,
-                modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
+            val networkColor = when (state.connection) {
+                ConnectionAvailability.AVAILABLE -> colors.primary
+                ConnectionAvailability.OFFLINE -> colors.error
+                ConnectionAvailability.UNKNOWN -> colors.onSurfaceVariant
+            }
+            Row(Modifier.padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Glyph(if (offline) AppIcon.OFFLINE else AppIcon.NETWORK, Modifier.size(17.dp), networkColor)
+                Text(stringResource(networkLabel), style = MaterialTheme.typography.labelMedium, color = networkColor,
+                    modifier = Modifier.testTag("network_state").semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            if (port != null) Text(
+                stringResource(R.string.ui_endpoint, port),
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.testTag("proxy_endpoint"),
             )
         }
-        Text(stringResource(titles.second), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-        if (state.status == ProxyStatus.RUNNING && state.connection != ConnectionAvailability.OFFLINE) {
-            // Keep the changing elapsed time outside the live region used for service transitions.
-            Text(replyStatus(state.metrics.quality), style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium, color = colors.onSurface, modifier = Modifier.testTag("telegram_reply"))
+        Spacer(Modifier.height(16.dp))
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val space = maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        stringResource(titles.first),
+                        style = if (space >= 318.dp) MaterialTheme.typography.headlineSmall
+                            else MaterialTheme.typography.titleLarge,
+                        color = if (state.status == ProxyStatus.ERROR) colors.error else colors.onSurface,
+                        modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
+                    )
+                    BodyText(stringResource(titles.second))
+                }
+                if (space >= 255.dp) {
+                    ConnectionMark(accent, running, Modifier.size(if (space >= 318.dp) 78.dp else 56.dp))
+                }
+            }
         }
-        val port = if (state.status == ProxyStatus.RUNNING) state.runningPort?.toString() else state.settings.localPort
-        if (port != null) Text(
-            stringResource(R.string.ui_endpoint, port),
-            style = MaterialTheme.typography.labelMedium,
-            color = colors.onSurface,
-            modifier = Modifier.testTag("proxy_endpoint").glassSurface(radius = 18.dp, inset = true)
-                .padding(horizontal = 9.dp, vertical = 5.dp),
-        )
+        if (offline) {
+            Spacer(Modifier.height(10.dp))
+            Text(stringResource(R.string.connection_offline_body), color = colors.error,
+                style = MaterialTheme.typography.bodyMedium)
+        } else if (running) {
+            // Keep the changing elapsed time outside the live region used for service transitions.
+            val quality = state.metrics.quality
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val replyInk = if (quality.lastReplyAgeSeconds == null) colors.onSurfaceVariant else colors.primary
+                Box(Modifier.size(8.dp).background(replyInk, CircleShape))
+                Text(replyStatus(quality), style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurface, modifier = Modifier.testTag("telegram_reply"))
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        GlassButton(
+            primary = !running,
+            onClick = if (running) actions.onStop else actions.onStart,
+            enabled = canToggle,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("proxy_action"),
+        ) {
+            if (busy) {
+                CircularProgressIndicator(Modifier.size(20.dp).testTag("proxy_progress"),
+                    color = LocalContentColor.current, strokeWidth = 2.dp)
+            } else {
+                Glyph(if (running) AppIcon.STOP else AppIcon.PLAY, Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                stringResource(if (busy) R.string.ui_please_wait else if (running) R.string.ui_stop else R.string.ui_start),
+                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        TelegramActions(running, actions)
+        if (running) {
+            TextButton(onClick = actions.onReconnect, enabled = canReconnect,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy")) {
+                Glyph(AppIcon.RECONNECT, Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.connection_reconnect))
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelegramActions(running: Boolean, actions: TgProxyActions) {
+    val label = stringResource(R.string.ui_copy_telegram_link)
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val space = maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val stack = space < 250.dp
+        val open: @Composable (Modifier) -> Unit = { modifier ->
+            GlassButton(
+                onClick = actions.onOpenTelegram, primary = running, enabled = running,
+                modifier = modifier.heightIn(min = 50.dp).testTag("open_telegram"),
+            ) {
+                Glyph(AppIcon.TELEGRAM, Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.ui_open_telegram), textAlign = TextAlign.Center)
+            }
+        }
+        val copy: @Composable (Modifier, Boolean) -> Unit = { modifier, iconOnly ->
+            GlassButton(
+                onClick = actions.onCopyTelegramLink, enabled = running,
+                modifier = modifier.heightIn(min = 50.dp).testTag("copy_telegram_link")
+                    .semantics { if (iconOnly) contentDescription = label },
+            ) {
+                Glyph(AppIcon.COPY, Modifier.size(19.dp))
+                if (!iconOnly) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(label, textAlign = TextAlign.Center)
+                }
+            }
+        }
+        if (stack) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                open(Modifier.fillMaxWidth())
+                copy(Modifier.fillMaxWidth(), false)
+            }
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                open(Modifier.weight(1f))
+                if (space >= 384.dp) copy(Modifier.weight(1f), false) else copy(Modifier.width(50.dp), true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionMark(accent: Color, running: Boolean, modifier: Modifier) {
+    Box(modifier, contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val radius = size.minDimension / 2f
+            val ring = Stroke(1.dp.toPx(), cap = StrokeCap.Round)
+            drawCircle(accent, radius * 0.79f, alpha = if (running) 0.09f else 0.04f)
+            drawCircle(accent, radius * 0.79f, alpha = 0.22f, style = ring)
+            drawArc(accent, 9f, 330f, false, alpha = 0.21f, style = ring)
+            val opacity = if (running) 0.9f else 0.55f
+            drawCircle(accent, 1.8.dp.toPx(), center + Offset(0.987f, 0.156f) * radius, alpha = opacity)
+            drawCircle(accent, 1.8.dp.toPx(), center + Offset(-0.45f, -0.893f) * radius, alpha = opacity)
+            drawCircle(accent, 1.4.dp.toPx(), center + Offset(0.62f, 0.49f) * radius, alpha = opacity)
+            repeat(8) { i ->
+                val t = i / 7f
+                val point = Offset(0.39f - t * 0.54f, 0.63f + 0.18f * t * (2f - t)) * size.width
+                drawCircle(accent, 0.75.dp.toPx(), point, alpha = opacity * (1f - 0.62f * t))
+            }
+        }
+        GlassPlane(accent, Modifier.fillMaxSize(0.69f))
     }
 }
 
@@ -941,13 +1001,7 @@ private fun Routes(
             ScreenTitle(stringResource(R.string.ui_routes_title), stringResource(R.string.routes_simple_subtitle))
         }
         item {
-            RegistryHelperCard(state, helperIp, onHelperIpChange, actions)
-        }
-        item {
-            GlassButton(onClick = onImportLink, enabled = !state.checkingHelper,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
-                Text(stringResource(R.string.link_open))
-            }
+            RegistryHelperCard(state, helperIp, onHelperIpChange, actions, onImportLink)
         }
         if (state.registrySetupRequired || state.sshSetup.phase != SshSetupPhase.INPUT) {
             item {
@@ -988,21 +1042,14 @@ private fun Routes(
                         Spacer(Modifier.height(12.dp))
                         BodyText(stringResource(R.string.routes_private_preserved))
                     }
-                    val toggleLabel = stringResource(R.string.ui_helper_toggle)
-                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(toggleLabel, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                        Switch(checked = draft.helperEnabled, onCheckedChange = {
-                            onDraftChange(draft.copy(helperEnabled = it, backupHelperHost = state.settings.backupHelperHost))
-                        },
-                            enabled = !busy, modifier = Modifier.testTag("helper_toggle").semantics { contentDescription = toggleLabel })
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+                    SwitchRow(stringResource(R.string.ui_helper_toggle), "helper_toggle", draft.helperEnabled, !busy) {
+                        onDraftChange(draft.copy(helperEnabled = it, backupHelperHost = state.settings.backupHelperHost))
                     }
                     if (draft.helperEnabled) {
-                        val autoLabel = stringResource(R.string.routes_auto_label)
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(autoLabel, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                            Switch(checked = draft.automaticHelper, onCheckedChange = {
-                                onDraftChange(draft.copy(automaticHelper = it, backupHelperHost = state.settings.backupHelperHost))
-                            }, enabled = !busy, modifier = Modifier.testTag("automatic_helper").semantics { contentDescription = autoLabel })
+                        SwitchRow(stringResource(R.string.routes_auto_label), "automatic_helper", draft.automaticHelper, !busy) {
+                            onDraftChange(draft.copy(automaticHelper = it, backupHelperHost = state.settings.backupHelperHost))
                         }
                         BodyText(stringResource(R.string.routes_auto_description))
                         if (draft.automaticHelper && draft.helperRegistryManaged) {
@@ -1023,25 +1070,29 @@ private fun Routes(
         }
         item {
             AppCard {
-                CardHeading(AppIcon.DEVICE, stringResource(R.string.ui_listener_title))
+                CardHeading(AppIcon.DEVICE, stringResource(R.string.ui_local_proxy))
                 SettingsField(
                     value = draft.localPort,
                     onValueChange = { onDraftChange(draft.copy(localPort = it.take(5))) },
                     label = stringResource(R.string.ui_local_port_label),
                     field = SettingsFields.LOCAL_PORT,
-                    hint = stringResource(R.string.ui_port_hint),
+                    hint = stringResource(R.string.ui_port_hint), monospace = true,
                     error = state.validationErrors[SettingsFields.LOCAL_PORT],
                     keyboardType = KeyboardType.Number,
                     enabled = !busy,
                 )
-            }
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+                Spacer(Modifier.height(14.dp))
                 Text(stringResource(if (dirty) R.string.ui_unsaved else if (state.hasSavedSettings) R.string.ui_saved else R.string.ui_not_saved),
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(stringResource(if (running) R.string.ui_running_settings_hint else R.string.ui_stopped_settings_hint),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (dirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                if (dirty || !state.hasSavedSettings) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(if (running) R.string.ui_running_settings_hint else R.string.ui_stopped_settings_hint),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(12.dp))
                 GlassButton(primary = true, onClick = { if (running) showRestartDialog = true else actions.onSaveSettings(draft.copy()) },
                     enabled = !busy && (dirty || !state.hasSavedSettings),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("save_settings")) {
@@ -1062,13 +1113,14 @@ private fun RegistryHelperCard(
     host: String,
     onHostChange: (String) -> Unit,
     actions: TgProxyActions,
+    onImportLink: () -> Unit,
 ) {
     val connecting = state.pairingStatus == PairingStatus.CONNECTING
     val stopped = state.status == ProxyStatus.STOPPED || state.status == ProxyStatus.ERROR
     val sshLocked = state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
     val enabled = stopped && !connecting && !state.isSaving && !state.checkingHelper && !sshLocked
     AppCard {
-        CardHeading(AppIcon.LOCK, stringResource(R.string.routes_ip_title))
+        CardHeading(AppIcon.ROUTES, stringResource(R.string.routes_ip_title))
         BodyText(stringResource(R.string.routes_ip_body))
         Spacer(Modifier.height(16.dp))
         SettingsField(
@@ -1077,7 +1129,7 @@ private fun RegistryHelperCard(
             label = stringResource(R.string.registry_ip),
             field = PairingFields.HOST,
             error = state.pairingValidationErrors[PairingFields.HOST],
-            keyboardType = KeyboardType.Uri,
+            keyboardType = KeyboardType.Uri, monospace = true,
             enabled = enabled,
         )
         if (!stopped) {
@@ -1108,7 +1160,13 @@ private fun RegistryHelperCard(
                 Text(stringResource(R.string.registry_cancel))
             }
         }
-
+        Spacer(Modifier.height(10.dp))
+        GlassButton(onClick = onImportLink, enabled = !state.checkingHelper,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("import_link_routes")) {
+            Glyph(AppIcon.LINK, Modifier.size(19.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.link_open), textAlign = TextAlign.Center)
+        }
     }
 }
 
@@ -1160,70 +1218,63 @@ private fun replyRoute(route: RouteKind) = stringResource(when (route) {
 private fun Journal(state: TgProxyUiState, actions: TgProxyActions, contentPadding: PaddingValues) {
     var filter by rememberSaveable { mutableIntStateOf(0) }
     val levels = listOf(null, LogLevel.INFO, LogLevel.WARNING, LogLevel.ERROR)
-    val labels = listOf(R.string.ui_filter_all, R.string.ui_filter_info, R.string.ui_filter_warning, R.string.ui_filter_error)
-    val boundedEntries = state.journal.takeLast(200)
-    val entries = boundedEntries.asReversed().filter { levels[filter] == null || it.level == levels[filter] }
+    val boundedEntries = remember(state.journal) { state.journal.takeLast(200) }
+    val entries = remember(boundedEntries, filter) {
+        boundedEntries.asReversed().filter { levels[filter] == null || it.level == levels[filter] }
+    }
 
     LazyColumn(
         Modifier.fillMaxSize().testTag("journal_content"),
         contentPadding = contentPadding,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "journal_header") {
             ScreenTitle(stringResource(R.string.ui_journal_title), stringResource(R.string.ui_journal_subtitle))
             val quality = state.metrics.quality
             if (state.status == ProxyStatus.RUNNING && state.connection != ConnectionAvailability.OFFLINE &&
                 (quality.chatRoute != null || quality.mediaRoute != null)) {
                 Spacer(Modifier.height(12.dp))
-                Text(stringResource(R.string.connection_last_routes), style = MaterialTheme.typography.titleSmall)
-                quality.chatRoute?.let {
-                    BodyText(stringResource(R.string.connection_chats) + " · " + replyRoute(it), Modifier.testTag("chat_route"))
-                }
-                quality.mediaRoute?.let {
-                    BodyText(stringResource(R.string.connection_media) + " · " + replyRoute(it), Modifier.testTag("media_route"))
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                labels.forEachIndexed { index, label ->
-                    val filterColor = levels[index]?.let { logColor(it) } ?: MaterialTheme.colorScheme.onSurfaceVariant
-                    FilterChip(
-                        selected = filter == index,
-                        onClick = { filter = index },
-                        label = { Text(stringResource(label)) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            labelColor = filterColor,
-                            selectedLabelColor = filterColor,
-                            selectedContainerColor = filterColor.copy(alpha = 0.14f),
-                        ),
-                        modifier = Modifier.heightIn(min = 48.dp).testTag("journal_filter_$index"),
-                    )
+                AppCard {
+                    CardHeading(AppIcon.ROUTES, stringResource(R.string.connection_last_routes))
+                    quality.chatRoute?.let {
+                        BodyText(stringResource(R.string.connection_chats) + " · " + replyRoute(it), Modifier.testTag("chat_route"))
+                    }
+                    quality.mediaRoute?.let {
+                        BodyText(stringResource(R.string.connection_media) + " · " + replyRoute(it), Modifier.testTag("media_route"))
+                    }
                 }
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = actions.onCopyJournal, enabled = boundedEntries.isNotEmpty(), modifier = Modifier.heightIn(min = 48.dp)) {
-                    Glyph(AppIcon.COPY, Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.ui_copy_journal))
+            Spacer(Modifier.height(16.dp))
+            JournalFilters(filter) { filter = it }
+            if (boundedEntries.isNotEmpty()) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    TextButton(onClick = actions.onCopyJournal, modifier = Modifier.heightIn(min = 48.dp).testTag("journal_copy")) {
+                        Glyph(AppIcon.COPY, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.ui_copy_journal))
+                    }
+                    TextButton(onClick = actions.onClearJournal, modifier = Modifier.heightIn(min = 48.dp).testTag("journal_clear")) {
+                        Text(stringResource(R.string.ui_clear_journal), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
-                TextButton(onClick = actions.onClearJournal, enabled = boundedEntries.isNotEmpty(), modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.ui_clear_journal))
-                }
-            }
+            } else Spacer(Modifier.height(14.dp))
         }
         if (entries.isEmpty()) {
             item {
                 AppCard {
-                    Spacer(Modifier.height(12.dp))
-                    Glyph(AppIcon.JOURNAL, Modifier.size(30.dp), MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        stringResource(if (boundedEntries.isEmpty()) R.string.ui_empty_journal_title else R.string.ui_empty_filter_title),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    BodyText(stringResource(if (boundedEntries.isEmpty()) R.string.ui_empty_journal_body else R.string.ui_empty_filter_body))
-                    Spacer(Modifier.height(12.dp))
+                    Column(Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Glyph(AppIcon.JOURNAL, Modifier.size(36.dp), MaterialTheme.colorScheme.primary)
+                        Text(
+                            stringResource(if (boundedEntries.isEmpty()) R.string.ui_empty_journal_title else R.string.ui_empty_filter_title),
+                            style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            stringResource(if (boundedEntries.isEmpty()) R.string.ui_empty_journal_body else R.string.ui_empty_filter_body),
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
                 }
             }
         } else {
@@ -1233,6 +1284,38 @@ private fun Journal(state: TgProxyUiState, actions: TgProxyActions, contentPaddi
 }
 
 @Composable
+private fun JournalFilters(selected: Int, onSelect: (Int) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val labels = listOf(R.string.ui_filter_all, R.string.ui_filter_info, R.string.ui_filter_warning, R.string.ui_filter_error)
+    BoxWithConstraints(Modifier.fillMaxWidth().glassSurface(radius = 17.dp).padding(4.dp).selectableGroup()) {
+        val columns = if (maxWidth < 312.dp * LocalDensity.current.fontScale) 2 else 4
+        Column {
+            labels.indices.chunked(columns).forEach { group ->
+                Row {
+                    group.forEach { index ->
+                        val active = index == selected
+                        Box(
+                            Modifier.weight(1f).clip(RoundedCornerShape(13.dp))
+                                .background(if (active) colors.primaryContainer else Color.Transparent)
+                                .testTag("journal_filter_$index")
+                                .selectable(active, role = Role.RadioButton) { onSelect(index) }
+                                .heightIn(min = 48.dp).padding(horizontal = 3.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(stringResource(labels[index]), textAlign = TextAlign.Center,
+                                color = if (active) colors.primary else colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun JournalEvent(entry: JournalEntry) {
     val color = logColor(entry.level)
     val levelLabel = stringResource(when (entry.level) {
@@ -1240,15 +1323,17 @@ private fun JournalEvent(entry: JournalEntry) {
         LogLevel.WARNING -> R.string.ui_event_warning
         LogLevel.ERROR -> R.string.ui_event_error
     })
-    GlassPanel(Modifier.fillMaxWidth().testTag("journal_event_${entry.id}"), radius = 18.dp) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Box(Modifier.padding(top = 6.dp).size(7.dp).clip(CircleShape).background(color))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "$levelLabel · ${entry.timestamp}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = color,
-                )
+    Column(Modifier.fillMaxWidth().testTag("journal_event_${entry.id}").semantics(mergeDescendants = true) {}) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.padding(top = 5.dp).size(8.dp).background(color, CircleShape))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(levelLabel, Modifier.padding(end = 8.dp), style = MaterialTheme.typography.labelMedium, color = color)
+                    Text(entry.timestamp, style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Text(entry.message, style = MaterialTheme.typography.bodyMedium)
             }
         }
@@ -1264,19 +1349,17 @@ private fun logColor(level: LogLevel): Color = when (level) {
 
 @Composable
 private fun AppCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    GlassPanel(Modifier.fillMaxWidth()) { Column(Modifier.padding(horizontal = 17.dp, vertical = 15.dp), content = content) }
+    GlassPanel(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), content = content) }
 }
 
 @Composable
-private fun CardHeading(icon: AppIcon, title: String) {
+internal fun CardHeading(icon: AppIcon, title: String, bottomSpace: Boolean = true) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         val accent = MaterialTheme.colorScheme.primary
-        Box(Modifier.size(32.dp).glassSurface(radius = 11.dp, inset = true, tint = accent), contentAlignment = Alignment.Center) {
-            Glyph(icon, Modifier.size(18.dp), accent)
-        }
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Glyph(icon, Modifier.size(21.dp), accent)
+        Text(title, modifier = Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
     }
-    Spacer(Modifier.height(10.dp))
+    if (bottomSpace) Spacer(Modifier.height(12.dp))
 }
 
 @Composable
@@ -1286,15 +1369,10 @@ private fun BodyText(text: String, modifier: Modifier = Modifier) {
 
 @Composable
 private fun ScreenTitle(title: String, subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
+    Column(Modifier.padding(horizontal = 4.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(title, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
         BodyText(subtitle)
     }
-}
-
-@Composable
-private fun SectionEyebrow(text: String) {
-    Text(text, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
@@ -1309,7 +1387,7 @@ private fun Notice(text: String, error: Boolean) {
     )
 }
 
-private enum class AppIcon { OVERVIEW, ROUTES, JOURNAL, HELP, PLAY, STOP, TELEGRAM, DEVICE, LOCK, EYE, EYE_OFF, COPY, CHEVRON_UP, CHEVRON_DOWN }
+internal enum class AppIcon { OVERVIEW, ROUTES, JOURNAL, HELP, PLAY, STOP, NETWORK, OFFLINE, LINK, UPDATE, RECONNECT, TELEGRAM, DEVICE, LOCK, EYE, EYE_OFF, COPY, CHEVRON_UP, CHEVRON_DOWN }
 
 /** Small original line icons, without a font or an extended icon dependency. */
 @Composable
@@ -1332,6 +1410,34 @@ private fun Glyph(icon: AppIcon, modifier: Modifier = Modifier, color: Color = L
             }
             AppIcon.PLAY -> { drawPath(Path().apply { moveTo(8f * sx, 4f * sy); lineTo(20f * sx, 12f * sy); lineTo(8f * sx, 20f * sy); close() }, color) }
             AppIcon.STOP -> drawRoundRect(color, point(5f, 5f), Size(14f * sx, 14f * sy), CornerRadius(2f * sx))
+            AppIcon.NETWORK, AppIcon.OFFLINE -> {
+                drawCircle(color, 9.5f * sx, point(12f, 12f), style = stroke)
+                drawOval(color, point(8f, 2.5f), Size(8f * sx, 19f * sy), style = stroke)
+                line(3f, 12f, 21f, 12f)
+                if (icon == AppIcon.OFFLINE) line(2f, 2f, 22f, 22f)
+            }
+            AppIcon.LINK -> {
+                drawArc(color, 45f, 180f, false, point(2f, 12f), Size(10f * sx, 10f * sy), style = stroke)
+                drawArc(color, 225f, 180f, false, point(12f, 2f), Size(10f * sx, 10f * sy), style = stroke)
+                line(3.5f, 13.5f, 8f, 9f)
+                line(10.5f, 20.5f, 15f, 16f)
+                line(13.5f, 3.5f, 9f, 8f)
+                line(20.5f, 10.5f, 16f, 15f)
+                line(8f, 16f, 16f, 8f)
+            }
+            AppIcon.UPDATE -> {
+                line(12f, 3f, 12f, 15f)
+                line(7f, 10f, 12f, 15f)
+                line(17f, 10f, 12f, 15f)
+                line(4f, 16f, 4f, 20f)
+                line(4f, 20f, 20f, 20f)
+                line(20f, 20f, 20f, 16f)
+            }
+            AppIcon.RECONNECT -> {
+                drawArc(color, 0f, 307f, false, point(3f, 3f), Size(18f * sx, 18f * sy), style = stroke)
+                line(12f, 6f, 18f, 6f)
+                line(18f, 6f, 18f, 0.9f)
+            }
             AppIcon.TELEGRAM -> {
                 val p = Path().apply { moveTo(3f * sx, 11f * sy); lineTo(21f * sx, 4f * sy); lineTo(17f * sx, 21f * sy); lineTo(10f * sx, 15f * sy); lineTo(3f * sx, 11f * sy); close() }
                 drawPath(p, color, style = stroke); line(10f, 15f, 16f, 9f)
