@@ -1,4 +1,4 @@
-use std::{io, time::Duration};
+use std::{future::Future, io, time::Duration};
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -56,16 +56,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         .await
         .map_err(timed_out)?;
     }
-    read_relay_data(reader, phase, deadline, |_| Ok(()))
+    read_relay_data(reader, phase, deadline, |_| async { Ok(()) })
         .await
         .map(|(body, ())| body)
 }
 
-pub(crate) async fn read_relay_data<R: AsyncRead + Unpin, T>(
+pub(crate) async fn read_relay_data<R: AsyncRead + Unpin, T, F: Future<Output = io::Result<T>>>(
     reader: &mut R,
     phase: FramePhase,
     deadline: Duration,
-    reserve: impl FnOnce(usize) -> io::Result<T>,
+    reserve: impl FnOnce(usize) -> F,
 ) -> io::Result<(Vec<u8>, T)> {
     let (limit, allow_idle) = phase.limits();
     debug_assert!(allow_idle);
@@ -75,19 +75,21 @@ pub(crate) async fn read_relay_data<R: AsyncRead + Unpin, T>(
         .await
         .map_err(timed_out)??;
     let size = checked_size(header, limit)?;
-    let reservation = reserve(size)?;
+    let reservation = reserve(size).await?;
     let mut body = Vec::new();
-    let mut scratch = vec![0; size.min(CHUNK_LIMIT)];
+    // Read directly into the message. Keep the initial allocation small,
+    // then grow only as bytes arrive. Take never consumes the next header.
+    body.try_reserve_exact(size.min(CHUNK_LIMIT))
+        .map_err(io::Error::other)?;
     while body.len() < size {
-        let wanted = (size - body.len()).min(scratch.len());
-        let got = timeout(deadline, reader.read(&mut scratch[..wanted]))
+        body.try_reserve(1).map_err(io::Error::other)?;
+        let wanted = (size - body.len()).min(CHUNK_LIMIT);
+        let got = timeout(deadline, reader.take(wanted as u64).read_buf(&mut body))
             .await
             .map_err(timed_out)??;
         if got == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-        body.try_reserve(got).map_err(io::Error::other)?;
-        body.extend_from_slice(&scratch[..got]);
     }
     Ok((body, reservation))
 }
@@ -167,6 +169,25 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn relay_body_does_not_consume_a_pipelined_header_after_a_partial_chunk() {
+        let mut wire = Vec::new();
+        let sizes = [CHUNK_LIMIT + 1, 0, 3];
+        for size in sizes {
+            write_frame(&mut wire, &vec![0xab; size], WAIT)
+                .await
+                .unwrap();
+        }
+        let mut stream = &wire[..];
+        for size in sizes {
+            let frame = read_frame(&mut stream, FramePhase::Data, WAIT)
+                .await
+                .unwrap();
+            assert_eq!(frame, vec![0xab; size]);
+        }
+        assert!(stream.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn traffic_idle_and_progress_are_distinct_from_stalls() {
         let (mut writer, mut reader) = duplex(4);
@@ -221,7 +242,7 @@ mod tests {
         let admission = Admission::with_relay_memory_mib(96).unwrap();
         let (mut client, mut relay) = duplex(16);
         client.write_all(&16_u32.to_be_bytes()).await.unwrap();
-        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |size| {
+        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |size| async move {
             assert_eq!(size, 16);
             Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
         })
@@ -232,7 +253,7 @@ mod tests {
         let (mut client, mut relay) = duplex(16);
         client.write_all(&16_u32.to_be_bytes()).await.unwrap();
         let started = tokio::time::Instant::now();
-        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |_| {
+        let error = read_relay_data(&mut relay, FramePhase::Data, WAIT, |_| async {
             admission.reserve_relay(96 * 1024 * 1024)
         })
         .await

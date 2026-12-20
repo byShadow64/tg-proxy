@@ -150,14 +150,30 @@ pub(crate) struct OpenWebSocket {
     socket: Socket,
     mode: WebSocketMode,
     destination: Destination,
-    generation: u64,
+    generation: Generation,
     setup_elapsed: Duration,
     pub(crate) kind: WebSocketKind,
     pub(crate) buffered: Vec<Vec<u8>>,
 }
 
+// A network reset invalidates all pending attempts. A successful response
+// invalidates only older failures for that same DC, role and destination.
+#[derive(Clone, Copy, Default)]
+struct Generation {
+    network: u64,
+    confirmations: u64,
+}
+
+#[derive(Default)]
+struct RouteReport {
+    confirmation: u64,
+    last_interruption: Option<Instant>,
+    degraded_until: Option<Instant>,
+}
+
 #[derive(Default)]
 struct RouteHealth {
+    reports: HashMap<Destination, RouteReport>,
     cooldowns: HashMap<Destination, Instant>,
     preferred: Option<Destination>,
     media: media::Routes,
@@ -165,7 +181,7 @@ struct RouteHealth {
 
 #[derive(Default)]
 struct RouteState {
-    generation: u64,
+    generation: Generation,
     health: HashMap<Option<DataCenter>, RouteHealth>,
     rate_limited_hosts: HashMap<String, Instant>,
 }
@@ -212,14 +228,14 @@ impl WebSocketRoute {
         // server's rate limit on this network until its original expiry.
         self.resolver.reset();
         let mut state = self.state.lock().expect("WebSocket route state");
-        state.generation = state.generation.wrapping_add(1);
+        state.generation.network = state.generation.network.wrapping_add(1);
         state.health.clear();
         if network_replaced {
             state.rate_limited_hosts.clear();
         }
     }
 
-    fn generation(&self) -> u64 {
+    fn generation(&self) -> Generation {
         self.state.lock().expect("WebSocket route state").generation
     }
 
@@ -295,6 +311,11 @@ impl WebSocketRoute {
             self.cool_down(key, target, generation, false);
             return Err(sent.err().unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
+        if key.is_none() {
+            // Desktop chat has setup feedback only. Never let a slower
+            // concurrent setup error undo a successful authenticated upgrade.
+            self.confirm(None, target, generation);
+        }
         Ok(Some(OpenWebSocket {
             socket,
             mode,
@@ -330,6 +351,17 @@ impl WebSocketRoute {
         {
             healthy[..=index].rotate_right(1);
         }
+        // A degraded route remains eligible if the alternative also stalls.
+        // The active transport is never replaced or replayed.
+        if healthy.len() > 1 && !health.reports.is_empty() {
+            healthy.sort_by_key(|target| {
+                health
+                    .reports
+                    .get(*target)
+                    .and_then(|report| report.degraded_until)
+                    .is_some_and(|until| now < until)
+            });
+        }
         healthy.truncate(MAX_ROUTE_ATTEMPTS);
         healthy
     }
@@ -338,11 +370,11 @@ impl WebSocketRoute {
         &self,
         key: Option<DataCenter>,
         destination: &Destination,
-        generation: u64,
+        generation: Generation,
         rate_limited: bool,
     ) {
         let mut state = self.state.lock().expect("WebSocket route state");
-        if state.generation != generation {
+        if state.generation.network != generation.network {
             return;
         }
         let retry_at = Instant::now() + COOLDOWN;
@@ -354,6 +386,14 @@ impl WebSocketRoute {
                 .insert(destination.domain.clone(), retry_at);
         }
         let health = state.health.entry(key).or_default();
+        if !rate_limited
+            && health
+                .reports
+                .get(destination)
+                .is_some_and(|report| report.confirmation > generation.confirmations)
+        {
+            return;
+        }
         health.cooldowns.insert(destination.clone(), retry_at);
         health.media.forget(destination);
         if health.preferred.as_ref() == Some(destination) {
@@ -361,16 +401,30 @@ impl WebSocketRoute {
         }
     }
 
-    fn confirm(&self, key: DataCenter, destination: &Destination, generation: u64) {
+    fn confirm(
+        &self,
+        key: impl Into<Option<DataCenter>>,
+        destination: &Destination,
+        generation: Generation,
+    ) -> u64 {
         let mut state = self.state.lock().expect("WebSocket route state");
-        if state.generation != generation {
-            return;
+        if state.generation.network != generation.network {
+            return 0;
         }
-        let health = state.health.entry(Some(key)).or_default();
+        state.generation.confirmations = state.generation.confirmations.saturating_add(1);
+        let sequence = state.generation.confirmations;
+        let key = key.into();
+        let health = state.health.entry(key).or_default();
+        health
+            .reports
+            .entry(destination.clone())
+            .or_default()
+            .confirmation = sequence;
         health.cooldowns.remove(destination);
-        if !key.media {
+        if key.is_some_and(|dc| !dc.media) {
             health.preferred = Some(destination.clone());
         }
+        sequence
     }
 
     pub(crate) async fn relay(
@@ -406,7 +460,7 @@ impl WebSocketRoute {
         mode: WebSocketMode,
         destinations: &'a [Destination],
         deadline: Instant,
-        generation: u64,
+        generation: Generation,
     ) -> Option<(&'a Destination, Socket)> {
         let key = mode.key();
         let attempts: Vec<_> = self
@@ -467,7 +521,7 @@ impl WebSocketRoute {
         target: &'a Destination,
         connecting: Arc<AtomicBool>,
         mode: WebSocketMode,
-        generation: u64,
+        generation: Generation,
         deadline: Instant,
     ) -> Option<(&'a Destination, io::Result<Socket>)> {
         let key = mode.key();
@@ -519,9 +573,14 @@ impl WebSocketRoute {
         Some((target, result))
     }
 
-    fn can_attempt(&self, key: Option<DataCenter>, target: &Destination, generation: u64) -> bool {
+    fn can_attempt(
+        &self,
+        key: Option<DataCenter>,
+        target: &Destination,
+        generation: Generation,
+    ) -> bool {
         let state = self.state.lock().expect("WebSocket route state");
-        state.generation == generation && state.allows(key, target, Instant::now())
+        state.generation.network == generation.network && state.allows(key, target, Instant::now())
     }
 
     async fn connect_tls(
@@ -829,14 +888,40 @@ struct RouteFeedback<'a> {
     key: DataCenter,
     streaming: bool,
     destination: &'a Destination,
-    generation: u64,
+    generation: Generation,
     first_reply_window: Duration,
 }
 
 impl RouteFeedback<'_> {
+    fn interrupted(&self, confirmation: u64, now: Instant) {
+        let mut state = self.route.state.lock().expect("WebSocket route state");
+        if state.generation.network != self.generation.network {
+            return;
+        }
+        let Some(report) = state
+            .health
+            .get_mut(&Some(self.key))
+            .and_then(|health| health.reports.get_mut(self.destination))
+        else {
+            return;
+        };
+        if report.confirmation != confirmation {
+            return;
+        }
+        if report
+            .last_interruption
+            .is_some_and(|last| now.duration_since(last) <= COOLDOWN)
+        {
+            report.degraded_until = Some(now + COOLDOWN);
+            report.last_interruption = None;
+        } else {
+            report.last_interruption = Some(now);
+        }
+    }
+
     fn observe_media(&self, sample: media::Observation, now: Instant) {
         let mut state = self.route.state.lock().expect("WebSocket route state");
-        if state.generation == self.generation
+        if state.generation.network == self.generation.network
             && state.allows(Some(self.key), self.destination, now)
         {
             state
@@ -1059,6 +1144,8 @@ async fn transfer(
     let progress = Arc::clone(&socket.get_ref().write_progress);
     let mut socket = Some(socket);
     let mut wire = android.then(|| socket.take().expect("selected WebSocket").into_inner());
+    let mut confirmation = 0;
+    let requests = AtomicUsize::new(0);
     let outcome = {
         let (to_relay, mut from_relay) = if let Some(wire) = &mut wire {
             let (read, write) = tokio::io::split(wire);
@@ -1086,6 +1173,9 @@ async fn transfer(
             })
             .await?;
             stats.add_upload(written);
+            if feedback.as_ref().is_some_and(|route| route.key.media) {
+                requests.fetch_add(1, Ordering::Relaxed);
+            }
             Ok::<_, io::Error>(())
         };
         let uplink = async {
@@ -1128,6 +1218,8 @@ async fn transfer(
             let media_feedback = feedback.as_ref().filter(|feedback| feedback.key.media);
             let mut media_transfer = media::MediaTransfer::default();
             let mut measuring = false;
+            let mut last_delivery = None;
+            let mut last_requests = 0;
             let mut input = if android {
                 vec![0; COPY_BUFFER_SIZE]
             } else {
@@ -1218,13 +1310,11 @@ async fn transfer(
                         }
                     })
                 {
-                    if android {
-                        feedback.route.confirm(
-                            feedback.key,
-                            feedback.destination,
-                            feedback.generation,
-                        );
-                    }
+                    confirmation = feedback.route.confirm(
+                        feedback.key,
+                        feedback.destination,
+                        feedback.generation,
+                    );
                     if media_feedback.is_some()
                         && let FirstReply::WaitingForReply(deadline) = first_reply
                     {
@@ -1256,8 +1346,19 @@ async fn transfer(
                     stats.add_download(payload.len());
                     if let Some(feedback) = media_feedback {
                         let delivered_at = Instant::now();
+                        if measuring && substantive_reply && offset == 0 {
+                            let count = requests.load(Ordering::Relaxed);
+                            if let (Some(last), Some(received)) = (last_delivery, received_at)
+                                && media_transfer
+                                    .stalled(received.duration_since(last), last_requests != count)
+                            {
+                                feedback.interrupted(confirmation, received);
+                            }
+                            last_requests = count;
+                        }
                         if let Some(elapsed) = first_response.take() {
                             measuring = true;
+                            last_requests = requests.load(Ordering::Relaxed);
                             feedback.observe_media(
                                 media::Observation::FirstResponse(elapsed),
                                 delivered_at,
@@ -1265,11 +1366,13 @@ async fn transfer(
                         }
                         // Quick acknowledgements and unsolicited frames do not
                         // start the goodput window for a later media response.
-                        if measuring
-                            && let Some(sample) =
+                        if measuring && substantive_reply {
+                            last_delivery = Some(delivered_at);
+                            if let Some(sample) =
                                 media_transfer.delivered(payload.len(), delivered_at)
-                        {
-                            feedback.observe_media(sample, delivered_at);
+                            {
+                                feedback.observe_media(sample, delivered_at);
+                            }
                         }
                     }
                 }
@@ -1306,6 +1409,13 @@ async fn transfer(
         Err(TransferError::Client(error)) => (Err(error), false),
         Err(TransferError::Upstream(error)) => (Err(error), true),
     };
+    if upstream_ended
+        && result.is_err()
+        && confirmation != 0
+        && let Some(feedback) = &feedback
+    {
+        feedback.interrupted(confirmation, Instant::now());
+    }
     if android
         && let Some(feedback) = feedback
         && upstream_ended

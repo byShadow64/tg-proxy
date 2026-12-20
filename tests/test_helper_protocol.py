@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 import weakref
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -22,13 +23,49 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from helper_server import (
     MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP, MAX_FRAME_SIZE, MAX_TOKEN_SIZE,
-    MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer, RelayMemory,
-    _enable_tcp_keepalive, create_listener_servers, read_frame, route_catalog,
+    MAX_REGISTERED_FRAME_SIZE, MAX_ROUTE_SIZE, STREAM_BUFFER_LIMIT, HelperServer, RelayMemory,
+    _enable_tcp_keepalive, create_listener_servers, read_frame, route_catalog, write_frame,
 )
-from proxy.helper_conn import HelperConnection
+from proxy.helper_conn import HelperBusy, HelperConnection
 
 
 class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_server_avoids_copy_for_a_complete_read_and_keeps_following_header(self):
+        class Reader(asyncio.StreamReader):
+            async def read(self, n):
+                self.last_chunk = await super().read(n)
+                return self.last_chunk
+
+        reader = Reader()
+        for size in (STREAM_BUFFER_LIMIT, STREAM_BUFFER_LIMIT + 1, 0, 3):
+            reader.feed_data(size.to_bytes(4, 'big') + b'a' * size)
+        reader.feed_eof()
+        for size in (STREAM_BUFFER_LIMIT, STREAM_BUFFER_LIMIT + 1, 0, 3):
+            payload = await read_frame(reader, allow_idle=True)
+            self.assertEqual(payload, b'a' * size)
+            if 0 < size <= STREAM_BUFFER_LIMIT:
+                self.assertIs(payload, reader.last_chunk)
+
+    async def test_private_large_reply_is_one_frame_with_bounded_pending_writes(self):
+        payload = b'X' * (3 * STREAM_BUFFER_LIMIT + 1)
+        writer = Mock()
+        queued = bytearray()
+        delivered = bytearray()
+        writer.write.side_effect = queued.extend
+
+        async def drain():
+            self.assertLessEqual(len(queued), STREAM_BUFFER_LIMIT + 4)
+            delivered.extend(queued)
+            queued.clear()
+
+        writer.drain = drain
+        await write_frame(writer, payload, 1)
+        self.assertEqual(delivered, len(payload).to_bytes(4, 'big') + payload)
+        writer.drain = asyncio.Event().wait
+        with self.assertRaises(asyncio.TimeoutError):
+            await write_frame(writer, payload, 0.02)
+        self.assertLessEqual(len(queued), STREAM_BUFFER_LIMIT + 4)
+
     async def test_complete_helper_frame_reuses_read_bytes_and_preserves_next_header(self):
         class Reader(asyncio.StreamReader):
             async def read(self, n):
@@ -103,6 +140,74 @@ class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
                     await read_frame(reader, allow_idle=True, reserve=pending.reserve)
                 reader.read.assert_not_awaited()
             self.assertEqual(memory.used, 1)
+        self.assertEqual(memory.used, 0)
+
+    async def test_full_pool_leaves_upload_headroom_and_recovers_on_release(self):
+        memory = RelayMemory(96 * 1024 * 1024)
+        # Fifteen WebSockets would fit in 96 MiB but leave too little for
+        # even one complete 2 MiB upload. The fifteenth must be refused.
+        with ExitStack() as pool:
+            for _ in range(14):
+                socket = pool.enter_context(memory.reservation())
+                socket.reserve_websocket(MAX_REGISTERED_FRAME_SIZE)
+            with memory.reservation() as extra, self.assertRaisesRegex(ValueError, "relay_memory_limit"):
+                extra.reserve_websocket(MAX_REGISTERED_FRAME_SIZE)
+            with memory.reservation() as active:
+                await active.reserve_upload(MAX_REGISTERED_FRAME_SIZE)
+                self.assertLessEqual(memory.used, memory.limit)
+        self.assertEqual(memory.used, 0)
+        with memory.reservation() as next_session:
+            next_session.reserve_websocket(MAX_FRAME_SIZE)
+        self.assertEqual(memory.used, 0)
+
+    async def test_waiting_uploads_keep_fifo_order_and_cancel_without_spending_memory(self):
+        memory = RelayMemory(12)
+        ready = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def send(size):
+            with memory.reservation() as upload:
+                await upload.reserve_upload(STREAM_BUFFER_LIMIT + size)
+                ready.put_nowait(size)
+                await release.wait()
+
+        with memory.reservation() as other:
+            other.reserve(9)
+            first = asyncio.create_task(send(4))
+            second = asyncio.create_task(send(3))
+            last = asyncio.create_task(send(1))
+            await asyncio.sleep(0)
+            self.assertEqual(len(memory._waiting), 3)
+            # A pre-reserved control message bypasses the larger transfers.
+            with memory.reservation() as small:
+                await small.reserve_upload(64)
+            self.assertEqual(memory.used, 9)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            self.assertTrue(ready.empty())
+            self.assertEqual(len(memory._waiting), 2)
+        self.assertEqual(await asyncio.wait_for(ready.get(), 1), 3)
+        self.assertEqual(await asyncio.wait_for(ready.get(), 1), 1)
+        self.assertEqual(memory.used, memory.limit)
+        release.set()
+        await asyncio.gather(second, last)
+        self.assertFalse(memory._waiting)
+        self.assertEqual(memory.used, 0)
+
+    async def test_upload_pressure_has_a_deadline_before_reading_any_payload(self):
+        memory = RelayMemory(3)
+        reader = AsyncMock(spec=asyncio.StreamReader)
+        header = (STREAM_BUFFER_LIMIT + 1).to_bytes(4, 'big')
+        reader.readexactly.side_effect = [header[:1], header[1:]]
+        with memory.reservation() as other, memory.reservation() as upload:
+            other.reserve(3)
+            with patch('helper_server.UPLOAD_MEMORY_TIMEOUT', 0.02), \
+                    self.assertRaisesRegex(ValueError, "relay_memory_limit"):
+                await read_frame(reader, allow_idle=True, reserve=upload.reserve_upload)
+            reader.read.assert_not_awaited()
+            self.assertFalse(memory._waiting)
+            self.assertEqual(memory.used, 3)
         self.assertEqual(memory.used, 0)
 
     async def test_stalled_websocket_upload_aborts_and_releases_budget(self):
@@ -204,12 +309,14 @@ class HelperRelayBudgetTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.wait_for(idle.wait(), 1)
                         gc.collect()
                         self.assertTrue(all(ref() is None for ref in owners + views))
-                        chunks = [STREAM_BUFFER_LIMIT, 11] if registered and size == large else [size]
-                        expected = ([4, 2] if secure else []) + [n for chunk in chunks for n in (4, chunk)]
+                        chunks = [STREAM_BUFFER_LIMIT, 11] if size == large else [size]
+                        body = ([n for chunk in chunks for n in (4, chunk)] if registered
+                                else [4, *chunks])
+                        expected = ([4, 2] if secure else []) + body
                         self.assertEqual(lengths, expected)
-                        self.assertEqual(writer.drain.await_count, len(expected) // 2)
-                        self.assertEqual(len(views), 2 if registered and size == large else 0)
-                        self.assertEqual(authorizer.throttle.await_count, len(views))
+                        self.assertEqual(writer.drain.await_count, int(secure) + len(chunks))
+                        self.assertEqual(len(views), 2 if size == large else 0)
+                        self.assertEqual(authorizer.throttle.await_count, len(views) if registered else 0)
                         self.assertEqual(authorizer.throttle_message.await_count, int(size == 3))
                     finally:
                         task.cancel()
@@ -689,7 +796,7 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
         self.helper._relay = HelperServer._relay.__get__(self.helper, HelperServer)
         self.helper._relay_memory.limit = 0
         with patch("helper_server._telegram_connect") as connect, self.assertLogs("tg-helper") as logged:
-            with self.assertRaises((asyncio.IncompleteReadError, ConnectionError)):
+            with self.assertRaises(HelperBusy):
                 await HelperConnection.connect_v2("127.0.0.1", self.port, self.fingerprint,
                                                   "a" * 64, "kws2.web.telegram.org")
         connect.assert_not_called()
@@ -697,6 +804,51 @@ class HelperProtocolTest(unittest.IsolatedAsyncioTestCase):
             "Helper rejected request category=relay_memory_limit suppressed=0",
         ])
         self.assertEqual(self.helper._relay_memory.used, 0)
+
+    async def test_busy_handshake_preserves_live_tls_relay_and_recovers(self):
+        self.helper._relay = HelperServer._relay.__get__(self.helper, HelperServer)
+        self.helper._relay_memory.limit = 96 * 1024 * 1024
+
+        async def echo(upstream):
+            async for message in upstream:
+                await upstream.send(message)
+
+        async def connect():
+            return await HelperConnection.connect_v2(
+                "127.0.0.1", self.port, self.fingerprint, "a" * 64, "kws2.web.telegram.org")
+
+        async def wait_empty():
+            while self.helper._relay_memory.used:
+                await asyncio.sleep(0.01)
+
+        real_connect = websockets.connect
+        trust = ssl.create_default_context(cafile=str(self.cert))
+        trust.check_hostname = False
+        async with websockets.serve(echo, "127.0.0.1", 0, ssl=self.server_context,
+                                    subprotocols=["binary"], compression=None) as server:
+            port = server.sockets[0].getsockname()[1]
+
+            def upstream(uri, **kwargs):
+                return real_connect(f"wss://127.0.0.1:{port}/apiws", ssl=trust, **kwargs)
+
+            with patch("helper_server.websockets.connect", side_effect=upstream) as dial:
+                connection = await connect()
+                try:
+                    before = self.helper._relay_memory.used
+                    with self.assertRaises(HelperBusy):
+                        await connect()
+                    self.assertEqual(self.helper._relay_memory.used, before)
+                    self.assertEqual(dial.call_count, 1)
+                    payload = b'X' * (3 * STREAM_BUFFER_LIMIT + 1)
+                    await connection.send(payload)
+                    self.assertEqual(await asyncio.wait_for(connection.recv(), 3), payload)
+                finally:
+                    await connection.close()
+                await asyncio.wait_for(wait_empty(), 3)
+                connection = await connect()
+                await connection.close()
+                await asyncio.wait_for(wait_empty(), 3)
+                self.assertEqual(dial.call_count, 2)
 
     async def test_rejected_client_does_not_wait_for_tls_shutdown(self):
         helper = HelperServer('a' * 64)

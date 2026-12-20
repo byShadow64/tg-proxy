@@ -114,6 +114,42 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(totals["worker"], 3)
 
 
+class AdviceTest(unittest.TestCase):
+    def test_action_and_hint_follow_scope_without_mutating_probe_results(self):
+        def good(kind, media=None):
+            return d.ProbeResult(kind, "private", status="ok", error_code="", media=media)
+
+        def bad(kind, code, media=None):
+            return d.ProbeResult(kind, "private", status="error", error_code=code, media=media)
+
+        local = good("local")
+        for failures, action, hint in (
+            ((bad("helper", "helper_busy"),), "retry", "busy"),
+            ((bad("helper", "helper_expired"),), "retry", "helper_expired"),
+            ((bad("helper", "helper_route"),), "open_routes", "helper_access"),
+            ((bad("helper", "helper_rejected"),), "open_routes", "helper_access"),
+            ((bad("helper", "helper_registry"),), "retry", "registry"),
+            ((bad("helper", "helper_missing"),), "open_routes", "helper_missing"),
+            ((bad("helper", "tls"), bad("direct", "timeout")), "open_routes", "helper_tls"),
+            ((bad("direct", "tls"),), "retry", "tls"),
+            ((bad("worker", "dns"),), "retry", "dns"),
+            ((bad("worker", "http_rate_limited"),), "retry", "busy"),
+            ((bad("direct", "timeout"), bad("cf", "unreachable")), "retry", "network"),
+            ((good("direct", False), bad("helper", "timeout", True)), "open_telegram", "check_media"),
+            ((good("direct", True), bad("helper", "timeout", True)), "open_telegram", "alternative"),
+            ((good("cf"), bad("helper", "helper_busy")), "open_telegram", "alternative"),
+            ((good("direct"),), "open_telegram", "open_telegram"),
+        ):
+            with self.subTest(hint=hint):
+                rows = (local, *failures)
+                self.assertEqual(d.guidance(rows, "complete", True), (action, hint))
+                self.assertEqual(d.guidance(rows, "cancelled", True), ("retry", "retry"))
+                self.assertEqual(d.guidance(rows, "complete", False), ("start_proxy", "start_proxy"))
+                self.assertEqual(d.guidance((bad("local", "refused"), *failures), "complete", True),
+                                 ("retry", "local_failed"))
+        self.assertEqual(d.guidance((good("cf"),), "partial", True), ("retry", "local_pending"))
+
+
 class RunnerTest(unittest.TestCase):
     def run_probes(self, probes, connect, cancel=None, emit=None, **timing):
         with patch.object(d, "_build_probes", return_value=(probes, {})), \
@@ -210,6 +246,26 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(report.results[0].error_code, "connection")
         self.assertNotIn("PRIVATE", "\n".join(captured.output))
         self.assertNotIn("private.example", d.format_report(report))
+
+    def test_one_run_gives_redacted_busy_advice_without_a_retry_or_extra_connection(self):
+        from proxy.helper_conn import HelperBusy
+        probes = [d._Probe("local"), d._Probe("helper", host="private.example", dc=2)]
+        calls = []
+
+        async def connect(probe, _):
+            calls.append(probe.kind)
+            if probe.kind == "helper":
+                raise HelperBusy("PRIVATE PASSWORD")
+            return SimpleNamespace(close=AsyncMock(), writer=Mock())
+
+        with self.assertLogs("tg-diagnostics", logging.INFO) as captured:
+            report = self.run_probes(probes, connect)
+        self.assertCountEqual(calls, ["local", "helper"])
+        self.assertEqual(report.recommendation, "retry")
+        exported = d.format_report(report)
+        self.assertIn("code=helper_busy", exported)
+        for secret in ("PRIVATE", "private.example"):
+            self.assertNotIn(secret, exported + "".join(captured.output))
 
     def test_coverage_partial_is_honest_about_unchecked_candidates(self):
         async def connect(*_):
@@ -337,7 +393,10 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
             cert, key, fingerprint = _make_certificate(Path(tmp))
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cert, key)
-            for mode in ("ok", "no", "pin"):
+            replies = {"ok": b"OK", "no": b"NO", "busy": b"BZ", "expired": b"EX", "route": b"RT"}
+            expected = {"no": "helper_rejected", "busy": "helper_busy", "expired": "helper_expired",
+                        "route": "helper_route", "pin": "tls"}
+            for mode in (*replies, "pin"):
                 with self.subTest(mode=mode):
                     seen = []
                     finished = asyncio.Event()
@@ -346,7 +405,7 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                         try:
                             seen.append(await read_frame(reader, 1))
                             seen.append(await read_frame(reader, 1))
-                            await write_frame(writer, b"OK" if mode == "ok" else b"NO", 1)
+                            await write_frame(writer, replies[mode], 1)
                             await reader.read()
                         except (ConnectionError, asyncio.IncompleteReadError):
                             pass
@@ -368,8 +427,9 @@ class ProtocolTest(unittest.IsolatedAsyncioTestCase):
                             self.assertIsInstance(connection, HelperConnection)
                             await d._close_connection(connection)
                         else:
-                            with self.assertRaises(PermissionError if mode == "no" else ssl.SSLError):
+                            with self.assertRaises(ssl.SSLError if mode == "pin" else PermissionError) as raised:
                                 await d._attempt(probe, value)
+                            self.assertEqual(d._error_code(raised.exception, kind="helper"), expected[mode])
                         await asyncio.wait_for(finished.wait(), 1)
                         self.assertEqual(seen, [] if mode == "pin" else [b"a" * 64, b"kws2.web.telegram.org"])
                     finally:
@@ -413,8 +473,13 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("private.example", text)
 
     def test_error_codes_are_closed_categories(self):
+        from utils.helper_registry import RegistryError
+        self.assertEqual(d._error_code(PermissionError("secret"), kind="helper"), "helper_rejected")
+        for reason, expected in (("helper_not_found", "helper_missing"), ("lease_expired", "helper_expired"),
+                                 ("rate_limited", "http_rate_limited"), ("PRIVATE", "helper_registry")):
+            self.assertEqual(d._error_code(RegistryError(reason), kind="helper"), expected)
         cases = ((socket.gaierror("secret"), "dns"), (TimeoutError("secret"), "timeout"),
-            (ssl.SSLError("secret"), "tls"), (PermissionError("secret"), "helper_rejected"),
+            (ssl.SSLError("secret"), "tls"), (PermissionError("secret"), "permission"),
             (WsHandshakeError(403, "secret"), "http_forbidden"),
             (WsHandshakeError(429, "secret"), "http_rate_limited"),
             (WsHandshakeError(302, "secret"), "http_redirect"),

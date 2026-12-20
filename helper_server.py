@@ -42,6 +42,9 @@ DEFAULT_RELAY_MEMORY_MIB = 512
 WS_QUEUE_ALLOWANCE = 3
 UPLOAD_BUFFER_ALLOWANCE = 3
 BASE_UPLOAD_RESERVATION = UPLOAD_BUFFER_ALLOWANCE * STREAM_BUFFER_LIMIT
+# Leave room for one full registered upload, even in a mixed relay pool.
+UPLOAD_HEADROOM = UPLOAD_BUFFER_ALLOWANCE * MAX_REGISTERED_FRAME_SIZE - BASE_UPLOAD_RESERVATION
+UPLOAD_MEMORY_TIMEOUT = 2.0
 HEADER = struct.Struct(">I")
 _UPSTREAM_OPTIONS = {
     "subprotocols": ["binary"],
@@ -146,13 +149,17 @@ async def read_frame(reader: asyncio.StreamReader,
     if size > max_size:
         raise ValueError("frame_too_large")
     if reserve is not None:
-        reserve(size)
+        pending = reserve(size)
+        if inspect.isawaitable(pending):
+            await pending
     if allow_idle:
         body = bytearray()
         while len(body) < size:
             chunk = await asyncio.wait_for(reader.read(min(size - len(body), STREAM_BUFFER_LIMIT)), timeout)
             if not chunk:
                 raise asyncio.IncompleteReadError(bytes(body), size)
+            if len(chunk) == size:
+                return chunk
             body.extend(chunk)
         return bytes(body)
     return await asyncio.wait_for(reader.readexactly(size), timeout)
@@ -163,6 +170,17 @@ async def write_frame(writer: asyncio.StreamWriter, data: bytes,
     if len(data) > MAX_FRAME_SIZE:
         raise ValueError("frame_too_large")
     writer.write(HEADER.pack(len(data)))
+    if len(data) > STREAM_BUFFER_LIMIT:
+        # A private reply remains one wire frame. Limit queued TLS bytes while
+        # retaining a single deadline for the entire write.
+        async def send_body():
+            view = memoryview(data)
+            for offset in range(0, len(data), STREAM_BUFFER_LIMIT):
+                writer.write(view[offset:offset + STREAM_BUFFER_LIMIT])
+                await writer.drain()
+
+        await asyncio.wait_for(send_body(), timeout)
+        return
     writer.write(data)
     await asyncio.wait_for(writer.drain(), timeout)
 
@@ -184,14 +202,21 @@ class _RelayMemoryLimit(ValueError):
 
 
 class RelayMemory:
-    """Reserve shared frame memory without waiting or allocating it up front."""
+    """Reserve frame memory before opening a relay or reading a frame body."""
 
     def __init__(self, limit: int):
         self.limit = limit
         self.used = 0
+        self._waiting = deque()
 
     def reservation(self):
         return _MemoryReservation(self)
+
+    def _wake_next(self):
+        if self._waiting:
+            size, ready = self._waiting[0]
+            if not ready.done() and self.used + size <= self.limit:
+                ready.set_result(None)
 
 
 class _MemoryReservation:
@@ -208,9 +233,38 @@ class _MemoryReservation:
         self.budget.used += size
         self.size += size
 
+    def reserve_websocket(self, limit):
+        size = WS_QUEUE_ALLOWANCE * limit + BASE_UPLOAD_RESERVATION
+        if self.budget._waiting or self.budget.used + size + UPLOAD_HEADROOM > self.budget.limit:
+            raise _RelayMemoryLimit("relay_memory_limit")
+        self.reserve(size)
+
+    async def reserve_upload(self, frame_size):
+        # Each admitted connection can have at most one pending upload. Small
+        # messages already fit the base reservation and must never queue.
+        needed = UPLOAD_BUFFER_ALLOWANCE * frame_size - BASE_UPLOAD_RESERVATION
+        if needed <= 0:
+            return
+        budget = self.budget
+        if not budget._waiting and budget.used + needed <= budget.limit:
+            self.reserve(needed)
+            return
+        ready = asyncio.get_running_loop().create_future()
+        request = (needed, ready)
+        budget._waiting.append(request)
+        try:
+            await asyncio.wait_for(ready, UPLOAD_MEMORY_TIMEOUT)
+            self.reserve(needed)
+        except asyncio.TimeoutError:
+            raise _RelayMemoryLimit("relay_memory_limit") from None
+        finally:
+            budget._waiting.remove(request)
+            budget._wake_next()
+
     def __exit__(self, *exc):
         self.budget.used -= self.size
         self.size = 0
+        self.budget._wake_next()
 
 
 class HelperServer:
@@ -408,7 +462,14 @@ class HelperServer:
         # The WebSocket library can hold a queued and a partially decoded
         # frame before recv() runs. Reserve for those plus the current reply.
         with self._relay_memory.reservation() as websocket:
-            websocket.reserve(WS_QUEUE_ALLOWANCE * limit + BASE_UPLOAD_RESERVATION)
+            try:
+                websocket.reserve_websocket(limit)
+            except _RelayMemoryLimit:
+                # Only pre-ack TLS clients can receive a control reply. Never
+                # inject a busy marker into an established data stream.
+                if secure:
+                    await write_frame(writer, b"BZ", HANDSHAKE_TIMEOUT)
+                raise
             await self._relay_bounded(reader, writer, domain, secure, registry_device, limit)
 
     async def _relay_bounded(self, reader, writer, domain, secure, registry_device, limit):
@@ -432,8 +493,7 @@ class HelperServer:
                     with self._relay_memory.reservation() as upload:
                         payload = await read_frame(
                             reader, FRAME_TIMEOUT, allow_idle=True, max_size=limit,
-                            reserve=lambda size: upload.reserve(max(0, UPLOAD_BUFFER_ALLOWANCE * size
-                                                                     - BASE_UPLOAD_RESERVATION)),
+                            reserve=upload.reserve_upload,
                         )
                         if registry_device is not None:
                             if not payload:

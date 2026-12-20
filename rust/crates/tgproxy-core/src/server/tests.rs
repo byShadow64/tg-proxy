@@ -1,5 +1,5 @@
 use super::*;
-use crate::obfuscated::fixtures::{client_init, relay_peer};
+use crate::obfuscated::fixtures::{client_init, relay_peer, relay_peer_for_dc};
 use tokio::time::timeout;
 
 const SECRET: [u8; 16] = [0x5a; 16];
@@ -223,7 +223,9 @@ async fn background_idle_preserves_cipher_state_and_stop_cancels_a_blocked_write
     let count = Arc::new(AtomicU64::new(0));
     let observed = count.clone();
     let mut sessions = tokio::task::JoinSet::new();
-    sessions.spawn(async move { forward(source, destination, decode, encode, &count).await });
+    sessions.spawn(async move {
+        forward(source, destination, decode, encode, &count, Vec::new()).await
+    });
 
     for mut bytes in [*b"ping", *b"back"] {
         let expected = bytes;
@@ -342,6 +344,76 @@ async fn fixture(
         stop,
         tokio::spawn(server.run(signal)),
     )
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_seek_cancels_pending_setup_and_releases_the_next_dial() {
+    let dialer = Dialer::default();
+    let address = "127.0.0.1:443".parse().unwrap();
+    let (mut client, mut peer) = tokio::io::duplex(128);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let opening = dialer.connect(address, UPSTREAM_SETUP_TIMEOUT, async {
+        started.send(()).unwrap();
+        std::future::pending::<io::Result<()>>().await
+    });
+    let mut prefix = Vec::new();
+    peer.write_all(b"old media request").await.unwrap();
+    let start = Instant::now();
+    let (result, ()) = timeout(TEST_LIMIT, async {
+        tokio::join!(
+            setup_while_connected(&mut client, &mut prefix, opening),
+            async {
+                ready.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                peer.shutdown().await.unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(prefix.concat(), b"old media request");
+    let next = dialer.connect(address, UPSTREAM_SETUP_TIMEOUT, async { Ok(12) });
+    assert_eq!(timeout(TEST_LIMIT, next).await.unwrap(), Some(12));
+    // Virtual time includes the user's 60 ms before seeking. The next
+    // request must get the slot immediately, without a setup retry timer.
+    assert!(start.elapsed() < Duration::from_millis(65));
+}
+
+#[tokio::test]
+async fn media_tcp_fallback_forwards_early_bytes_and_later_input_once() {
+    timeout(TEST_LIMIT, async {
+        let (upstream, listen, stats, stop, server) = fixture(|_, _| true).await;
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        let (init, mut outgoing, _) = client_init(&SECRET, -2);
+        let mut early = *b"two earlier chunks";
+        outgoing.apply_keystream(&mut early);
+        client
+            .write_all(&[&init[..], &early].concat())
+            .await
+            .unwrap();
+        let (mut connection, _) = upstream.accept().await.unwrap();
+        let mut relay = [0; INIT_LEN];
+        connection.read_exact(&mut relay).await.unwrap();
+        let (mut incoming, _) = relay_peer_for_dc(&relay, -2);
+        connection.read_exact(&mut early).await.unwrap();
+        incoming.apply_keystream(&mut early);
+        assert_eq!(&early, b"two earlier chunks");
+        let mut later = *b"the next request";
+        outgoing.apply_keystream(&mut later);
+        client.write_all(&later).await.unwrap();
+        connection.read_exact(&mut later).await.unwrap();
+        incoming.apply_keystream(&mut later);
+        assert_eq!(&later, b"the next request");
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            stats.snapshot().bytes_up,
+            (early.len() + later.len()) as u64
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

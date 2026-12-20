@@ -12,6 +12,7 @@ import io.github.byshadow64.tgproxy.core.EngineConfig
 import io.github.byshadow64.tgproxy.core.EngineException
 import io.github.byshadow64.tgproxy.core.EngineFailureCode
 import io.github.byshadow64.tgproxy.core.RustProxyEngine
+import io.github.byshadow64.tgproxy.ui.ConnectionCheck
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
 import org.json.JSONArray
 import org.json.JSONObject
@@ -102,9 +103,20 @@ class DirectRuntimeInstrumentedTest {
                     AppRuntime.state.value.metrics.trafficHistory.any { it.receivedBytesPerSecond > 0 } &&
                         AppRuntime.state.value.metrics.trafficHistory.any { it.sentBytesPerSecond > 0 }
                 }
+                if (InstrumentationRegistry.getArguments().getString("connectionCheck") == "1") {
+                    scenario.onActivity { AppRuntime.checkConnection(ConnectionAvailability.OFFLINE) }
+                    assertEquals(ConnectionCheck.OFFLINE, AppRuntime.state.value.connectionCheck)
+                    scenario.onActivity { AppRuntime.checkConnection(ConnectionAvailability.AVAILABLE) }
+                    waitUntil("CONNECTION_CHECK_NOT_FINISHED") {
+                        AppRuntime.state.value.connectionCheck != ConnectionCheck.RUNNING
+                    }
+                    assertEquals(ConnectionCheck.PASSED, AppRuntime.state.value.connectionCheck)
+                    assertEquals(requireNotNull(before).port, AppRuntime.state.value.runningPort)
+                }
             } finally {
                 scenario.onActivity { it.stopService(Intent(it, ProxyService::class.java)) }
                 waitUntil("DIRECT_STOP_TIMEOUT") { AppRuntime.state.value.status == ProxyStatus.STOPPED && !serviceExists(context) }
+                assertEquals(null, AppRuntime.state.value.connectionCheck)
                 ServerSocket().use { it.reuseAddress = true; it.bind(InetSocketAddress("127.0.0.1", before!!.port)) }
                 listenerClosed = true
                 scenario.onActivity { AppRuntime.save(before!!.ui()) }

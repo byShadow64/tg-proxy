@@ -109,7 +109,13 @@ class RustProxyEngine(
         var known = 0
         while (generation == current) {
             val observed = RustProxyBridge.nativeAwaitActivity(current, known)
-            if (generation != current || observed < 0) return
+            if (generation != current) return
+            if (observed < 0) {
+                // Wake the service immediately. Its snapshot verifies whether
+                // the listener stopped before making any change to the UI.
+                emit(EventCode.STOPPED)
+                return
+            }
             if (observed != known) emit(if (observed > known) EventCode.CONNECTION_OPENED else EventCode.CONNECTION_CLOSED, observed)
             known = observed
         }

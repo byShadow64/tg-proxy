@@ -39,6 +39,8 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_FRAME_ALLOWANCE: usize = 3;
 const UPLOAD_BUFFER_ALLOWANCE: usize = 3;
 const BASE_UPLOAD_RESERVATION: usize = UPLOAD_BUFFER_ALLOWANCE * CHUNK_LIMIT;
+const UPLOAD_HEADROOM: usize =
+    UPLOAD_BUFFER_ALLOWANCE * REGISTERED_FRAME_LIMIT - BASE_UPLOAD_RESERVATION;
 
 /// Existing Helper token. The type intentionally has no `Debug` implementation.
 pub struct PrivateToken(Zeroizing<Vec<u8>>);
@@ -281,8 +283,14 @@ where
         DATA_FRAME_LIMIT
     };
     // Reserve capacity for WebSocket receive / assembly before it can read.
-    let _websocket =
-        admission.reserve_relay(WS_FRAME_ALLOWANCE * frame_limit + BASE_UPLOAD_RESERVATION)?;
+    let _websocket = match admission.reserve_websocket(
+        WS_FRAME_ALLOWANCE * frame_limit + BASE_UPLOAD_RESERVATION,
+        UPLOAD_HEADROOM,
+    ) {
+        Ok(grant) => grant,
+        Err(_) if require_ack => return write_frame(stream, b"BZ", HANDSHAKE_TIMEOUT).await,
+        Err(error) => return Err(error),
+    };
     let (mut upstream, response) = timeout(HANDSHAKE_TIMEOUT, async {
         let transport = connect(route).await?;
         let mut request = format!("wss://{}{ROUTE_PATH}", route.domain())
@@ -345,7 +353,7 @@ where
         loop {
             let (payload, _buffered) =
                 read_relay_data(&mut client_read, phase, FRAME_TIMEOUT, |size| {
-                    admission.reserve_relay(
+                    admission.reserve_upload(
                         (UPLOAD_BUFFER_ALLOWANCE * size).saturating_sub(BASE_UPLOAD_RESERVATION),
                     )
                 })
@@ -422,6 +430,37 @@ mod tests {
     use super::*;
     use tokio::io::duplex;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn busy_reply_is_only_sent_on_authenticated_v2_before_upstream_dial() {
+        let memory = Admission::with_relay_memory_mib(96).unwrap();
+        let live = memory.reserve_relay(45 * 1024 * 1024).unwrap();
+        let route = Route::parse(b"kws2.web.telegram.org", HelperProtocol::TlsV2).unwrap();
+        let (mut client, mut relay_io) = duplex(16);
+        let no_dial = |_| -> std::future::Ready<io::Result<tokio::io::DuplexStream>> {
+            panic!("busy relay must not dial upstream")
+        };
+        relay_to_upstream(&mut relay_io, route, None, true, &memory, no_dial)
+            .await
+            .unwrap();
+        let response = read_frame(&mut client, FramePhase::Data, HANDSHAKE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(response, b"BZ");
+        let error = relay_to_upstream(&mut relay_io, route, None, false, &memory, no_dial)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        drop(relay_io);
+        let mut extra = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut extra)
+            .await
+            .unwrap();
+        assert!(extra.is_empty());
+        assert!(memory.reserve_relay(51 * 1024 * 1024).is_ok());
+        drop(live);
+        assert!(memory.reserve_relay(96 * 1024 * 1024).is_ok());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn quiet_relay_preserves_partial_frames_and_answers_peer_ping() {

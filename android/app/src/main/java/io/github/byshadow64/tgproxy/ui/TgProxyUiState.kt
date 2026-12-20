@@ -120,6 +120,7 @@ data class TgProxyUiState(
     val hasSavedSettings: Boolean = false,
     val helperRecoveryId: Long? = null,
     val checkingHelper: Boolean = false,
+    val connectionCheck: ConnectionCheck? = null,
     val isSaving: Boolean = false,
     val pairingStatus: PairingStatus = PairingStatus.IDLE,
     val pairingMessage: String? = null,
@@ -132,6 +133,7 @@ data class TgProxyUiState(
 )
 
 data class TgProxyActions(
+    val onCheckConnection: () -> Unit = {},
     val onFeedbackConsumed: (Long) -> Unit = {},
     val onCheckUpdate: () -> Unit = {},
     val onStableChannel: (Boolean) -> Unit = {},

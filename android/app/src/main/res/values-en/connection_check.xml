@@ -1,0 +1,12 @@
+<resources>
+    <string name="check_connection">Check connection</string>
+    <string name="check_running">Checking chat and media servers…</string>
+    <string name="check_stopped">The proxy is stopped. Start it in Overview and check again.</string>
+    <string name="check_offline">No network connection. Turn on Wi-Fi or mobile data.</string>
+    <string name="check_local">The local proxy did not respond. Restart it in Overview.</string>
+    <string name="check_chat">Media is reachable but the chat server did not respond. Reconnect the proxy and check again.</string>
+    <string name="check_media">Chat is reachable but the media server did not respond. Try another network or check your Helper settings in Routes.</string>
+    <string name="check_no_reply">The local proxy is reachable but Telegram did not respond. Try another network or connect a Helper in Routes.</string>
+    <string name="check_helper">Telegram did not respond through Helper. Check the Helper address or enable automatic routing in Routes.</string>
+    <string name="check_passed">Both chat and media servers responded. If Telegram still cannot connect, tap “Open in Telegram” in Overview.</string>
+</resources>

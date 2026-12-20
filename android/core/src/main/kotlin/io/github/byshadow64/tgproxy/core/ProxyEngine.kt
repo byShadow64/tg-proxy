@@ -195,10 +195,20 @@ class ProxyEngine internal constructor(
                 } catch (_: RejectedExecutionException) { /* Bounded best-effort keepalive; never block the deadline watchdog. */ }
             }
             synchronized(this) {
-                // Only established streams with no outstanding operation may back off.
-                // Setup and proactive Ping/Pong retain the original 100 ms cadence.
-                val idle = sessions.all { transports[it]?.proactivePing == false && !it.hasDeadline() }
-                scheduleWatchdog(if (idle) IDLE_WATCHDOG_MS else WATCHDOG_MS)
+                // Idle relays need a wakeup for their next Ping or missing Pong,
+                // not ten wakeups per second for the whole connection lifetime.
+                var interval = IDLE_WATCHDOG_MS
+                val checkedAt = System.nanoTime()
+                for (io in sessions) {
+                    val transport = transports[io]
+                    if (transport == null || io.hasDeadline()) {
+                        interval = WATCHDOG_MS
+                        break
+                    }
+                    val due = TimeUnit.NANOSECONDS.toMillis(transport.keepAliveDelayNanos(checkedAt))
+                    interval = minOf(interval, due.coerceAtLeast(WATCHDOG_MS))
+                }
+                scheduleWatchdog(interval)
             }
         }
 
@@ -272,6 +282,7 @@ class ProxyEngine internal constructor(
             var clientDisconnected = false
             var relayWritten = false
             var upstreamClosedBeforeReply = false
+            var interruptedTransfer = false
             fun sentClientPacket() = synchronized(replyGate) {
                 if (!firstReplySeen && !firstReplyArmed) {
                     flow?.sentFirstPacket()
@@ -407,13 +418,17 @@ class ProxyEngine internal constructor(
                         // A reset can arrive immediately after the relay init, before the
                         // client has sent enough to arm the first-reply watchdog. Treat it
                         // like upstream EOF, but never penalize a locally cancelled session.
-                        if (!io.closed) upstreamClosedBeforeReply = true
+                        if (!io.closed) {
+                            upstreamClosedBeforeReply = true
+                            interruptedTransfer = failure is java.io.IOException
+                        }
                         throw failure
                     }
                     if (data == null) {
                         if (!io.closed) {
                             upstreamClosedBeforeReply = true
-                            if (synchronized(replyGate) { !firstReplySeen }) emit(
+                            interruptedTransfer = connected.incompleteFrame
+                            if (synchronized(replyGate) { !firstReplySeen && !clientDisconnected }) emit(
                                 EventCode.UPSTREAM_UNAVAILABLE, handshake, route, EngineStage.FIRST_REPLY,
                                 selected = (connected as? RoutedTransport)?.route,
                             )
@@ -422,16 +437,26 @@ class ProxyEngine internal constructor(
                     }
                     val substantive = data.isNotEmpty() && connected.substantiveReply(data)
                     val readEnd = if (selection != null && substantive) System.nanoTime() else 0L
-                    if (substantive) synchronized(replyGate) {
-                        if (!firstReplySeen) {
+                    val first = substantive && synchronized(replyGate) {
+                        if (firstReplySeen) false else {
                             firstReplySeen = true; io.receivedFirstReply()
-                            (connected as? RoutedTransport)?.confirmedResponse()
+                            true
                         }
                     }
                     val encrypted = crypto.clientEncrypt.update(crypto.telegramDecrypt.update(data))
-                    io.operation("client-write", WRITE_TIMEOUT_MS) { output.write(encrypted); output.flush() }
+                    try {
+                        io.operation("client-write", WRITE_TIMEOUT_MS) { output.write(encrypted); output.flush() }
+                    } catch (_: java.io.IOException) {
+                        // On seek the first sign of local cancellation may be a failed
+                        // Quick ACK write, before the upload thread sees the reset.
+                        synchronized(replyGate) {
+                            if (!io.timedOut || io.failureStage == EngineStage.WRITE) clientDisconnected = true
+                        }
+                        break
+                    }
                     down.addAndGet(data.size.toLong())
                     if (substantive) {
+                        if (first) (connected as? RoutedTransport)?.confirmedResponse()
                         networkReplies.delivered(handshake.media, route, data.size)
                         selection?.delivered(data.size, readStart, readEnd)
                     }
@@ -443,6 +468,11 @@ class ProxyEngine internal constructor(
                         (firstReplyArmed || upstreamClosedBeforeReply || (!relayWritten && !io.closed))) {
                         (transport as? RoutedTransport)?.failedFirstReply()
                         if (!closing) flow?.failedFirstReply()
+                    } else if (firstReplySeen && !closing && !clientDisconnected) {
+                        // Only an upstream reset, truncated frame or frame timeout
+                        // counts. A seek or slow loopback writer is not route loss.
+                        val expired = io.timedOut && io.failureStage == EngineStage.FRAME_PROGRESS
+                        if (expired || interruptedTransfer) flow?.upstreamInterrupted(expired)
                     }
                 }
                 try { transport?.close() } catch (_: Exception) {}; finish(io)

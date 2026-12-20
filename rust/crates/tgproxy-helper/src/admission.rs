@@ -3,8 +3,10 @@ use std::{
     io,
     net::IpAddr,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
 const GLOBAL_LIMIT: usize = 256;
 const IP_LIMIT: usize = 32;
@@ -55,6 +57,39 @@ impl Admission {
         Arc::clone(&self.relay_memory)
             .try_acquire_many_owned(kib)
             .map_err(|_| relay_memory_limit())
+    }
+
+    pub(crate) fn reserve_websocket(
+        &self,
+        bytes: usize,
+        headroom: usize,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        // Check headroom atomically across listeners. Only the WebSocket's
+        // share stays reserved, leaving the rest available to live uploads.
+        let mut grant = self.reserve_relay(bytes + headroom)?;
+        grant
+            .split(bytes.div_ceil(1024))
+            .ok_or_else(relay_memory_limit)
+    }
+
+    pub(crate) async fn reserve_upload(
+        &self,
+        bytes: usize,
+    ) -> io::Result<Option<OwnedSemaphorePermit>> {
+        if bytes == 0 {
+            return Ok(None); // small frames use the session's pre-reserved space
+        }
+        let kib = u32::try_from(bytes.div_ceil(1024)).map_err(|_| relay_memory_limit())?;
+        // Tokio's FIFO semaphore removes cancelled waiters automatically.
+        // At most one upload per admitted relay can be waiting here.
+        timeout(
+            Duration::from_secs(2),
+            Arc::clone(&self.relay_memory).acquire_many_owned(kib),
+        )
+        .await
+        .map_err(|_| relay_memory_limit())?
+        .map(Some)
+        .map_err(|_| relay_memory_limit())
     }
 
     /// Returns a permit immediately, or refuses the connection without queuing.
@@ -109,6 +144,29 @@ mod tests {
         assert!(listener.reserve_relay(48 * 1024 * 1024).is_ok());
         drop(other);
         assert!(admission.reserve_relay(96 * 1024 * 1024).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_pressure_keeps_headroom_and_returns_cancelled_and_timed_out_grants() {
+        const MIB: usize = 1024 * 1024;
+        let admission = Admission::with_relay_memory_mib(96).unwrap();
+        let first = admission.reserve_websocket(90 * MIB, 6 * MIB).unwrap();
+        assert!(admission.reserve_websocket(1, 6 * MIB).is_err());
+        let upload = admission.reserve_upload(6 * MIB).await.unwrap();
+        let listener = admission.clone();
+        let pending = tokio::spawn(async move { listener.reserve_upload(3 * MIB).await });
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        assert!(admission.reserve_upload(0).await.unwrap().is_none());
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let started = tokio::time::Instant::now();
+        assert!(admission.reserve_upload(1).await.is_err());
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        drop(upload);
+        assert!(admission.reserve_upload(6 * MIB).await.is_ok());
+        drop(first);
+        assert!(admission.reserve_relay(96 * MIB).is_ok());
     }
 
     #[test]

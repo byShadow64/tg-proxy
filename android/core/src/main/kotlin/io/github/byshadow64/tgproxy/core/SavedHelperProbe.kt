@@ -98,7 +98,7 @@ object SavedHelperProbe {
 
     private const val RES_PQ = 0x05162463
     private const val VECTOR = 0x1cb5c415
-    private const val MAX_REPLY_BYTES = 4096
+    internal const val MAX_REPLY_BYTES = 4096
 
     private fun exchange(helper: HelperTransport, checkActive: () -> Unit) {
         val init = Obfuscated2.relayInit(CHAT_DC, TransportProtocol.PADDED_INTERMEDIATE)
@@ -106,15 +106,10 @@ object SavedHelperProbe {
         val reverse = init.copyOfRange(8, 56).reversedArray()
         val down = StreamCipher(reverse.copyOfRange(0, 32), reverse.copyOfRange(32, 48))
         val nonce = ByteArray(16).also(SecureRandom()::nextBytes)
-        val now = System.currentTimeMillis()
-        val messageId = ((now / 1000) shl 32) or ((((now % 1000) shl 32) / 1000) and -4L)
-        // Padded intermediate framing, auth_key_id = 0, unencrypted MTProto message.
-        val packet = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(40).putLong(0L).putLong(messageId).putInt(20).putInt(0xbe7e8ef1.toInt()).put(nonce).array()
         checkActive()
         helper.send(init)
         checkActive()
-        helper.send(up.update(packet))
+        helper.send(up.update(request(nonce)))
 
         // Helper frames and TLS reads need not align with the MTProto length prefix or body.
         val reply = ByteBuffer.allocate(4 + MAX_REPLY_BYTES).order(ByteOrder.LITTLE_ENDIAN)
@@ -134,7 +129,15 @@ object SavedHelperProbe {
         validateResponse(ByteBuffer.wrap(reply.array(), 4, expectedBytes - 4).order(ByteOrder.LITTLE_ENDIAN), nonce)
     }
 
-    private fun validateResponse(reply: ByteBuffer, nonce: ByteArray) {
+    internal fun request(nonce: ByteArray): ByteArray {
+        val now = System.currentTimeMillis()
+        val messageId = ((now / 1000) shl 32) or ((((now % 1000) shl 32) / 1000) and -4L)
+        // Padded intermediate framing, auth_key_id = 0, unencrypted MTProto message.
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(40).putLong(0L).putLong(messageId).putInt(20).putInt(0xbe7e8ef1.toInt()).put(nonce).array()
+    }
+
+    internal fun validateResponse(reply: ByteBuffer, nonce: ByteArray) {
         if (reply.long != 0L || (reply.long and 1L) == 0L) throw ProtocolException()
         val bodySize = reply.int
         if (bodySize !in 48..reply.remaining() || bodySize % 4 != 0 || reply.remaining() - bodySize > 15)

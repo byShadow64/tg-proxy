@@ -65,6 +65,146 @@ class AutomaticRoutePlannerTest {
         assertEquals(Path.PRIMARY, sample(media, 10))
     }
 
+    @Test fun delayedFirstReplyFailureCannotSuppressNewerSuccessAtSameClockTick() {
+        sample(chat, 10)
+        sample(chat, 100)
+        SessionIo().use { io ->
+            val slow = planner.connect(chat, io) { _, _, _ -> Idle() }
+            assertEquals(Path.DIRECT, slow.path)
+            slow.sentFirstPacket()
+            assertEquals(Path.DIRECT, sample(chat, 0))
+            slow.failedFirstReply()
+            assertEquals(Path.DIRECT, sample(chat, 10))
+        }
+    }
+
+    @Test fun delayedSetupFailureDoesNotRemoveConfirmedPreferredPath() {
+        sample(chat, 10)
+        sample(chat, 100)
+        SessionIo().use { io ->
+            val fallback = planner.connect(chat, io) { path, _, _ ->
+                if (path == Path.DIRECT) {
+                    assertEquals(Path.DIRECT, sample(chat, 15))
+                    throw ConnectException()
+                }
+                Idle()
+            }
+            assertEquals(Path.PRIMARY, fallback.path)
+            assertEquals(Path.DIRECT, sample(chat, 10))
+        }
+    }
+
+    @Test fun simultaneousColdMediaDialsAreBalancedWithoutDuplicatingPayload() {
+        SessionIo().use { io ->
+            val opened = List(8) { planner.connect(media, io) { _, _, _ -> Idle() } }
+            assertEquals(List(4) { listOf(Path.DIRECT, Path.PRIMARY) }.flatten(), opened.map { it.path })
+            assertTrue(opened.none { (it.transport as Idle).closed })
+        }
+    }
+
+    private fun AutomaticRoutePlanner.Flow.chunk(ms: Long) {
+        val start = time
+        advance(ms)
+        delivered(64 * 1024, start, time)
+    }
+
+    private fun mediaFlow(io: SessionIo, latency: Long, chunkMs: Long): AutomaticRoutePlanner.Flow =
+        planner.connect(media, io) { _, _, _ -> Idle() }.also { flow ->
+            flow.sentFirstPacket()
+            advance(latency)
+            flow.delivered(32, 0, time)
+            repeat(2) { flow.chunk(chunkMs) }
+        }
+
+    @Test fun aSmallMediaBurstCanFavorFasterTransferOverLowerLatency() {
+        SessionIo().use { io ->
+            assertEquals(Path.DIRECT, mediaFlow(io, 20, 100).path)
+            assertEquals(Path.PRIMARY, mediaFlow(io, 80, 5).path)
+            assertEquals(Path.PRIMARY, sample(media, 80))
+        }
+    }
+
+    @Test fun twoMidTransferStallsMoveOnlyNewSessionsAndRecoveryUsesOneTrial() {
+        SessionIo().use { io ->
+            val slow = mediaFlow(io, 10, 5)
+            assertEquals(Path.PRIMARY, mediaFlow(io, 100, 25).path)
+            slow.chunk(2_000)
+            // A seek or an isolated pause must not dislodge the winner.
+            assertEquals(Path.DIRECT, planner.connect(media, io) { _, _, _ -> Idle() }.path)
+            repeat(2) { slow.chunk(5) }
+            slow.chunk(2_000)
+            assertEquals(Path.PRIMARY, sample(media, 100))
+            assertFalse((slow.transport as Idle).closed)
+            advance(30_001)
+            val trial = planner.connect(media, io) { _, _, _ -> Idle() }
+            assertEquals(Path.DIRECT, trial.path)
+            repeat(3) { assertEquals(Path.PRIMARY, sample(media, 100)) }
+            trial.sentFirstPacket()
+            advance(5)
+            trial.delivered(32, 0, time)
+            assertEquals(Path.DIRECT, sample(media, 5))
+        }
+    }
+
+    @Test fun idleAndClientBackpressureDoNotCountAsUpstreamStalls() {
+        SessionIo().use { io ->
+            val flow = mediaFlow(io, 10, 5)
+            mediaFlow(io, 100, 25)
+            repeat(2) {
+                advance(2_000) // Local write was blocked between reads.
+                flow.chunk(2_000)
+                repeat(2) { flow.chunk(5) }
+                flow.chunk(11_000) // A break between requests.
+                repeat(2) { flow.chunk(5) }
+            }
+            assertEquals(Path.DIRECT, sample(media, 10))
+        }
+    }
+
+    @Test fun resetsDuringTwoTransfersPreferAnotherPathButKeepTheFirstAsFallback() {
+        SessionIo().use { io ->
+            mediaFlow(io, 10, 5).upstreamInterrupted(false)
+            mediaFlow(io, 100, 25)
+            val second = mediaFlow(io, 10, 5)
+            assertEquals(Path.DIRECT, second.path)
+            second.upstreamInterrupted(false)
+            val attempts = mutableListOf<Path>()
+            val recovered = planner.connect(media, io) { path, _, _ ->
+                attempts += path
+                if (path == Path.PRIMARY) throw ConnectException()
+                Idle()
+            }
+            assertEquals(listOf(Path.PRIMARY, Path.DIRECT), attempts)
+            assertEquals(Path.DIRECT, recovered.path)
+        }
+    }
+
+    @Test fun busyPrimaryFallsBackAndReturnsGraduallyAfterCooldown() {
+        SessionIo().use { io ->
+            val chosen = planner.connect(media, io) { path, _, _ ->
+                when (path) {
+                    Path.DIRECT -> throw ConnectException()
+                    Path.PRIMARY -> throw HelperRejectedException(EventCode.HELPER_BUSY)
+                    Path.BACKUP -> Idle()
+                }
+            }
+            assertEquals(Path.BACKUP, chosen.path)
+            chosen.sentFirstPacket()
+            chosen.delivered(10, time, time)
+            advance(30_001)
+            val trials = List(2) { planner.connect(media, io) { _, _, _ -> Idle() } }
+            assertEquals(setOf(Path.PRIMARY, Path.DIRECT), trials.map { it.path }.toSet())
+            repeat(4) { assertEquals(Path.BACKUP, sample(media, 15)) }
+            trials.single { it.path == Path.PRIMARY }.apply {
+                sentFirstPacket()
+                advance(50)
+                delivered(10, time, time)
+            }
+            assertEquals(Path.PRIMARY, sample(media, 45))
+            assertFalse((chosen.transport as Idle).closed)
+        }
+    }
+
     @Test fun onlyRecentHintsCrossNetworkChangesAndStaleSessionsCannotOverwriteThem() {
         sample(chat, 220)
         sample(chat, 30)

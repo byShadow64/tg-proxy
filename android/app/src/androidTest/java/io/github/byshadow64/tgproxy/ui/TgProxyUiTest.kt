@@ -1338,8 +1338,12 @@ class TgProxyUiTest {
     @Test
     fun helpQuickStartAndOptionalTopicsLeadToExistingActions() {
         var connections = 0
-        render(actions = TgProxyActions(onConnectHelperIp = { connections++ }))
+        var checks = 0
+        render(actions = TgProxyActions(onConnectHelperIp = { connections++ }, onCheckConnection = { checks++ }))
         compose.onNodeWithTag("nav_3").performClick()
+        compose.runOnIdle { assertEquals(0, checks) }
+        compose.onNodeWithTag("connection_check").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(1, checks) }
         compose.onNodeWithTag("help_start_steps").assertExists()
         compose.onNodeWithTag("import_link_help").assertDoesNotExist()
         compose.onNodeWithTag("help_battery").assertDoesNotExist()

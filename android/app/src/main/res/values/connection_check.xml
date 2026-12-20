@@ -1,0 +1,12 @@
+<resources>
+    <string name="check_connection">Проверить соединение</string>
+    <string name="check_running">Проверяем доступ к чатам и медиа…</string>
+    <string name="check_stopped">Прокси не запущен. Запустите его в разделе «Обзор» и повторите проверку.</string>
+    <string name="check_offline">Нет подключения к сети. Включите Wi-Fi или мобильный интернет.</string>
+    <string name="check_local">Локальный прокси не ответил. Перезапустите его в разделе «Обзор».</string>
+    <string name="check_chat">Медиа доступны, но сервер чатов не ответил. Переподключите прокси и повторите проверку.</string>
+    <string name="check_media">Чаты доступны, но сервер медиа не ответил. Попробуйте другую сеть или проверьте настройки Helper в разделе «Связь».</string>
+    <string name="check_no_reply">Локальный прокси доступен, но ответа Telegram нет. Попробуйте другую сеть или подключите Helper в разделе «Связь».</string>
+    <string name="check_helper">Через Helper нет ответа Telegram. Проверьте адрес Helper или включите автовыбор маршрута в разделе «Связь».</string>
+    <string name="check_passed">Серверы чатов и медиа ответили. Если Telegram всё ещё не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
+</resources>

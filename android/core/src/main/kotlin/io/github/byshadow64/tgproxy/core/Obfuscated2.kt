@@ -51,7 +51,16 @@ internal object Obfuscated2 {
         relayInit(if (handshake.media) -handshake.dc else handshake.dc, handshake.protocol, entropy)
 
     fun relayInit(signedDc: Int, protocol: TransportProtocol,
-                  entropy: (Int) -> ByteArray = { ByteArray(it).also(random::nextBytes) }): ByteArray {
+                  entropy: (Int) -> ByteArray = { ByteArray(it).also(random::nextBytes) }): ByteArray =
+        createInit(signedDc, protocol, entropy, null)
+
+    fun localProbeInit(media: Boolean, secret: ByteArray) = createInit(
+        if (media) -2 else 2, TransportProtocol.PADDED_INTERMEDIATE,
+        { ByteArray(it).also(random::nextBytes) }, secret,
+    )
+
+    private fun createInit(signedDc: Int, protocol: TransportProtocol, entropy: (Int) -> ByteArray,
+                           localSecret: ByteArray?): ByteArray {
         val init: ByteArray
         while (true) {
             val candidate = entropy(64)
@@ -63,7 +72,7 @@ internal object Obfuscated2 {
         }
         val key = init.copyOfRange(8, 40)
         val iv = init.copyOfRange(40, 56)
-        val encrypted = StreamCipher(key, iv).update(init)
+        val encrypted = StreamCipher(if (localSecret == null) key else hash(key + localSecret), iv).update(init)
         val tail = ByteArray(8)
         for (i in 0..3) tail[i] = protocol.tag.toByte()
         tail[4] = signedDc.toByte(); tail[5] = (signedDc shr 8).toByte()

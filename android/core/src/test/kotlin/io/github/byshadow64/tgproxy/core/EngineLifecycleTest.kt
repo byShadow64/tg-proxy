@@ -235,6 +235,11 @@ class EngineLifecycleTest {
     }
 
     @Test fun onlyQuietEstablishedSocketsBackOffAndChildDeadlinesWakeTheWatchdog() {
+        verifyWatchdog(false)
+        verifyWatchdog(true)
+    }
+
+    private fun verifyWatchdog(proactive: Boolean) {
         val port = freePort()
         val secret = "09".repeat(16)
         val connected = java.util.concurrent.CompletableFuture<SessionIo>()
@@ -242,6 +247,9 @@ class EngineLifecycleTest {
         val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { _, io ->
             object : BinaryTransport {
                 override fun send(bytes: ByteArray) { connected.complete(io) }
+                override val proactivePing = proactive
+                override fun keepAliveDelayNanos(nowNanos: Long) =
+                    if (proactive) TimeUnit.SECONDS.toNanos(30) else Long.MAX_VALUE
                 override fun receive(): ByteArray? { release.await(); return null }
                 override fun close() { io.close() }
             }
@@ -256,6 +264,7 @@ class EngineLifecycleTest {
                     quiet.getOutputStream().write(clientInit(hex(secret), TransportProtocol.INTERMEDIATE, 2))
                     val io = connected.get(2, TimeUnit.SECONDS)
                     await { interval() == IDLE_WATCHDOG_MS }
+                    assertEquals(5_000L, interval())
                     io.child().use { child ->
                         child.operation("connect", 100) {
                             assertEquals("A short operation must wake the timer before blocking", 100L, interval())

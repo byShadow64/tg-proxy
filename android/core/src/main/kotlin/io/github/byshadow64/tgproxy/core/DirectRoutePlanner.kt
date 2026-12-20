@@ -13,13 +13,18 @@ internal enum class DirectStrategy { OFFICIAL_DNS, FIXED_IP, FRONTED_IP, RELAY_W
 internal data class DirectRoute(val dc: Int, val media: Boolean, val domain: String, val host: String, val strategy: DirectStrategy)
 
 /** Only authenticated setup races; client init/payload is sent once to the selected winner. */
-internal class RoutedTransport(val delegate: BinaryTransport, val route: DirectRoute, private val planner: DirectRoutePlanner, private val networkGeneration: Long) : BinaryTransport {
-    fun confirmedResponse() = planner.confirm(route, networkGeneration)
-    fun failedFirstReply() = planner.fail(route, networkGeneration)
+internal class RoutedTransport(
+    val delegate: BinaryTransport, val route: DirectRoute, private val planner: DirectRoutePlanner,
+    private val networkGeneration: Long, private val dialId: Long,
+) : BinaryTransport {
+    fun confirmedResponse() = planner.confirm(route, networkGeneration, dialId)
+    fun failedFirstReply() = planner.fail(route, networkGeneration, dialId = dialId)
     override fun send(bytes: ByteArray) = delegate.send(bytes)
     override fun receive() = delegate.receive()
     override fun substantiveReply(chunk: ByteArray) = delegate.substantiveReply(chunk)
+    override val incompleteFrame get() = delegate.incompleteFrame
     override val proactivePing get() = delegate.proactivePing
+    override fun keepAliveDelayNanos(nowNanos: Long) = delegate.keepAliveDelayNanos(nowNanos)
     override fun claimKeepAlive(nowNanos: Long) = delegate.claimKeepAlive(nowNanos)
     override fun keepAlive() = delegate.keepAlive()
     override fun close() = delegate.close()
@@ -30,7 +35,7 @@ internal class DirectRoutePlanner(
     private val now: () -> Long = System::nanoTime,
     private val setupTimeoutMillis: Long = 8_000,
     private val useRelays: Boolean = true,
-    private val hedgeMillis: Long = 150,
+    private val hedgeMillis: Long? = null,
     private val setupNowNanos: () -> Long = System::nanoTime,
     private val onAttemptFailure: (DirectRoute, EngineStage?) -> Unit = { _, _ -> },
 ) : AutoCloseable {
@@ -38,6 +43,8 @@ internal class DirectRoutePlanner(
         WebSocketTransport.connect(route.host, route.domain, io, sni = if (route.strategy == DirectStrategy.FRONTED_IP) "sprinthost.ru" else null)
     }
     private val preferred = mutableMapOf<Pair<Int, Boolean>, DirectRoute>()
+    private var sequence = 0L
+    private val confirmed = mutableMapOf<DirectRoute, Long>()
     private val failedUntil = mutableMapOf<DirectRoute, Long>()
     private val relayLimitedUntil = mutableMapOf<String, Long>()
     private var relayOffset = 0
@@ -45,6 +52,7 @@ internal class DirectRoutePlanner(
     @Synchronized fun networkChanged(replaced: Boolean = true) {
         networkGeneration++
         preferred.clear()
+        confirmed.clear()
         failedUntil.clear()
         if (replaced) relayLimitedUntil.clear()
     }
@@ -62,7 +70,9 @@ internal class DirectRoutePlanner(
 
     fun connect(handshake: ClientHandshake, io: SessionIo, budgetMillis: Long = setupTimeoutMillis): RoutedTransport =
         io.operation("route-setup", minOf(budgetMillis, setupTimeoutMillis).toInt()) {
-        val (generation, routes) = synchronized(this) { networkGeneration to plan(handshake).take(4) }
+        val (generation, routes, dialId) = synchronized(this) {
+            Triple(networkGeneration, plan(handshake), ++sequence)
+        }
         val completed = ArrayBlockingQueue<FutureTask<Attempt>>(4)
         val attempts = mutableListOf<Attempt>()
         val deadline = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(minOf(budgetMillis, setupTimeoutMillis))
@@ -74,7 +84,8 @@ internal class DirectRoutePlanner(
             attempt.failureReported = true
             synchronized(this) {
                 if (generation != networkGeneration) return
-                fail(attempt.route, generation, rateLimited)
+                if (!rateLimited && (confirmed[attempt.route] ?: 0L) > dialId) return
+                fail(attempt.route, generation, rateLimited, dialId)
             }
             try { onAttemptFailure(attempt.route, attempt.io.failureStage) } catch (_: Exception) {}
         }
@@ -110,7 +121,14 @@ internal class DirectRoutePlanner(
                     attempts += attempt
                     try { executor.execute(attempt.task); running++ }
                     catch (failure: RejectedExecutionException) { attempt.io.close(); last = failure }
-                    nextLaunch = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(hedgeMillis)
+                    // Give cold media a head start on the existing strict TLS fallback.
+                    // Keep the normal delay on a proven route or a busy dial queue.
+                    val hedge = hedgeMillis ?: if (handshake.media && next == 1 &&
+                        attempt.route.strategy == DirectStrategy.OFFICIAL_DNS &&
+                        routes.getOrNull(next)?.strategy == DirectStrategy.FIXED_IP && executor.queue.isEmpty() &&
+                        synchronized(this) { preferred[handshake.dc to true] == null }
+                    ) 75L else 150L
+                    nextLaunch = setupNowNanos() + TimeUnit.MILLISECONDS.toNanos(hedge)
                 }
                 if (running == 0 && next == routes.size) throw last
                 val untilHedge = if (next < routes.size) (nextLaunch - setupNowNanos()).coerceAtLeast(1) else remaining
@@ -124,7 +142,7 @@ internal class DirectRoutePlanner(
                         throw java.net.SocketTimeoutException()
                     }
                     result.io.activateTransfer(); selected = result
-                    return@operation RoutedTransport(result.transport.get()!!, result.route, this, generation)
+                    return@operation RoutedTransport(result.transport.get()!!, result.route, this, generation, dialId)
                 } catch (failure: java.util.concurrent.ExecutionException) {
                     last = failure.cause as? Exception ?: java.io.IOException()
                     attempts.firstOrNull { it.task === task }?.let {
@@ -148,12 +166,22 @@ internal class DirectRoutePlanner(
         }
     }
 
-    @Synchronized fun confirm(route: DirectRoute, generation: Long = networkGeneration) {
+    @Synchronized fun confirm(route: DirectRoute, generation: Long = networkGeneration, dialId: Long? = null) {
         if (generation != networkGeneration) return
-        preferred[route.dc to route.media] = route; failedUntil.remove(route)
+        val id = dialId ?: ++sequence
+        if ((confirmed[route] ?: 0L) > id) return
+        confirmed[route] = id
+        val target = route.dc to route.media
+        if ((preferred[target]?.let { confirmed[it] } ?: 0L) <= id) preferred[target] = route
+        failedUntil.remove(route)
     }
-    @Synchronized fun fail(route: DirectRoute, generation: Long = networkGeneration, rateLimited: Boolean = false) {
+    @Synchronized fun fail(
+        route: DirectRoute, generation: Long = networkGeneration, rateLimited: Boolean = false, dialId: Long = Long.MAX_VALUE,
+    ) {
         if (generation != networkGeneration) return
+        // A delayed setup failure or missing first reply must not revoke a newer
+        // real response. Explicit HTTP 429 always retains its host-wide scope.
+        if (!rateLimited && (confirmed[route] ?: 0L) > dialId) return
         val retryAt = now() + TimeUnit.SECONDS.toNanos(30)
         failedUntil[route] = retryAt
         // The same relay hostname serves chat and media. HTTP 429 applies to

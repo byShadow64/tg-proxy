@@ -265,7 +265,53 @@ object AppRuntime {
         }
     }
 
-    internal fun helperNetworkChanged() { registry?.networkChanged() }
+    internal fun helperNetworkChanged() {
+        clearConnectionCheck()
+        registry?.networkChanged()
+    }
+
+    private var connectionJob: Job? = null
+
+    private fun clearConnectionCheck() = synchronized(trafficSampler) {
+        connectionJob?.cancel()
+        connectionJob = null
+        mutable.update { it.copy(connectionCheck = null) }
+    }
+
+    /** One explicit check per listener. Ignore completion after cancellation or a network switch. */
+    internal fun checkConnection(network: ConnectionAvailability) = synchronized(trafficSampler) {
+        if (connectionJob != null) {
+            clearConnectionCheck()
+            return@synchronized
+        }
+        val settings = runningSettings()
+        val check = when {
+            network == ConnectionAvailability.OFFLINE -> ConnectionCheck.OFFLINE
+            settings == null -> ConnectionCheck.STOPPED
+            else -> ConnectionCheck.RUNNING
+        }
+        mutable.update { it.copy(connectionCheck = check) }
+        if (settings == null || check != ConnectionCheck.RUNNING) return@synchronized
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext.job
+            fun probe(media: Boolean) = async {
+                LocalConnectionCheck.check(settings.port, settings.secretHex, media) { !isActive }
+            }
+            val chat = probe(false)
+            val media = probe(true)
+            val result = ConnectionCheck.result(chat.await(), media.await(),
+                settings.helperEnabled && !settings.automaticHelper)
+            synchronized(trafficSampler) {
+                if (connectionJob === owner) {
+                    connectionJob = null
+                    mutable.update { it.copy(connectionCheck = result) }
+                }
+            }
+        }
+        connectionJob = job
+        job.start()
+        Unit
+    }
 
     private fun registryMessage(code: RegistryFailureCode) = text(when (code) {
         RegistryFailureCode.INVALID_ADDRESS -> R.string.service_registry_address
@@ -297,6 +343,7 @@ object AppRuntime {
     private fun text(id: Int) = context.getString(id)
     suspend fun settings(): AppSettings { ready.await(); return saved ?: throw StoreException() }
     fun setStatus(status: ProxyStatus, message: String? = null) = synchronized(trafficSampler) {
+        clearConnectionCheck()
         preparedHelperStart = null
         if (status != ProxyStatus.RUNNING) trafficSampler.reset()
         mutable.update {
@@ -318,6 +365,7 @@ object AppRuntime {
         mutable.update { if (it.feedback?.id == id) it.copy(feedback = null) else it }
     }
     fun running(settings: AppSettings) = synchronized(trafficSampler) {
+        clearConnectionCheck()
         applied = settings
         appliedSession = java.util.UUID.randomUUID().toString()
         trafficSampler.reset()
@@ -327,6 +375,7 @@ object AppRuntime {
         }
     }
     fun stopped() = synchronized(trafficSampler) {
+        clearConnectionCheck()
         preparedHelperStart = null
         applied = null
         appliedSession = null

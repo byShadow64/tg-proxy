@@ -299,7 +299,7 @@ fun TgProxyApp(
                                 modifier = Modifier.onFocusChanged { routesHasFocus = it.hasFocus }.focusGroup(),
                             )
                             2 -> Journal(state, actions, pagePadding)
-                            else -> Help(state.update, actions, { linkPurpose = LinkPurpose.TELEGRAM }, selectTab, pagePadding)
+                            else -> Help(state, actions, { linkPurpose = LinkPurpose.TELEGRAM }, selectTab, pagePadding)
                         }
                     }
                 }
@@ -419,13 +419,14 @@ private fun LinkImportDialog(
 
 @Composable
 private fun Help(
-    update: io.github.byshadow64.tgproxy.UpdateUiState,
+    state: TgProxyUiState,
     actions: TgProxyActions,
     onImportLink: () -> Unit,
     onNavigate: (Int) -> Unit,
     contentPadding: PaddingValues,
 ) {
     var showConnectionHelp by rememberSaveable { mutableStateOf(false) }
+    val update = state.update
     var showBackgroundHelp by rememberSaveable { mutableStateOf(false) }
     var showBatteryGuide by rememberSaveable { mutableStateOf(false) }
     var showHelperHelp by rememberSaveable { mutableStateOf(false) }
@@ -438,6 +439,20 @@ private fun Help(
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item(key = "help_title") { ScreenTitle(stringResource(R.string.help_tab), stringResource(R.string.help_subtitle)) }
+        item(key = "help_check") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val checking = state.connectionCheck == ConnectionCheck.RUNNING
+                GlassButton(
+                    onClick = actions.onCheckConnection,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("connection_check"),
+                ) {
+                    Text(stringResource(if (checking) R.string.ui_cancel else R.string.check_connection))
+                }
+                state.connectionCheck?.let {
+                    BodyText(stringResource(it.message), Modifier.testTag("connection_check_result"))
+                }
+            }
+        }
         item(key = "help_quick_start") {
             AppCard {
                 CardHeading(AppIcon.TELEGRAM, stringResource(R.string.help_start_title))

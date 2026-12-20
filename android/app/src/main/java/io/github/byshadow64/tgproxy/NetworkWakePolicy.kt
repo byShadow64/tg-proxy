@@ -25,12 +25,15 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
     @Synchronized fun sampleIntervalMs(visible: Boolean) = when {
         visible || until != 0L -> LIVE_SAMPLE_MS
         active > 0 -> 2_000L
-        else -> 5_000L
+        // Accept, service stop, network change and returning to the UI all signal
+        // the sampler. Only a fallback health check is needed without clients.
+        else -> EMPTY_HEALTH_CHECK_MS
     }
 
     @Synchronized fun reset() { active = 0; up = 0; down = 0; until = 0 }
     companion object {
         internal const val LIVE_SAMPLE_MS = 1_000L
+        internal const val EMPTY_HEALTH_CHECK_MS = 60_000L
         internal const val SETUP_WINDOW_MS = 45_000L
         internal const val TRANSFER_WINDOW_MS = 60_000L
         internal const val LOCK_TIMEOUT_MS = 65_000L

@@ -17,14 +17,30 @@ internal class AutomaticRoutePlanner(
     private data class Target(val dc: Int, val media: Boolean)
     private class Sample {
         var tried: Long? = null
-        var blockedUntil: Long? = null
+        var confirmedId = 0L
+        var failedId = 0L
+        var lastInterruption: Long? = null
+        var retryAt: Long? = null
+        var hardFailure = false
         var latencyMs: Double? = null
         var transferMs: Double? = null
+
+        fun ready(at: Long) = retryAt?.let { at - it >= 0L } == true
+        fun available(at: Long) = !hardFailure || ready(at)
+        // A cancelled recovery trial can be sampled again without waiting
+        // for the periodic two-minute comparison.
+        fun trialDue(at: Long): Boolean {
+            val retry = retryAt ?: return false
+            val last = tried ?: return false
+            return at - retry >= 0L && (last - retry < 0L || at - last >= TRIAL_NS)
+        }
     }
     private class Scores(val target: Target, var preferred: Path) {
         val samples = Path.entries.associateWith { Sample() }
         var lastComparison: Long? = null
+        var nextId = 0L
     }
+    private data class Choice(val state: Scores, val path: Path, val count: Int, val id: Long)
 
     private data class Hint(val path: Path, val expires: Long)
     // Only admitted DCs and coarse connection types are used as keys. No network
@@ -44,7 +60,7 @@ internal class AutomaticRoutePlanner(
 
     /** Give the other path one real connection on cold start and an occasional
      * new sample. The reserve server is used only if both normal paths fail. */
-    @Synchronized private fun choose(target: Target, expected: Long, remaining: Set<Path>): Triple<Scores, Path, Int>? {
+    @Synchronized private fun choose(target: Target, expected: Long, remaining: Set<Path>): Choice? {
         if (generation != expected) throw EOFException()
         val at = now()
         // A DNS or validation refresh invalidates old measurements, not the
@@ -53,18 +69,29 @@ internal class AutomaticRoutePlanner(
             val hint = hints[network to target]?.takeIf { it.expires - at > 0 }
             Scores(target, hint?.path ?: Path.DIRECT)
         }
-        val choices = remaining.filter { path ->
-            state.samples.getValue(path).blockedUntil?.let { it - at > 0 } != true
-        }
+        val choices = remaining.filter { state.samples.getValue(it).available(at) }
         val preferred = state.preferred
         val other = if (preferred == Path.DIRECT) Path.PRIMARY else Path.DIRECT
-        val lastOther = state.samples.getValue(other).tried
+        val current = state.samples.getValue(preferred)
+        val alternative = state.samples.getValue(other)
+        val lastOther = alternative.tried
         // A winning comparison may flip the preferred route. Don't immediately
         // resample the old winner just because its last session predates the flip.
         val comparisonDue = state.lastComparison?.let { at - it >= RESAMPLE_NS } ?: true
-        val tryOther = state.samples.getValue(preferred).tried != null &&
-            (lastOther == null || (comparisonDue && at - lastOther >= RESAMPLE_NS))
+        // Spread simultaneous cold media requests while neither path is proven.
+        // The next real client, not a background probe, tests a recovered route.
+        val coldBurst = target.media && current.latencyMs == null && alternative.latencyMs == null &&
+            current.retryAt == null && state.nextId % 2L == 1L
+        val tryOther = if (alternative.retryAt != null) alternative.trialDue(at)
+            else current.retryAt != null || (current.tried != null &&
+                (coldBurst || lastOther == null || (comparisonDue && at - lastOther >= RESAMPLE_NS)))
+        val reserve = state.samples.getValue(Path.BACKUP)
         val path = when {
+            // Keep serving a burst on a working reserve while the two previously
+            // failed normal paths are already being retried by other sessions.
+            Path.BACKUP in choices && reserve.confirmedId > reserve.failedId &&
+                current.hardFailure && alternative.hardFailure &&
+                !current.trialDue(at) && !alternative.trialDue(at) -> Path.BACKUP
             other in choices && (tryOther || preferred !in choices) -> other
             preferred in choices -> preferred
             Path.BACKUP in choices -> Path.BACKUP
@@ -72,13 +99,28 @@ internal class AutomaticRoutePlanner(
         }
         if (path == other && preferred in choices) state.lastComparison = at
         state.samples.getValue(path).tried = at
-        return Triple(state, path, choices.size)
+        return Choice(state, path, choices.size, ++state.nextId)
     }
 
-    @Synchronized private fun failed(state: Scores, path: Path) {
+    @Synchronized private fun failed(choice: Choice, interrupted: Boolean = false) {
+        val (state, path, _, id) = choice
         if (scores[state.target] !== state) return
         val sample = state.samples.getValue(path)
-        sample.blockedUntil = now() + RETRY_NS
+        // Sequence numbers also distinguish overlapping streams in the same clock tick.
+        if (sample.confirmedId > id || sample.failedId >= id) return
+        val at = now()
+        if (interrupted) {
+            // A single pause can be a seek. Repeated stalls are a preference,
+            // not a ban: keep this path usable if the alternative fails.
+            if (sample.retryAt != null) return
+            val last = sample.lastInterruption
+            sample.lastInterruption = at
+            if (last == null || at - last > RETRY_NS) return
+        }
+        sample.failedId = id
+        sample.lastInterruption = null
+        sample.hardFailure = !interrupted
+        sample.retryAt = at + RETRY_NS
         sample.latencyMs = null
         sample.transferMs = null
         if (path == state.preferred) {
@@ -87,11 +129,19 @@ internal class AutomaticRoutePlanner(
         }
     }
 
-    @Synchronized private fun measured(state: Scores, path: Path, latency: Double?, transfer: Double?) {
-        if (scores[state.target] !== state || path == Path.BACKUP) return
+    @Synchronized private fun measured(choice: Choice, latency: Double?, transfer: Double?) {
+        val (state, path, _, id) = choice
+        if (scores[state.target] !== state) return
         val sample = state.samples.getValue(path)
         val at = now()
-        if (sample.blockedUntil?.let { it - at > 0 } == true) return
+        if (id <= sample.failedId) return
+        if (latency != null) {
+            if (id < sample.confirmedId) return
+            sample.confirmedId = id
+            sample.hardFailure = false
+            sample.retryAt = null
+        }
+        if (path == Path.BACKUP || sample.retryAt != null) return
         fun smooth(old: Double?, next: Double) = if (old == null) next else (old * 3 + next) / 4
         if (latency != null) sample.latencyMs = smooth(sample.latencyMs, latency)
         if (transfer != null) sample.transferMs = smooth(sample.transferMs, transfer)
@@ -121,7 +171,8 @@ internal class AutomaticRoutePlanner(
         var last: Exception = ConnectException()
         while (remaining.isNotEmpty()) {
             if (io.closed || Thread.currentThread().isInterrupted) throw EOFException()
-            val (state, path, count) = choose(target, expected, remaining) ?: break
+            val choice = choose(target, expected, remaining) ?: break
+            val (_, path, count) = choice
             remaining.remove(path)
             val start = now()
             val left = (deadline - start) / NS_PER_MS
@@ -140,8 +191,8 @@ internal class AutomaticRoutePlanner(
                 }
                 attempt.activateTransfer()
                 return Flow(path, transport, handshake.media, elapsed, now,
-                    onFailure = { failed(state, path) },
-                    onSample = { latency, speed -> measured(state, path, latency, speed) })
+                    onFailure = { interrupted -> failed(choice, interrupted) },
+                    onSample = { latency, speed -> measured(choice, latency, speed) })
             } catch (failure: Exception) {
                 attempt.close()
                 if (io.closed || Thread.currentThread().isInterrupted) throw failure
@@ -149,7 +200,7 @@ internal class AutomaticRoutePlanner(
                 // An IP-based Helper can still be reached within the remaining budget.
                 if (path != Path.DIRECT || failure !is RejectedExecutionException) {
                     if (!retryable(failure, attempt.timedOut)) throw failure
-                    failed(state, path)
+                    failed(choice)
                 }
                 last = failure
             }
@@ -172,32 +223,58 @@ internal class AutomaticRoutePlanner(
         private val media: Boolean,
         private val setupNs: Long,
         private val now: () -> Long,
-        private val onFailure: () -> Unit,
+        private val onFailure: (Boolean) -> Unit,
         private val onSample: (Double?, Double?) -> Unit,
     ) {
         @Volatile private var sent: Long? = null
         private var replied = false
         private var bytes = 0
         private var waitingNs = 0L
+        private var lastRead = 0L
+        private var activeBurst = false
 
         fun sentFirstPacket() { sent = now() }
-        fun failedFirstReply() { if (!replied) onFailure() }
+        fun failedFirstReply() { if (!replied) onFailure(false) }
+
+        fun upstreamInterrupted(frameTimedOut: Boolean) {
+            if (activeBurst && (frameTimedOut || now() - lastRead in 0L..MAX_STALL_NS)) onFailure(true)
+        }
+
+        private fun resetBurst() {
+            bytes = 0
+            waitingNs = 0L
+            activeBurst = false
+        }
 
         /** Only bytes delivered to the local client qualify. Exclude client write
          * stalls, control frames and pauses separating different media requests. */
         fun delivered(size: Int, readStart: Long, readEnd: Long) {
             if (!replied) {
                 replied = true
+                lastRead = readEnd
                 val latency = setupNs + (sent?.let { (readEnd - it).coerceAtLeast(0) } ?: 0L)
                 onSample((latency.toDouble() / NS_PER_MS).coerceIn(1.0, 30_000.0), null)
                 return
             }
             if (!media) return
+            val blockedWriter = readStart - lastRead > GAP_NS
+            lastRead = readEnd
+            // The first read after a blocked client can drain an already buffered
+            // TLS record. It is not a measurement of current network throughput.
+            if (blockedWriter) {
+                resetBurst()
+                return
+            }
             val wait = readEnd - readStart
-            if (wait !in 0L..1_500_000_000L) { bytes = 0; waitingNs = 0; return }
+            if (wait !in 0L..GAP_NS) {
+                if (activeBurst && wait in GAP_NS..MAX_STALL_NS) onFailure(true)
+                resetBurst()
+                return
+            }
             bytes += size
             waitingNs += wait
-            if (bytes >= 256 * 1024) {
+            if (bytes >= 128 * 1024) {
+                activeBurst = true
                 val cost = (waitingNs.toDouble() / NS_PER_MS) * (512 * 1024) / bytes
                 onSample(null, cost.coerceIn(1.0, 30_000.0))
                 bytes = 0; waitingNs = 0
@@ -209,6 +286,9 @@ internal class AutomaticRoutePlanner(
         const val NS_PER_MS = 1_000_000L
         const val SETUP_NS = 8_000 * NS_PER_MS
         const val RETRY_NS = 30_000 * NS_PER_MS
+        const val TRIAL_NS = 5_000 * NS_PER_MS
+        const val GAP_NS = 1_500 * NS_PER_MS
+        const val MAX_STALL_NS = 10_000 * NS_PER_MS
         const val RESAMPLE_NS = 120_000 * NS_PER_MS
         const val REMEMBER_NS = 600_000 * NS_PER_MS
     }

@@ -633,7 +633,7 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                     # The failed sender can finish first and cancel the receiver
                     # before it observes EOF. Never replay a partial request.
                     if observation is not None:
-                        observation.upstream_closed()
+                        observation.upstream_closed(interrupted=True)
                     close_reason = f"upstream: {type(exc).__name__}"
                     break
                 if activity is not None:
@@ -654,14 +654,16 @@ async def bridge_ws_reencrypt(reader, writer, ws: RawWebSocket, label,
                     data = await ws.recv()
                 except Exception:
                     if observation is not None:
-                        observation.upstream_closed()
+                        observation.upstream_closed(interrupted=True)
                     raise
                 if data is None:
                     if observation is not None:
-                        observation.upstream_closed()
+                        observation.upstream_closed(interrupted=getattr(ws, "interrupted", False) is True)
                     if close_reason == 'normal':
                         close_reason = 'upstream: ws_close'
                     break
+                if observation is not None:
+                    observation.received()
                 n = len(data)
                 if activity is not None:
                     activity.received(n)
@@ -734,7 +736,7 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     data = await src.read(65536)
                 except Exception:
                     if not is_up and observation is not None:
-                        observation.upstream_closed()
+                        observation.upstream_closed(interrupted=True)
                     raise
                 if not data:
                     if not is_up and observation is not None:
@@ -748,6 +750,8 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     plain = ctx.clt_dec.update(data)
                     data = ctx.tg_enc.update(plain)
                 else:
+                    if observation is not None:
+                        observation.received()
                     stats.bytes_down += n
                     plain = ctx.tg_dec.update(data)
                     data = ctx.clt_enc.update(plain)
@@ -756,7 +760,7 @@ async def _bridge_tcp_reencrypt(reader, writer, remote_reader, remote_writer,
                     await drain_relay(dst_w)
                 except OSError:
                     if is_up and observation is not None:
-                        observation.upstream_closed()
+                        observation.upstream_closed(interrupted=True)
                     raise
                 if not is_up:
                     stats.received(n, "TCP")

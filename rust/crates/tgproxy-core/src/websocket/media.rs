@@ -8,8 +8,8 @@ use super::Destination;
 const SAMPLE_LIFETIME: Duration = Duration::from_secs(180);
 const MAX_SAMPLED_ROUTES: usize = 24;
 const EXPLORE_EVERY: u8 = 12;
-// Keep the last measured winner for comparable estimates within ten percent.
-const SWITCH_DIVISOR: u64 = 10;
+// Match the automatic Helper planner's 15% switch margin.
+const SWITCH_PERCENT: u64 = 15;
 const MEDIA_ESTIMATE_BYTES: u64 = 512 * 1024;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
@@ -177,7 +177,10 @@ impl Routes {
             && class != 2
         {
             let (prior_class, previous) = rank(prior);
-            if prior_class == class && previous - fastest < previous.div_ceil(SWITCH_DIVISOR) {
+            if prior_class == class
+                && u128::from(previous - fastest) * 100
+                    < u128::from(previous) * u128::from(SWITCH_PERCENT)
+            {
                 routes[..=index].rotate_right(1);
             }
         }
@@ -219,6 +222,7 @@ impl Routes {
 pub(super) struct MediaTransfer {
     burst: Option<Burst>,
     sampled_at: Option<Instant>,
+    active_bytes: u64,
 }
 
 struct Burst {
@@ -228,6 +232,17 @@ struct Burst {
 }
 
 impl MediaTransfer {
+    /// Count a pause only inside a sustained download. Waiting on the local
+    /// writer, the first packet after seeking, and idle sessions don't count.
+    pub(super) fn stalled(&mut self, wait: Duration, requested: bool) -> bool {
+        if wait <= Duration::from_millis(1500) {
+            return false;
+        }
+        let active = self.active_bytes >= MIN_BURST_BYTES;
+        self.active_bytes = 0;
+        active && !requested && wait <= Duration::from_secs(10)
+    }
+
     fn start(&mut self, now: Instant) {
         self.burst = Some(Burst {
             start: now,
@@ -240,6 +255,7 @@ impl MediaTransfer {
         if bytes == 0 {
             return None;
         }
+        self.active_bytes = self.active_bytes.saturating_add(bytes as u64);
         let Some(burst) = self.burst.as_mut() else {
             self.start(now);
             return None;
@@ -283,6 +299,21 @@ mod tests {
 
     fn response(millis: u64) -> Observation {
         Observation::FirstResponse(Duration::from_millis(millis))
+    }
+
+    #[test]
+    fn a_seek_or_idle_gap_is_not_a_stall_in_a_sustained_download() {
+        let mut transfer = MediaTransfer::default();
+        let now = Instant::now();
+        assert!(!transfer.stalled(Duration::from_secs(2), false));
+        transfer.delivered(128 * 1024, now);
+        assert!(!transfer.stalled(Duration::from_secs(2), true));
+        transfer.delivered(128 * 1024, now);
+        assert!(!transfer.stalled(Duration::from_secs(60), false));
+        transfer.delivered(128 * 1024, now);
+        assert!(!transfer.stalled(Duration::from_millis(1500), false));
+        assert!(transfer.stalled(Duration::from_secs(2), false));
+        assert!(!transfer.stalled(Duration::from_secs(2), false));
     }
 
     #[test]
