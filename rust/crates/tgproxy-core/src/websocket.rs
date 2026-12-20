@@ -712,21 +712,22 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
     }
     // The caller already owns one dial slot and the overall setup deadline.
     // Drop losing transports before any HTTP or application bytes are sent.
-    let remaining = AtomicUsize::new(addresses.len());
+    let untried = AtomicUsize::new(addresses.len());
     let attempt = |index: usize| {
         let open = connect(addresses[index]);
-        let remaining = &remaining;
+        let last = untried.fetch_sub(1, Ordering::Relaxed) == 1;
+        let untried = &untried;
         async move {
-            if index + 1 == addresses.len() {
+            if last {
                 return open.await;
             }
-            // A faster hedge may already have exhausted all alternatives.
-            // In that case keep the only viable handshake alive until the
-            // original setup deadline, without restarting it.
+            // Retire a slow handshake only to make room for an untried IP.
+            // Once the last dial has started, either in-flight transport may
+            // still win within the caller's original setup deadline.
             tokio::pin!(open);
             match timeout(ADDRESS_ATTEMPT, &mut open).await {
                 Ok(result) => result,
-                Err(_) if remaining.load(Ordering::Relaxed) == 1 => open.await,
+                Err(_) if untried.load(Ordering::Relaxed) == 0 => open.await,
                 Err(error) => Err(timed_out(error)),
             }
         }
@@ -747,7 +748,6 @@ async fn connect_resolved<T, F: Future<Output = io::Result<T>>>(
                     Err(error) if active.is_empty() && next == addresses.len() => return Err(error),
                     Err(_) => {}
                 }
-                remaining.fetch_sub(1, Ordering::Relaxed);
                 spare.take();
                 if active.is_empty() {
                     active.push(attempt(next));
@@ -1272,6 +1272,11 @@ async fn transfer(
                             feedback.observe_media(sample, delivered_at);
                         }
                     }
+                }
+                if size != 0
+                    && let UpstreamReader::Android(frames) = &mut from_relay
+                {
+                    frames.payload_progress();
                 }
             }
         };
@@ -1967,6 +1972,36 @@ mod tests {
         assert_eq!(result, addresses[0]);
         assert_eq!(start.elapsed(), slow_tls);
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_slow_first_handshake_can_win_while_last_address_stalls() {
+        let addresses = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        let slots = Semaphore::new(1);
+        let media_slots = Semaphore::new(1);
+        let started = &AtomicUsize::new(0);
+        let start = Instant::now();
+        let slow_tls = ADDRESS_ATTEMPT + ADDRESS_HEDGE;
+        let result = timeout(
+            SETUP_TIMEOUT,
+            connect_resolved(&addresses, &slots, Some(&media_slots), |addr| async move {
+                started.fetch_add(1, Ordering::Relaxed);
+                if addr.port() == 2 {
+                    assert_eq!(start.elapsed(), ADDRESS_HEDGE);
+                    return pending().await;
+                }
+                tokio::time::sleep(slow_tls).await;
+                Ok(addr)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, addresses[0]);
+        assert_eq!(started.load(Ordering::Relaxed), addresses.len());
+        assert_eq!(start.elapsed(), slow_tls);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(media_slots.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]

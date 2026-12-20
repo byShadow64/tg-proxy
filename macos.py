@@ -424,18 +424,15 @@ def _build_menu():
         return None
 
     return pystray.Menu(
-        pystray.MenuItem(
-            t("dashboard.open_telegram"),
-            _on_open_in_telegram,
-            default=True,
-        ),
+        pystray.MenuItem(t("dashboard.open_telegram"), _on_open_in_telegram, default=True),
         pystray.MenuItem(t("tray.copy_link"), _on_copy_link),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem(t("tray.restart"), _on_restart),
         pystray.MenuItem(t("tray.settings"), _on_edit_config),
-        pystray.MenuItem(t("tray.logs"), _on_open_logs),
+        pystray.MenuItem(t("tray.log_file"), _on_open_logs),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem(t("tray.exit"), _on_exit),
+        pystray.MenuItem(t("tray.restart"), _on_restart),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(t("tray.quit_app"), _on_exit),
     )
 
 

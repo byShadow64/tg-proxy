@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 // Only catalog addresses reach this map. Probe an unknown address once, then
 // allow a bounded burst of independent handshakes for concurrent downloads.
@@ -31,20 +32,49 @@ impl Default for EndpointState {
     }
 }
 
-pub(crate) struct Attempt {
+struct Attempt {
     endpoint: Arc<Mutex<EndpointState>>,
     permit: OwnedSemaphorePermit,
     successes: u64,
 }
 
 impl Dialer {
+    pub(crate) async fn connect<T>(
+        &self,
+        address: SocketAddr,
+        budget: Duration,
+        open: impl Future<Output = io::Result<T>>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + budget;
+        let attempt = timeout_at(deadline, self.begin(address)).await.ok()??;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        // A slow first probe can consume most of a queued client's budget.
+        // Keep the shared deadline, but don't penalize the endpoint for a
+        // timeout dominated by local waiting. Explicit dial errors still count.
+        match timeout_at(deadline, open).await {
+            Ok(result) => {
+                attempt.record(result.is_ok());
+                result.ok()
+            }
+            Err(_) => {
+                if remaining >= budget / 2 {
+                    attempt.record(false);
+                }
+                None
+            }
+        }
+    }
+
     pub(crate) fn reset(&self) {
         for (_, endpoint) in self.0.lock().expect("dial state").drain() {
             endpoint.lock().expect("endpoint state").slots.close();
         }
     }
 
-    pub(crate) async fn begin(&self, address: SocketAddr) -> Option<Attempt> {
+    async fn begin(&self, address: SocketAddr) -> Option<Attempt> {
         let endpoint = self
             .0
             .lock()
@@ -88,7 +118,7 @@ impl Dialer {
 }
 
 impl Attempt {
-    pub(crate) fn record(self, success: bool) {
+    fn record(self, success: bool) {
         let mut entry = self.endpoint.lock().expect("endpoint state");
         if self.permit.semaphore().is_closed() {
             return;
@@ -114,6 +144,45 @@ impl Attempt {
 mod tests {
     use super::*;
     use tokio::time::{advance, timeout};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_local_queue_cannot_turn_a_short_timeout_into_host_backoff() {
+        let address = "127.0.0.1:4333".parse().unwrap();
+        let budget = Duration::from_secs(10);
+        for refused in [false, true] {
+            let dialer = Dialer::default();
+            let first = dialer.begin(address).await.unwrap();
+            let start = Instant::now();
+            let second = dialer.connect(address, budget, async {
+                if refused {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                std::future::pending::<io::Result<()>>().await
+            });
+            let release = async {
+                tokio::time::sleep(budget - Duration::from_millis(50)).await;
+                first.record(true);
+            };
+            let (result, ()) = tokio::join!(second, release);
+            assert!(result.is_none());
+            assert!(start.elapsed() <= budget);
+            assert_eq!(dialer.begin(address).await.is_some(), !refused);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_tcp_dial_with_the_full_budget_still_backs_off() {
+        let dialer = Dialer::default();
+        let address = "127.0.0.1:4333".parse().unwrap();
+        let budget = Duration::from_secs(10);
+        let start = Instant::now();
+        let stalled = std::future::pending::<io::Result<()>>();
+        assert!(dialer.connect(address, budget, stalled).await.is_none());
+        assert_eq!(start.elapsed(), budget);
+        assert!(dialer.begin(address).await.is_none());
+        advance(Duration::from_secs(30)).await;
+        assert!(dialer.begin(address).await.is_some());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn serializes_dials_until_success_or_backoff_expires() {

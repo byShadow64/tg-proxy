@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -78,6 +79,12 @@ class UpdateCardFeedbackTest {
         compose.onNodeWithTag("update_error").assertTextEquals(text(R.string.update_network_error, "ru"))
         compose.onNodeWithTag("update_install").performScrollTo().assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals(1, installs) }
+    }
+
+    @Test fun busyRestoreDoesNotOfferInactiveUpdateActions() {
+        render(UpdateUiState(phase = UpdatePhase.AVAILABLE, taskActive = true), settings = true)
+        compose.onNodeWithTag("update_download").assertIsNotEnabled()
+        compose.onNodeWithTag("update_check_again").assertIsNotEnabled()
     }
 
     @Test fun downloadTimeoutKeepsManualRetryInEnglish() {

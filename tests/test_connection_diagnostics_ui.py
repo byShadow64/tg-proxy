@@ -200,6 +200,12 @@ if _NATIVE_MODE:
             self.until(lambda: card.completed == 1)
             self.assertNotEqual(ids, [threading.get_ident()])
             self.assertEqual(card.check_button.cget("state"), "disabled")
+            self.assertTrue(card.cancel_button.winfo_ismapped())
+            button_gap = (card.cancel_button.winfo_rootx() - card.check_button.winfo_rootx()
+                          - card.check_button.winfo_width())
+            self.assertGreaterEqual(button_gap, 1)
+            self.assertLessEqual(button_gap, round(8 * card.frame._get_widget_scaling()) + 1)
+            self.assertFalse(card.copy_button.winfo_ismapped())
             card.start()
             card.check_button.invoke()
             worker.assert_called_once()
@@ -262,10 +268,12 @@ if _NATIVE_MODE:
                     self.assertEqual(sidebar.winfo_width(), sidebar_width)
                     self.assertEqual(view.page_title.master.winfo_width(), main.winfo_width())
                     self.assertLessEqual(card.frame.winfo_width(), canvas.winfo_width())
-                    button_gap = (card.cancel_button.winfo_rootx() - card.check_button.winfo_rootx()
-                                  - card.check_button.winfo_width())
-                    self.assertGreaterEqual(button_gap, 1)
-                    self.assertLessEqual(button_gap, round(8 * scale) + 1)
+                    self.assertFalse(card.cancel_button.winfo_ismapped())
+                    self.assertFalse(card.copy_button.winfo_ismapped())
+                    self.assertGreaterEqual(card.check_button.winfo_rootx(),
+                                            card.title.winfo_rootx() + card.title.winfo_width() - 1)
+                    self.assertLessEqual(card.check_button.winfo_rooty() + card.check_button.winfo_height(),
+                                         canvas.winfo_rooty() + canvas.winfo_height() + 1)
 
                     if width == 2560:
                         self.assertGreater(available, maximum)
@@ -283,6 +291,25 @@ if _NATIVE_MODE:
             canvas.yview_moveto(1)
             self.pump()
             self.assertEqual(canvas.yview()[1], 1)
+
+        def test_close_retires_widget_timers_without_cancelling_other_windows(self):
+            view, _, _ = self.view()
+            view.show_logs()
+            self.pump(80)
+            view.settings_button._canvas.event_generate("<Button-1>")
+            widgets = (view.root, view.settings_button, view.log_viewer.text, view.connection_diagnostics.result_text)
+            # Include the recurring internal CTk scrollbar checks and a
+            # synthetic long timer even on platforms without titlebar timers.
+            outside = self.app.after(30000, lambda: None)
+            self.addCleanup(self.app.after_cancel, outside)
+            for widget in widgets:
+                widget.after(30000, lambda: None)
+            commands = {name for widget in widgets for name in widget._tclCommands}
+            view.close()
+            timers = self.app.tk.call("after", "info")
+            self.assertIn(outside, timers)
+            for timer in timers:
+                self.assertNotIn(self.app.tk.call("after", "info", timer)[0], commands)
 
         def test_configuration_change_cancels_and_late_results_do_not_replace_new_check(self):
             release, entered = threading.Event(), threading.Event()

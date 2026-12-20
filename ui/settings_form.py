@@ -24,7 +24,9 @@ from ui.ctk_controls import (
     create_entry, create_checkbox, create_label, create_labeled_entry,
     create_action_button, create_config_section, create_combobox,
 )
-from ui.ctk_theme import CtkTheme, enable_ctk_button_keyboard, fit_ctk_label, glass_panel
+from ui.ctk_theme import (
+    CtkTheme, cancel_ctk_timers_on_destroy, enable_ctk_button_keyboard, fit_ctk_label, glass_panel,
+)
 from ui.icons import icon_image
 from ui.ctk_tooltip import attach_ctk_tooltip, attach_tooltip_to_widgets
 from ui.settings import validate_settings
@@ -112,23 +114,26 @@ def install_tray_config_form(
     set_language(cfg.get("language", default_config["language"]))
     no_secure_var = ctk.BooleanVar(master=frame, value=cfg.get("no_secure", False))
 
-    _create_header(ctk, frame, theme)
     pages = {}
     tab_keys = ("connection", "routes", "application", "advanced")
+    labels = {key: t(f"settings.tab.{key}") for key in tab_keys}
+    hints = {key: t(f"settings.{key}_hint") for key in tab_keys}
+    subtitle = _create_header(ctk, frame, theme)
 
     def select_page(label):
         for key, page in pages.items():
-            if label == t(f"settings.tab.{key}"):
+            if label == labels[key]:
+                subtitle.configure(text=hints[key])
                 page.grid(row=0, column=0, sticky="nsew")
             else:
                 page.grid_remove()
 
-    rail = glass_panel(ctk, frame, theme, tint=theme.field_bg, radius=17)
-    rail.pack(fill="x", pady=(10, 12))
+    rail = glass_panel(ctk, frame, theme, tint=theme.field_bg, radius=15)
+    rail.pack(fill="x", pady=(14, 14))
     navigation = ctk.CTkSegmentedButton(
-        rail, values=[t(f"settings.tab.{key}") for key in tab_keys],
-        command=select_page, height=40, corner_radius=13, border_width=4,
-        font=(theme.ui_font_family, 12, "bold"),
+        rail, values=list(labels.values()),
+        command=select_page, height=42, corner_radius=12, border_width=3,
+        font=(theme.ui_font_family, 13, "bold"),
         fg_color=theme.field_bg, selected_color=theme.accent_soft,
         selected_hover_color=theme.selected_hover,
         unselected_color=theme.field_bg,
@@ -149,14 +154,6 @@ def install_tray_config_form(
             scrollbar_button_color=theme.field_border,
             scrollbar_button_hover_color=theme.text_secondary,
         )
-        hint_panel = glass_panel(ctk, page, theme, tint=theme.surface_alt, radius=14)
-        hint_panel.pack(fill="x", pady=(0, 12))
-        hint = create_label(
-            ctk, hint_panel, theme, t(f"settings.{key}_hint"),
-            size=12, justify="left", wraplength=470,
-        )
-        hint.pack(fill="x", padx=12, pady=8)
-        fit_ctk_label(hint, hint_panel, inset=24)
         pages[key] = page
     appearance_var, language_var = _create_interface(
         ctk, pages["application"], theme, cfg, default_config,
@@ -187,15 +184,12 @@ def install_tray_config_form(
     )
 
     # Select the requested page after all controls have been constructed.
-    initial_page = initial_page if initial_page in tab_keys else "connection"
-    navigation.set(t(f"settings.tab.{initial_page}"))
-    select_page(t(f"settings.tab.{initial_page}"))
-
     def navigate(key):
-        if key in tab_keys:
-            label = t(f"settings.tab.{key}")
-            navigation.set(label)
-            select_page(label)
+        if key in labels:
+            navigation.set(labels[key])
+            select_page(labels[key])
+
+    navigate(initial_page if initial_page in labels else "connection")
 
     return TrayConfigFormWidgets(
         host_var=host_var, port_var=port_var, secret_var=secret_var,
@@ -225,35 +219,24 @@ def install_tray_config_form(
 
 
 def _create_header(ctk, frame, theme):
-    panel = glass_panel(ctk, frame, theme, tint=theme.glass_glow, radius=20)
-    panel.pack(fill="x")
-    header = ctk.CTkFrame(panel, fg_color="transparent")
-    header.pack(fill="x", padx=14, pady=(9, 0))
+    header = ctk.CTkFrame(frame, fg_color="transparent")
+    header.pack(fill="x", padx=2)
     ctk.CTkLabel(
         header, text="", image=icon_image("logo", theme, 48, color="accent"), width=48, height=48,
     ).pack(side="left", padx=(0, 12))
+    create_label(ctk, header, theme, f"v{__version__}", size=13,
+                 text_color=theme.text_muted).pack(side="right", padx=(12, 0))
     title_block = ctk.CTkFrame(header, fg_color="transparent")
     title_block.pack(side="left", fill="x", expand=True)
-    create_label(ctk, title_block, theme, "TG Proxy", size=12, bold=True,
-                 text_color=theme.accent, height=20).pack(anchor="w")
-    ctk.CTkLabel(
-        title_block, text=t("settings.title"),
-        font=(theme.ui_font_family, 23, "bold"),
-        text_color=theme.text_primary, anchor="w",
-    ).pack(anchor="w")
-    version_plate = glass_panel(ctk, header, theme, tint=theme.field_bg, radius=8)
-    version_plate.pack(side="right", padx=(8, 0))
-    ctk.CTkLabel(
-        version_plate, text=f"v{__version__}",
-        font=(theme.mono_font_family, 12),
-        text_color=theme.text_secondary, anchor="e",
-    ).pack(padx=9, pady=2)
+    create_label(ctk, title_block, theme, t("settings.title"), size=24,
+                 bold=True, secondary=False).pack(anchor="w")
     subtitle = create_label(
-        ctk, panel, theme, t("settings.subtitle"), size=12,
-        justify="left", wraplength=480,
+        ctk, title_block, theme, "", size=13, height=20,
+        justify="left", wraplength=360,
     )
-    subtitle.pack(fill="x", padx=14, pady=(6, 12))
-    fit_ctk_label(subtitle, panel, inset=28)
+    subtitle.pack(fill="x", pady=(2, 0))
+    fit_ctk_label(subtitle, title_block)
+    return subtitle
 
 
 def _create_interface(ctk, frame, theme, cfg, default_config):
@@ -418,6 +401,7 @@ def _create_dc(ctk, frame, theme, cfg, default_config):
         fg_color=theme.code_bg, border_color=theme.field_border,
         border_width=1, text_color=theme.text_primary,
     )
+    cancel_ctk_timers_on_destroy(dc_textbox)
     dc_textbox.pack(fill="x")
     dc_textbox.insert("1.0", "\n".join(cfg.get("dc_ip", default_config["dc_ip"])))
     attach_tooltip_to_widgets([dc_lbl, dc_textbox], t("tip.dc"))

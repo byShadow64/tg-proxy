@@ -104,30 +104,30 @@ FIRST_RUN_FRAME_PAD: Tuple[int, int] = (24, 20)
 class CtkTheme:
     """TG Proxy's shared light/dark palette. Pairs follow CTk appearance mode."""
 
-    bg: tuple = ("#E0EBF0", "#031B18")
-    surface: tuple = ("#FBFEFF", "#0C322E")
-    surface_alt: tuple = ("#E4F2FB", "#0B363C")
-    sidebar_bg: tuple = ("#F2F9FC", "#092D27")
-    field_bg: tuple = ("#EEF4F8", "#092B27")
-    field_border: tuple = ("#6B8494", "#47887B")
-    field_hover: tuple = ("#CFE5EE", "#23574F")
-    secondary_hover: tuple = ("#D6EAF2", "#0B363C")
-    code_bg: tuple = ("#F5F9FC", "#051F1E")
-    glass_edge: tuple = ("#A6C3D0", "#28605A")
-    glass_glow: tuple = ("#DBF7F1", "#0B3930")
+    bg: tuple = ("#EDF2F4", "#0D1117")
+    surface: tuple = ("#FFFFFF", "#171E27")
+    surface_alt: tuple = ("#F2F6F8", "#1D2732")
+    sidebar_bg: tuple = ("#F8FBFC", "#121921")
+    field_bg: tuple = ("#F6F9FB", "#10161D")
+    field_border: tuple = ("#71828E", "#647988")
+    field_hover: tuple = ("#E0EBF0", "#2B3D4B")
+    secondary_hover: tuple = ("#E5EDF2", "#293743")
+    code_bg: tuple = ("#F8FAFC", "#0F151D")
+    glass_edge: tuple = ("#D4DFE4", "#2C3945")
+    glass_glow: tuple = ("#E5F6F1", "#142D2D")
 
     # Accent ink sits on cards. Filled controls have their own shade so a
     # saturated button and a luminous chart trace can both remain readable.
     accent: tuple = ("#006A54", "#59F4AD")
     accent_fill: tuple = ("#006A54", "#59F4AD")
     accent_hover: tuple = ("#004E40", "#86FFCC")
-    accent_soft: tuple = ("#BCEFD9", "#085539")
-    selected_hover: tuple = ("#AAE6D0", "#0B3930")
+    accent_soft: tuple = ("#D1F3E6", "#164237")
+    selected_hover: tuple = ("#BDEBD9", "#205041")
     on_accent: tuple = ("#FFFFFF", "#022D20")
     on_accent_disabled: tuple = ("#BCE3DC", "#175844")
-    text_primary: tuple = ("#102B3B", "#F2FCF9")
-    text_secondary: tuple = ("#304D60", "#CDE9E3")
-    text_muted: tuple = ("#486371", "#A9CCC6")
+    text_primary: tuple = ("#142333", "#F3F7FC")
+    text_secondary: tuple = ("#374C60", "#C7D3DE")
+    text_muted: tuple = ("#475D70", "#AEBFCC")
 
     success: tuple = ("#006647", "#78FFC0")
     warning: tuple = ("#815007", "#FFD48A")
@@ -163,17 +163,13 @@ _THEMES = {
     "emerald": CtkTheme(),
     "sapphire": CtkTheme(
         design="sapphire",
-        bg=("#DBE7FC", "#040E28"),
-        surface=("#F8FBFF", "#0B1A38"),
-        surface_alt=("#E8EDFF", "#132046"),
-        sidebar_bg=("#EFF5FF", "#0B1938"),
-        field_bg=("#EDF3FF", "#0B1B3B"),
-        field_border=("#65799F", "#5879AF"),
-        field_hover=("#D8E6FF", "#203F75"),
-        secondary_hover=("#E0ECFF", "#1C3868"),
-        code_bg=("#F5F8FF", "#07132E"),
-        glass_edge=("#A6BFEF", "#36598E"),
-        glass_glow=("#DFEFFF", "#10224A"),
+        bg=("#EDF1F8", "#0D111B"),
+        surface=("#FFFFFF", "#171F2E"),
+        surface_alt=("#F1F5FC", "#1E2A3D"),
+        sidebar_bg=("#F8FAFF", "#111A29"),
+        field_bg=("#F6F8FD", "#101825"),
+        glass_edge=("#D2DEED", "#2B3A51"),
+        glass_glow=("#E7F1FF", "#182D49"),
         accent=("#084AB7", "#68CAFF"),
         accent_fill=("#104FD6", "#104CD3"),
         accent_hover=("#003CA8", "#1259EC"),
@@ -194,17 +190,13 @@ _THEMES = {
     ),
     "pearl": CtkTheme(
         design="pearl",
-        bg=("#E4DCF6", "#160F28"),
-        surface=("#F0EBFB", "#282040"),
-        surface_alt=("#EFE7FF", "#33244B"),
-        sidebar_bg=("#F0EAFB", "#211933"),
-        field_bg=("#F6F1FF", "#211834"),
-        field_border=("#85709E", "#8873A8"),
-        field_hover=("#E4D9FB", "#483462"),
-        secondary_hover=("#E8DFFD", "#40305E"),
-        code_bg=("#FBF9FF", "#1B132D"),
-        glass_edge=("#CBBBEA", "#624B8C"),
-        glass_glow=("#ECE5FE", "#332652"),
+        bg=("#F1EFF7", "#110F19"),
+        surface=("#FFFFFF", "#201D2B"),
+        surface_alt=("#F6F4FC", "#2A2538"),
+        sidebar_bg=("#FBF9FE", "#191622"),
+        field_bg=("#F9F7FD", "#151320"),
+        glass_edge=("#E0DBED", "#3B344F"),
+        glass_glow=("#F1EBFF", "#302445"),
         accent=("#5B25B6", "#D1ABFF"),
         accent_fill=("#692CD0", "#D1ABFF"),
         accent_hover=("#461396", "#E0C8FF"),
@@ -225,17 +217,13 @@ _THEMES = {
     ),
     "amber": CtkTheme(
         design="amber",
-        bg=("#F2E3D8", "#161315"),
-        surface=("#FFF9F3", "#28201E"),
-        surface_alt=("#FAEAE2", "#302827"),
-        sidebar_bg=("#FCF2EB", "#211B1A"),
-        field_bg=("#FEF6EE", "#231A18"),
-        field_border=("#976F5C", "#A17A65"),
-        field_hover=("#FCE0CF", "#57372A"),
-        secondary_hover=("#FFE7D8", "#47322A"),
-        code_bg=("#FFFBF7", "#1E1615"),
-        glass_edge=("#D9B398", "#825B47"),
-        glass_glow=("#FFEBD9", "#30211C"),
+        bg=("#F5F1EE", "#151315"),
+        surface=("#FFFFFF", "#231F21"),
+        surface_alt=("#FBF6F1", "#2D2829"),
+        sidebar_bg=("#FFFBF8", "#1C191C"),
+        field_bg=("#FBF8F5", "#191618"),
+        glass_edge=("#E5DBD1", "#453836"),
+        glass_glow=("#FFF0E1", "#37271F"),
         accent=("#933900", "#FF9C47"),
         accent_fill=("#A63D00", "#FF8A28"),
         accent_hover=("#782A00", "#FFB870"),
@@ -641,8 +629,30 @@ def enable_ctk_button_keyboard(
 
     # CTk's binding surface is its canvas. Tk focus traversal needs its Frame.
     tkinter.Frame.configure(button, takefocus=button.register(can_focus))
+    cancel_ctk_timers_on_destroy(button)
     for sequence in ("<Return>", "<space>"):
         tkinter.Misc.bind(button, sequence, activate, add="+")
     # Tk may deliver a pending focus change without an Event during window teardown.
     tkinter.Misc.bind(button, "<FocusIn>", lambda _event=None: focus_changed(True), add="+")
     tkinter.Misc.bind(button, "<FocusOut>", lambda _event=None: focus_changed(False), add="+")
+
+
+def cancel_ctk_timers_on_destroy(widget: Any) -> None:
+    """Cancel only this widget's pending Tk callbacks before Tcl forgets them.
+
+    CTk schedules timers for button clicks, textbox scrollbars and titlebars.
+    Tkinter removes their Python commands on destroy but leaves Tcl's timers
+    queued, so closing one window can raise errors in the next window.
+    """
+    def cancel(event: Any) -> None:
+        if event.widget is not widget:
+            return
+        commands = set(getattr(widget, "_tclCommands", None) or ())
+        tk = widget.tk
+        for timer in tk.splitlist(tk.call("after", "info")):
+            script, _ = tk.splitlist(tk.call("after", "info", timer))
+            if script in commands:
+                widget.after_cancel(timer)
+
+    # CTkTextbox.bind delegates to its inner Text, which owns no such timers.
+    tkinter.Misc.bind(widget, "<Destroy>", cancel, add="+")

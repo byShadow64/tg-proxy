@@ -55,8 +55,9 @@ def start_manual_check(task, complete, finish):
 
 
 class SidebarUpdates:
-    def __init__(self, ctk, parent, theme, *, on_update=None):
+    def __init__(self, ctk, parent, theme, *, on_update=None, width=142):
         self.theme, self.on_update = theme, on_update
+        self.width = width
         self.task = BackgroundTask(parent.winfo_toplevel())
         self._checking = False
         self._language = get_language()
@@ -73,44 +74,44 @@ class SidebarUpdates:
         self.theme = theme
         self.frame = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=0)
         self.button = glass(ctk.CTkButton)(
-            self.frame, text="", height=48, width=142, corner_radius=12,
-            font=(theme.ui_font_family, 11, "bold"),
-            fg_color=theme.accent_soft, hover_color=theme.selected_hover,
+            self.frame, text="", height=40 if self.width >= 176 else 48, width=self.width, corner_radius=11,
+            font=(theme.ui_font_family, 12, "bold"),
+            fg_color=theme.surface_alt, hover_color=theme.field_hover,
             border_width=1, border_color=theme.glass_edge,
-            text_color=theme.accent, text_color_disabled=theme.text_muted,
-            image=icon_image("restart", theme, 16, color="accent"),
+            text_color=theme.text_primary, text_color_disabled=theme.text_muted,
+            image=icon_image("restart", theme, 16),
             command=self.check,
         )
         self.button.pack(fill="x")
         enable_ctk_button_keyboard(self.button, focus_color=theme.accent)
         self.source = ctk.CTkLabel(
-            self.frame, text=REPOSITORY, anchor="w", height=16,
-            font=(theme.ui_font_family, 11), text_color=theme.text_muted,
+            self.frame, text=REPOSITORY, height=18,
+            font=(theme.ui_font_family, 12), text_color=theme.text_muted,
         )
-        self.source.pack(fill="x", pady=(6, 0))
+        self.source.pack(fill="x", pady=(10, 0))
         self.status = ctk.CTkLabel(
-            self.frame, text="", width=1, anchor="w", justify="left", wraplength=142,
+            self.frame, text="", width=1, justify="center", wraplength=self.width - 4,
             height=1, font=(theme.ui_font_family, 12), text_color=theme.text_secondary,
         )
         self.status.pack(fill="x", pady=(4, 0))
         self.progress_frame = ctk.CTkFrame(self.frame, fg_color="transparent", corner_radius=0)
         self.progress_bar = ctk.CTkProgressBar(
-            self.progress_frame, width=142, height=5, corner_radius=3,
+            self.progress_frame, width=self.width, height=5, corner_radius=3,
             fg_color=theme.field_bg, progress_color=theme.accent,
             mode="determinate", indeterminate_speed=0.8,
         )
         self.progress_bar.pack(fill="x", pady=(5, 0))
         self.progress_details = ctk.CTkLabel(
-            self.progress_frame, text="", width=1, height=1, anchor="w", justify="left", wraplength=142,
+            self.progress_frame, text="", width=1, height=1, justify="center", wraplength=self.width,
             font=(theme.ui_font_family, 13, "bold"), text_color=theme.text_primary,
         )
         self.progress_details.pack(fill="x", pady=(6, 0))
         self.progress_bar.bind("<Destroy>", self._stop_animation, add="+")
         self.action = glass(ctk.CTkButton, primary=True)(
-            self.frame, text="", height=34, width=142, corner_radius=8,
+            self.frame, text="", height=36, width=self.width, corner_radius=10,
             fg_color=theme.accent_fill, hover_color=theme.accent_hover,
             text_color=theme.on_accent, text_color_disabled=theme.on_accent_disabled,
-            font=(theme.ui_font_family, 11, "bold"), command=self.open_update,
+            font=(theme.ui_font_family, 12, "bold"), command=self.open_update,
         )
         enable_ctk_button_keyboard(self.action, focus_color=theme.text_primary)
         self._render()
@@ -142,9 +143,10 @@ class SidebarUpdates:
         self._progress = update_progress.get_progress()
         active = self._progress["active"]
         theme, result = self.theme, self._snapshot
+        idle = "button.check_updates" if self.width >= 176 else "dashboard.check_updates"
         self.button.configure(
             text=t("dashboard.update_progress_busy" if active else
-                   "dashboard.update_checking" if self._checking else "dashboard.check_updates"),
+                   "dashboard.update_checking" if self._checking else idle),
             state="disabled" if self._checking or self.task.running or active else "normal",
         )
         self.action.configure(state="disabled" if self._checking or active else "normal")
