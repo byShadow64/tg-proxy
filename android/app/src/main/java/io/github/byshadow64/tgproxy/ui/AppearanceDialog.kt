@@ -23,9 +23,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
@@ -48,9 +48,9 @@ import io.github.byshadow64.tgproxy.ui.theme.palette
 @Composable
 internal fun AppearanceButton(onClick: () -> Unit) {
     val title = stringResource(R.string.appearance_title)
-    val ink = MaterialTheme.colorScheme.onSurface
+    val ink = MaterialTheme.colorScheme.primary
     IconButton(onClick, Modifier.testTag("appearance_open").semantics { contentDescription = title }) {
-        Canvas(Modifier.size(26.dp)) {
+        Canvas(Modifier.size(40.dp).glassSurface(radius = 20.dp).padding(9.dp)) {
             val u = size.width / 24f
             val outline = Path().apply {
                 moveTo(12f * u, 2f * u)
@@ -92,7 +92,7 @@ internal fun AppearanceDialog(
                 val colors = MaterialTheme.colorScheme
                 val shape = RoundedCornerShape(26.dp)
                 Column(Modifier.padding(12.dp).widthIn(max = 456.dp).fillMaxWidth()
-                    .clip(shape).glassAtmosphere().border(1.dp, colors.outline.copy(alpha = 0.6f), shape)
+                    .clip(shape).glassAtmosphere().border(0.8.dp, colors.outline.copy(alpha = 0.27f), shape)
                     .testTag("appearance_dialog").semantics { paneTitle = title }) {
                     Row(Modifier.padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically) {
@@ -150,7 +150,7 @@ private fun StatusPreview(status: ProxyStatus, port: Int?) {
     val accent = if (status == ProxyStatus.ERROR) colors.error else colors.primary
     Row(Modifier.fillMaxWidth().glassSurface(radius = 18.dp, tint = accent).padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(13.dp).background(Brush.linearGradient(listOf(Color.White, accent, accent)), CircleShape))
+        Box(Modifier.size(9.dp).background(accent, CircleShape))
         Column(Modifier.weight(1f)) {
             Text(stringResource(statusTitles(status).first), color = colors.onSurface,
                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -182,7 +182,7 @@ private fun ThemePicker(theme: ThemeMode, select: (ThemeMode) -> Unit) {
                     .testTag("appearance_theme_${mode.id}").selectable(active, role = Role.RadioButton) { select(mode) },
                     contentAlignment = Alignment.Center) {
                     Text(stringResource(mode.title), style = MaterialTheme.typography.labelLarge,
-                        color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                        color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium, textAlign = TextAlign.Center)
                 }
             }
@@ -221,9 +221,9 @@ private fun StylePicker(value: GlassStyle, icons: Boolean, select: (GlassStyle) 
                                     if (icons) {
                                         LauncherPreview(style, Modifier.matchParentSize())
                                     } else {
-                                        val glass = style.palette(dark = true)
-                                        val sky = Brush.linearGradient(listOf(glass.band, glass.colors.surface,
-                                            glass.colors.background, glass.lens, glass.flare))
+                                        val glass = style.palette(dark = colors.background.luminance() < 0.42f)
+                                        val sky = Brush.linearGradient(listOf(glass.colors.surface,
+                                            glass.colors.primaryContainer, glass.lens))
                                         Box(Modifier.matchParentSize().background(sky))
                                         GlassPlane(glass.colors.primary, Modifier.size(39.dp))
                                     }
@@ -262,27 +262,28 @@ private fun SelectionMark(modifier: Modifier) {
 }
 
 @Composable
-private fun GlassPlane(accent: Color, modifier: Modifier) {
+internal fun GlassPlane(accent: Color, modifier: Modifier) {
     Canvas(modifier) {
         val w = size.width
         val h = size.height
-        val ice = lerp(accent, Color.White, 0.66f)
-        val shadow = lerp(accent, Color.Black, 0.62f)
-        val edge = Stroke(1.dp.toPx(), join = StrokeJoin.Round)
-        fun wing(a: Offset, b: Offset, light: Color) {
+        val light = lerp(accent, Color.White, 0.64f)
+        val shadow = lerp(accent, Color.Black, 0.46f)
+        val tip = Offset(w * 0.96f, h * 0.06f)
+        val fold = Offset(w * 0.36f, h * 0.58f)
+        val tail = Offset(w * 0.39f, h * 0.89f)
+        val inner = Offset(w * 0.48f, h * 0.66f)
+        fun wing(a: Offset, b: Offset, from: Color, to: Color) {
             val path = Path().apply {
                 moveTo(a.x, a.y)
-                lineTo(w * 0.94f, h * 0.10f)
+                lineTo(tip.x, tip.y)
                 lineTo(b.x, b.y)
                 close()
             }
-            drawPath(path, Brush.linearGradient(listOf(light, accent, shadow), a, b))
-            drawPath(path, ice, alpha = 0.88f, style = edge)
+            drawPath(path, Brush.linearGradient(listOf(from, to), tip, b))
         }
-        val fold = Offset(w * 0.36f, h * 0.60f)
-        val inner = Offset(w * 0.46f, h * 0.67f)
-        wing(Offset(w * 0.05f, h * 0.49f), fold, ice)
-        wing(fold, Offset(w * 0.40f, h * 0.86f), shadow)
-        wing(inner, Offset(w * 0.75f, h * 0.90f), ice)
+        wing(Offset(w * 0.02f, h * 0.46f), fold, accent, light)
+        wing(fold, tail, shadow, accent)
+        wing(tail, Offset(w * 0.64f, h * 0.71f), accent, shadow)
+        wing(inner, Offset(w * 0.74f, h * 0.94f), accent, lerp(accent, shadow, 0.34f))
     }
 }

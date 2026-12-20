@@ -58,7 +58,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -238,9 +237,9 @@ internal fun GlassTabBar(
     val railTint = Brush.verticalGradient(listOf(glass.railTop, glass.railBottom))
     val railEdge = Brush.verticalGradient(
         listOf(
-            Color.White.copy(alpha = if (dark) 0.66f else 0.98f),
-            colors.outline.copy(alpha = if (dark) 0.39f else 0.41f),
-            if (dark) colors.primary.copy(alpha = 0.68f) else colors.outline.copy(alpha = 0.50f),
+            Color.White.copy(alpha = if (dark) 0.24f else 0.98f),
+            colors.outline.copy(alpha = 0.16f),
+            colors.outline.copy(alpha = 0.30f),
         ),
     )
     Box(
@@ -259,9 +258,9 @@ internal fun GlassTabBar(
         ) {
             Box(
                 Modifier.matchParentSize()
-                    .shadow(6.dp, railShape, clip = false)
+                    .shadow(4.dp, railShape, clip = false)
                     .clip(railShape)
-                    .border(1.dp, railEdge, railShape),
+                    .border(0.8.dp, railEdge, railShape),
             ) {
                 railBackdrop(Modifier.matchParentSize())
                 Box(Modifier.matchParentSize().background(railTint))
@@ -327,9 +326,9 @@ internal fun GlassTabBar(
                         })
                         // Keep dark labels legible even as the lens crosses a dark button or graphic.
                         lensBackdrop(Modifier.matchParentSize().graphicsLayer {
-                            alpha = geometry().lift * if (dark) 1f else GlassPalette.LENS_BACKDROP_ALPHA
+                            alpha = geometry().lift * GlassPalette.LENS_BACKDROP_ALPHA
                         }) { geometry().lift }
-                        Box(Modifier.matchParentSize().lensSheen(dark, glass.flare) { geometry().lift })
+                        Box(Modifier.matchParentSize().lensSheen(dark) { geometry().lift })
                     }
                 }
                 Row(
@@ -352,7 +351,7 @@ internal fun GlassTabBar(
                         Column(
                             Modifier.weight(1f)
                                 .fillMaxHeight()
-                                .heightIn(min = 48.dp)
+                                .heightIn(min = 54.dp)
                                 .testTag("nav_$index")
                                 .clip(tabShape)
                                 .selectable(
@@ -383,7 +382,7 @@ internal fun GlassTabBar(
                     }
                 }
                 GlassLensPlacement(Modifier.matchParentSize(), geometry) {
-                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark, glass.lensEdge) { geometry().lift })
+                    Box(Modifier.testTag("glass_tab_lens").lensRim(dark, colors.primary) { geometry().lift })
                 }
             }
         }
@@ -408,27 +407,13 @@ private fun GlassLensPlacement(
     }
 }
 
-private fun Modifier.lensSheen(dark: Boolean, flash: Color, lift: () -> Float) = drawWithCache {
+private fun Modifier.lensSheen(dark: Boolean, lift: () -> Float) = drawWithCache {
     val sheen = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = if (dark) 0.19f else 0.36f),
-        0.26f to Color.White.copy(alpha = if (dark) 0.045f else 0.09f),
-        0.55f to Color.Transparent,
-        1f to Color.White.copy(alpha = if (dark) 0.09f else 0.13f),
+        0f to Color.White.copy(alpha = if (dark) 0.105f else 0.24f),
+        0.48f to Color.Transparent,
+        1f to Color.White.copy(alpha = if (dark) 0.04f else 0.09f),
     )
-    val flare = listOf(flash.copy(alpha = 0.87f), flash.copy(alpha = 0f))
-    val r = size.height.coerceAtLeast(1f)
-    val upper = Brush.radialGradient(flare, Offset(size.width * 0.24f, -0.07f * r), radius = r * 0.54f)
-    val lower = Brush.radialGradient(flare, Offset(size.width * 0.76f, 1.08f * r), radius = r * 0.43f)
-    // Keep the bright lower reflection on the rim, clear of the tab label at any font scale.
-    val rimScale = (10.dp.toPx() / r).coerceAtMost(1f)
-    onDrawBehind {
-        val raised = lift()
-        drawRect(sheen)
-        drawRect(upper, alpha = 1f - raised)
-        scale(1f, rimScale, pivot = Offset(0f, r)) {
-            drawRect(lower, alpha = 1f - raised)
-        }
-    }
+    onDrawBehind { drawRect(sheen, alpha = 1f - lift() * 0.65f) }
 }
 
 private fun Modifier.lensRim(dark: Boolean, accent: Color, lift: () -> Float) = drawWithCache {
@@ -436,10 +421,10 @@ private fun Modifier.lensRim(dark: Boolean, accent: Color, lift: () -> Float) = 
     val inset = width / 2f
     val inner = Size((size.width - width).coerceAtLeast(0f), (size.height - width).coerceAtLeast(0f))
     val edge = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = if (dark) 0.56f else 0.78f),
-        0.34f to if (dark) Color.White.copy(alpha = 0.15f) else accent.copy(alpha = 0.32f),
-        0.66f to if (dark) Color.White.copy(alpha = 0.07f) else accent.copy(alpha = 0.42f),
-        1f to accent.copy(alpha = if (dark) 0.88f else 0.62f),
+        0f to Color.White.copy(alpha = if (dark) 0.38f else 0.78f),
+        0.34f to if (dark) Color.White.copy(alpha = 0.15f) else accent.copy(alpha = 0.20f),
+        0.66f to if (dark) Color.White.copy(alpha = 0.07f) else accent.copy(alpha = 0.18f),
+        1f to accent.copy(alpha = if (dark) 0.55f else 0.30f),
     )
     val stroke = Stroke(width)
     onDrawBehind {

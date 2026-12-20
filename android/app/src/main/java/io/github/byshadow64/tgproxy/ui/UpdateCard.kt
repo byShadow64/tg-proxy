@@ -1,22 +1,17 @@
 package io.github.byshadow64.tgproxy.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.BuildConfig
@@ -30,12 +25,7 @@ import java.util.TimeZone
 internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings: Boolean = false) {
     GlassPanel(Modifier.fillMaxWidth().testTag("update_card")) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                stringResource(R.string.update_title),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.semantics { heading() },
-            )
+            CardHeading(AppIcon.UPDATE, stringResource(R.string.update_title), bottomSpace = false)
             val text = when (state.phase) {
                 UpdatePhase.IDLE -> stringResource(if (state.automatic) R.string.update_intro else R.string.update_intro_manual)
                 UpdatePhase.CHECKING -> stringResource(R.string.update_checking)
@@ -53,7 +43,8 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                 UpdatePhase.CONFIRM -> stringResource(R.string.update_confirm)
                 UpdatePhase.ERROR -> stringResource(if (state.errorRes != 0) state.errorRes else R.string.update_network_error)
             }
-            Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("update_status"))
+            Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("update_status"),
+                color = if (state.phase == UpdatePhase.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             // A failed or cancelled Android installation retains the verified APK
             // and returns to READY so it can be retried. Keep its outcome visible
             // separately; READY describes the file, not installation success.
@@ -109,20 +100,22 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                     else stringResource(R.string.update_last_checked, checkedAt),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.testTag("update_last_checked"))
-                Text(stringResource(R.string.update_install_note), style = MaterialTheme.typography.bodySmall)
-                UpdateOption(stringResource(R.string.update_automatic), "update_auto_check", state.automatic) {
+                Text(stringResource(R.string.update_install_note), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))
+                SwitchRow(stringResource(R.string.update_automatic), "update_auto_check", state.automatic) {
                     actions.onUpdateOptions(it, state.wifiDownload)
                 }
-                UpdateOption(stringResource(R.string.update_wifi), "update_auto_download", state.wifiDownload) {
+                SwitchRow(stringResource(R.string.update_wifi), "update_auto_download", state.wifiDownload) {
                     actions.onUpdateOptions(state.automatic, it)
                 }
                 if (BuildConfig.STABLE) {
-                    UpdateOption(stringResource(R.string.update_dev), "update_dev",
+                    SwitchRow(stringResource(R.string.update_dev), "update_dev",
                         !state.stableChannel, state.canChangeChannel) { actions.onStableChannel(!it) }
                     Text(stringResource(R.string.update_dev_hint), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
-                    UpdateOption(stringResource(R.string.update_stable), "update_stable",
+                    SwitchRow(stringResource(R.string.update_stable), "update_stable",
                         state.stableChannel, state.canChangeChannel, actions.onStableChannel)
                     Text(stringResource(R.string.update_stable_hint), style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -131,17 +124,5 @@ internal fun UpdateCard(state: UpdateUiState, actions: TgProxyActions, settings:
                     modifier = Modifier.fillMaxWidth().testTag("update_check_again")) { Text(stringResource(R.string.update_check)) }
             }
         }
-    }
-}
-
-@Composable
-private fun UpdateOption(label: String, tag: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(tag)
-            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.bodyMedium)
-        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
