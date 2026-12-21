@@ -27,8 +27,10 @@ class Window:
 
 class LinuxSettingsEditorTest(unittest.TestCase):
     def test_repeated_open_raises_existing_editor_and_save_merges_only_edits(self):
-        with mock.patch.dict(sys.modules, {"pystray": mock.Mock()}):
-            import linux
+        # Keep the modules imported by Linux and the patched dialog in the same
+        # module cache, even when this test runs first in a fresh interpreter.
+        self.enterContext(mock.patch.dict(sys.modules, {"pystray": mock.Mock()}))
+        import linux
         cfg = dict(linux.DEFAULT_CONFIG, port=1443, appearance="auto")
         window = Window()
         self.enterContext(mock.patch.multiple(
