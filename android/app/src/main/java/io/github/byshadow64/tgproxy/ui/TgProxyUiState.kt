@@ -59,6 +59,8 @@ data class SshSetupUiState(
     val host: String = "", val port: Int = 22, val user: String = "root",
     val keyType: String = "", val fingerprint: String = "",
     val progressMessage: String? = null, val percent: Int? = null,
+    val updatingSaved: Boolean = false,
+    val retryVerification: Boolean = false,
 ) { override fun toString() = "SshSetupUiState(phase=$phase, <private>)" }
 
 data class TrafficRate(val receivedBytesPerSecond: Long = 0, val sentBytesPerSecond: Long = 0)
@@ -118,6 +120,9 @@ data class TgProxyUiState(
     val feedback: UiFeedback? = null,
     val connection: io.github.byshadow64.tgproxy.ConnectionAvailability = io.github.byshadow64.tgproxy.ConnectionAvailability.UNKNOWN,
     val hasSavedSettings: Boolean = false,
+    val settingsUnavailable: Boolean = false,
+    val pendingApply: Boolean = false,
+    val rejectedDraft: ProxySettingsUi? = null,
     val helperRecoveryId: Long? = null,
     val checkingHelper: Boolean = false,
     val connectionCheck: ConnectionCheck? = null,
@@ -133,6 +138,9 @@ data class TgProxyUiState(
 )
 
 data class TgProxyActions(
+    val onRetrySettings: () -> Unit = {},
+    val onUpdateSavedHelper: () -> Unit = {},
+    val onRetrySshVerification: () -> Unit = {},
     val onCheckConnection: () -> Unit = {},
     val onFeedbackConsumed: (Long) -> Unit = {},
     val onCheckUpdate: () -> Unit = {},

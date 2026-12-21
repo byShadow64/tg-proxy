@@ -278,6 +278,28 @@ class RunnerTest(unittest.TestCase):
 
 
 class ProtocolTest(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_checks_a_registered_backup_independently_of_the_primary(self):
+        config = ProxyConfig(helper_mode="tls-pin", helper_host="primary.example",
+                             helper_token="synthetic", helper_fingerprint="a" * 64,
+                             helper_auto=True, helper_backup="1.1.1.1")
+        view = d.make_snapshot({"helper_backup": "8.8.8.8"}, running=True, active=config)
+        probes, _ = d._build_probes(view)
+        primary, reserve = [p for p in probes if p.kind == "helper" and p.dc == 2 and not p.media]
+        self.assertEqual((primary.candidate_index, reserve.candidate_index), (1, 2))
+        lease = SimpleNamespace(host="reserve.example", port=8444, token="reserve-only", fingerprint="b" * 64)
+        with patch("utils.helper_registry.discover_helper", return_value=lease) as discover, \
+                patch.object(d.HelperConnection, "connect_v2", AsyncMock(side_effect=[TimeoutError(), "ok"])) as connect:
+            with self.assertRaises(TimeoutError):
+                await d._connect(primary, view)
+            self.assertEqual(await d._connect(reserve, view), "ok")
+            self.assertEqual(discover.call_args.args[0], config.helper_backup)
+            self.assertEqual(connect.call_args.args, (lease.host, lease.port, lease.fingerprint, lease.token, reserve.domain))
+        self.assertNotIn(config.helper_backup, repr(view))
+        self.assertIn("Backup Helper", d._label("helper", 2, False, 2))
+        config.helper_auto = False
+        fresh = d.make_snapshot({}, running=True, active=config)
+        self.assertFalse(any(p.candidate_index for p in d._build_probes(fresh)[0] if p.kind == "helper"))
+
     async def test_transport_options_preserve_production_tls_policy(self):
         for kind, expected_sni in (("direct", None), ("fronted", "sprinthost.ru"), ("worker", None)):
             with patch.object(d.RawWebSocket, "connect", AsyncMock(return_value=Mock())) as connect:

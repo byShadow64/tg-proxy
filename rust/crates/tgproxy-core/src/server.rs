@@ -181,6 +181,7 @@ pub struct ProxyStats {
     upstream_failures: AtomicU64,
     bytes_up: AtomicU64,
     bytes_down: AtomicU64,
+    reply_bytes: AtomicU64,
     tcp_connections: AtomicU64,
     websocket_connections: AtomicU64,
     relay_connections: AtomicU64,
@@ -197,6 +198,7 @@ pub struct Statistics {
     pub upstream_failures: u64,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    pub reply_bytes: u64,
     pub tcp_connections: u64,
     pub websocket_connections: u64,
     pub relay_connections: u64,
@@ -227,6 +229,7 @@ impl Default for ProxyStats {
             upstream_failures: AtomicU64::default(),
             bytes_up: AtomicU64::default(),
             bytes_down: AtomicU64::default(),
+            reply_bytes: AtomicU64::default(),
             tcp_connections: AtomicU64::default(),
             websocket_connections: AtomicU64::default(),
             relay_connections: AtomicU64::default(),
@@ -249,8 +252,11 @@ impl ProxyStats {
     }
 
     #[cfg(any(feature = "helper", feature = "websocket"))]
-    pub(crate) fn add_download(&self, bytes: usize) {
+    pub(crate) fn add_download(&self, bytes: usize, substantive: bool) {
         self.bytes_down.fetch_add(bytes as u64, Relaxed);
+        if substantive {
+            self.reply_bytes.fetch_add(bytes as u64, Relaxed);
+        }
     }
 
     #[cfg(feature = "websocket")]
@@ -290,6 +296,7 @@ impl ProxyStats {
             upstream_failures: self.upstream_failures.load(Relaxed),
             bytes_up: self.bytes_up.load(Relaxed),
             bytes_down: self.bytes_down.load(Relaxed),
+            reply_bytes: self.reply_bytes.load(Relaxed),
             tcp_connections: self.tcp_connections.load(Relaxed),
             websocket_connections: self.websocket_connections.load(Relaxed),
             relay_connections: self.relay_connections.load(Relaxed),
@@ -711,8 +718,8 @@ async fn relay_client(
     let [client_read, relay_write, relay_read, client_write] =
         handshake.ciphers(&config.secret, &relay);
     tokio::select! {
-        result = forward(client_reader, relay_writer, client_read, relay_write, &stats.bytes_up, buffered) => result,
-        result = forward(relay_reader, client_writer, relay_read, client_write, &stats.bytes_down, Vec::new()) => result,
+        result = forward(client_reader, relay_writer, client_read, relay_write, &stats.bytes_up, buffered, None) => result,
+        result = forward(relay_reader, client_writer, relay_read, client_write, &stats.bytes_down, Vec::new(), Some(&stats.reply_bytes)) => result,
     }
 }
 
@@ -723,6 +730,7 @@ async fn forward(
     mut encode: Cipher,
     counter: &AtomicU64,
     buffered: Vec<Vec<u8>>,
+    replies: Option<&AtomicU64>,
 ) -> io::Result<()> {
     for mut bytes in buffered {
         decode.apply_keystream(&mut bytes);
@@ -731,6 +739,7 @@ async fn forward(
         counter.fetch_add(bytes.len() as u64, Relaxed);
     }
     let mut buffer = vec![0; COPY_BUFFER_SIZE];
+    let mut pending = 0u64;
     loop {
         let received = source.read(&mut buffer).await?;
         if received == 0 {
@@ -741,6 +750,15 @@ async fn forward(
         encode.apply_keystream(payload);
         write_relay_chunk(&mut destination, payload).await?;
         counter.fetch_add(received as u64, Relaxed);
+        // A TCP read can split the initial four-byte acknowledgement.
+        // Do not infer frame boundaries from individual socket reads.
+        if let Some(replies) = replies {
+            pending += received as u64;
+            if pending > 4 {
+                replies.fetch_add(pending, Relaxed);
+                pending = 0;
+            }
+        }
     }
 }
 

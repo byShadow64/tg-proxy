@@ -13,6 +13,7 @@ from ctypes import wintypes
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -76,6 +77,13 @@ def verify(executable, *, engine=None, report=None, keep_open=False, hold_second
         report.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="tg-proxy-exe-test-") as folder:
         root = Path(folder)
+        # A portable directory next to the executable takes precedence over APPDATA.
+        # Keep the original binary and all of its siblings outside the test run.
+        target = root / executable.name
+        expected = sha256(executable)
+        shutil.copyfile(executable, target)
+        if sha256(target) != expected or sha256(executable) != expected:
+            raise RuntimeError("The isolated executable differs from the original")
         appdata = root / "AppData"
         settings = appdata / "TgWsProxy"
         settings.mkdir(parents=True)
@@ -102,8 +110,10 @@ def verify(executable, *, engine=None, report=None, keep_open=False, hold_second
         environment = os.environ.copy()
         environment.update(APPDATA=str(appdata), LOCALAPPDATA=str(appdata),
                            USERPROFILE=str(profile), TEMP=str(temporary), TMP=str(temporary))
-        process = subprocess.Popen([str(executable), "--dashboard", "--autostart"],
-                                   cwd=executable.parent, env=environment)
+        if os.path.lexists(root / "TgWsProxy_data"):
+            raise RuntimeError("Unexpected portable data in the isolated test directory")
+        process = subprocess.Popen([str(target), "--dashboard", "--autostart"],
+                                   cwd=root, env=environment)
         log_path = settings / "proxy.log"
         try:
             deadline = time.monotonic() + 30

@@ -6,6 +6,9 @@ from unittest.mock import patch
 from unittest.mock import Mock
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import re
+import posixpath
+import zipfile
 import unittest
 
 from release_tools.bundle import BundleError, load_bundle
@@ -16,6 +19,25 @@ SPEC = importlib.util.spec_from_file_location("test_release_preparer", PATH)
 preparer = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = preparer
 SPEC.loader.exec_module(preparer)
+
+
+class HelperDocumentationTest(unittest.TestCase):
+    def test_archive_has_all_relative_guide_targets_and_keeps_old_layout_readable(self):
+        from release_tools.assets import HELPER_FILES, HELPER_FILES_1161, PublicationError, _validate_helper_zip
+        self.assertEqual(set(preparer.HELPER_FILES), HELPER_FILES)
+        for guide in (p for p in HELPER_FILES if p.endswith(".md")):
+            text = (PATH.parents[1] / guide).read_text(encoding="utf-8")
+            for url in re.findall(r"\]\(([^)]+)\)", text):
+                if "://" not in url and not url.startswith("#"):
+                    target = posixpath.normpath(posixpath.join(posixpath.dirname(guide), url.split("#")[0]))
+                    self.assertIn(target, HELPER_FILES, guide)
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            for name in HELPER_FILES_1161:
+                archive.writestr("TgWsProxy-helper/" + name, b"fixture")
+        _validate_helper_zip(data.getvalue(), version="1.16.1")
+        with self.assertRaises(PublicationError):
+            _validate_helper_zip(data.getvalue(), version="1.16.2")
 
 
 

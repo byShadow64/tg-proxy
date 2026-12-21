@@ -6,7 +6,8 @@ import threading
 
 _lock = threading.Lock()
 _run_id = 0
-_PHASES = frozenset(("preparing", "downloading", "verifying", "starting_installer", "restarting"))
+_PHASES = frozenset(("preparing", "downloading", "verifying", "waiting_settings",
+                     "starting_installer", "restarting"))
 _VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
                       r"(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
                       r"(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\Z")

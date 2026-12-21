@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import kotlinx.coroutines.delay
 import java.net.Inet6Address
 import java.net.InetAddress
 
@@ -32,8 +33,22 @@ internal class ServiceNetworkMonitor(
     private var blocked: Boolean? = null
     private var legacyIdle = false
 
-    @Synchronized fun start() {
-        if (registration != null) return
+    // Called in the service scope. A failed subscription must not leave the
+    // listener blind to handoffs until the next process start.
+    suspend fun startWithRetry(
+        unavailable: () -> Unit,
+        wait: suspend (Long) -> Unit = { delay(it) },
+    ) {
+        if (start()) return
+        unavailable()
+        for (pause in longArrayOf(1_000, 4_000, 16_000)) {
+            wait(pause)
+            if (start()) return
+        }
+    }
+
+    @Synchronized fun start(): Boolean {
+        if (registration != null) return true
         // Sampling before registration means its normal initial onAvailable callback
         // does not reset healthy sessions. A failed sample is only an unknown baseline.
         known = try { network = source.current(); true } catch (_: Exception) { network = null; false }
@@ -115,7 +130,9 @@ internal class ServiceNetworkMonitor(
             registration = null; known = false; network = null; legacyIdle = false
             clearPath()
             runCatching { source.unregister(next) }
+            return false
         }
+        return true
     }
 
     @Synchronized fun stop() {

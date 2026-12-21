@@ -412,6 +412,64 @@ class AutomaticRoutePlannerTest {
         }
     }
 
+    @Test fun allFailedPathsAllowOneDemandDrivenRecoveryWithoutAStampede() {
+        for (backup in listOf(false, true)) {
+            val routes = AutomaticRoutePlanner(backup, { network }, { time })
+            var attempts = 0
+            SessionIo().use { io ->
+                assertThrows(ConnectException::class.java) {
+                    routes.connect(chat, io) { _, _, _ -> attempts++; throw ConnectException() }
+                }
+            }
+            assertEquals(if (backup) 3 else 2, attempts)
+            advance(1000)
+            fun blocked() = SessionIo().use { io ->
+                assertThrows(ConnectException::class.java) {
+                    routes.connect(chat, io) { _, _, _ -> error("Duplicate trial") }
+                }
+            }
+            blocked()
+            advance(1500)
+            SessionIo().use { io ->
+                val trial = routes.connect(chat, io) { path, _, budget ->
+                    assertEquals(Path.DIRECT, path)
+                    assertEquals(8000, budget)
+                    repeat(19) { blocked() }
+                    Idle()
+                }
+                blocked()
+                trial.sentFirstPacket()
+                advance(20)
+                trial.delivered(32, time - 20_000_000L, time)
+            }
+            SessionIo().use { io ->
+                assertEquals(Path.DIRECT, routes.connect(chat, io) { _, _, _ -> Idle() }.path)
+            }
+        }
+    }
+
+    @Test fun aNewMediaRequestSeparatesTwoBurstsEvenIfTheUserPauses() {
+        var stalls = 0
+        val flow = AutomaticRoutePlanner.Flow(Path.DIRECT, Idle(), true, 0L, { time },
+            { if (it) stalls++ }, { _, _ -> })
+        fun read(size: Int, ms: Long) {
+            val start = time
+            advance(ms)
+            flow.delivered(size, start, time)
+        }
+        flow.sentFirstPacket()
+        read(32, 20)
+        repeat(2) {
+            repeat(4) { read(32768, 20) }
+            flow.sentRequest()
+            read(32768, 3000)
+        }
+        assertEquals(0, stalls)
+        repeat(4) { read(32768, 20) }
+        read(32768, 3000)
+        assertEquals(1, stalls)
+    }
+
     @Test fun invalidAutomaticConfigurationNeverSilentlyStartsDirect() {
         val helper = HelperSettings("127.0.0.1", 8444, TlsFixture.pin, "")
         val other = HelperSettings("127.0.0.2", 8444, TlsFixture.pin, "")

@@ -20,12 +20,13 @@ class ProxyLifecycleTest(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.workers, self.controls, self.gates = [], [], []
+        self.waiters = []
         self.original_thread = threading.Thread
         self.runtime = ProxyConfig()
         self.config = default_tray_config()
         self.config.update(host="127.0.0.1", port=0, dc_ip=[], pool_size=0,
                            cfproxy=False, h2=False, secret="a" * 32)
-        for name, value in (("_proxy_thread", None), ("_async_stop", None),
+        for name, value in (("_proxy_thread", None), ("_async_stop", None), ("_pending_restart", None),
                             ("_proxy_stop_requested", None), ("PROXY_STOP_TIMEOUT", 0.05)):
             self.stack.enter_context(patch.object(tray_common, name, value, create=True))
         self.stack.enter_context(patch.object(tray_common, "proxy_config", self.runtime))
@@ -40,6 +41,8 @@ class ProxyLifecycleTest(unittest.TestCase):
         worker = self.original_thread(*args, **kwargs)
         if kwargs.get("name") == "proxy":
             self.workers.append(worker)
+        elif kwargs.get("name") == "proxy-restart-wait":
+            self.waiters.append(worker)
         return worker
 
     def tearDown(self):
@@ -53,9 +56,9 @@ class ProxyLifecycleTest(unittest.TestCase):
                 loop.call_soon_threadsafe(event.set)
             except RuntimeError:
                 pass
-        for worker in self.workers:
+        for worker in self.waiters + self.workers:
             worker.join(timeout=2)
-        alive = [worker.name for worker in self.workers if worker.is_alive()]
+        alive = [worker.name for worker in self.workers + self.waiters if worker.is_alive()]
         self.stack.close()
         self.assertFalse(alive, f"Leaked proxy workers: {alive}")
 
@@ -229,6 +232,49 @@ class ProxyLifecycleTest(unittest.TestCase):
         worker.join(timeout=1)
         self.assertTrue(tray_common.stop_proxy())
         self.assertFalse(tray_common.proxy_running())
+
+    def delayed_restart(self, *, cancel=None):
+        release, started_again, exiting = threading.Event(), threading.Event(), threading.Event()
+        self.gates.append(release)
+
+        async def run(stop_event):
+            if len(self.workers) == 1:
+                await stop_event.wait()
+                while not release.is_set():
+                    await asyncio.sleep(.002)
+            else:
+                started_again.set()
+                await stop_event.wait()
+
+        started = self.install_run(run)
+        self.assertTrue(tray_common.start_proxy(self.config, self.error))
+        self.assertTrue(started.wait(1))
+        self.assertFalse(tray_common.restart_proxy(self.config, self.error, is_exiting=exiting.is_set))
+        self.assertTrue(tray_common.restart_pending())
+        waiter, = self.waiters
+        self.assertEqual(len(self.workers), 1)
+        if cancel == "stop":
+            self.assertFalse(tray_common.stop_proxy())
+        elif cancel == "exit":
+            exiting.set()
+        release.set()
+        waiter.join(timeout=2)
+        self.assertFalse(waiter.is_alive())
+        self.assertFalse(tray_common.restart_pending())
+        if not cancel:
+            self.assertTrue(started_again.wait(1))
+        self.assertEqual(len(self.workers), 1 if cancel else 2)
+        self.assertTrue(tray_common.stop_proxy())
+        self.error.assert_not_called()
+
+    def test_restart_continues_after_timeout_without_overlapping_listeners(self):
+        self.delayed_restart()
+
+    def test_stop_cancels_the_delayed_restart(self):
+        self.delayed_restart(cancel="stop")
+
+    def test_exit_cancels_the_delayed_restart(self):
+        self.delayed_restart(cancel="exit")
 
     def test_cancelled_update_restarts_only_after_the_original_worker_has_exited(self):
         release = threading.Event()

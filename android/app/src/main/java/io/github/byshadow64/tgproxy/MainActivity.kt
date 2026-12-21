@@ -74,6 +74,9 @@ class MainActivity : ComponentActivity() {
                 update = updateState, connection = connection,
             )
             TgProxyApp(state, TgProxyActions(
+                onRetrySettings = AppRuntime::retrySettings,
+                onUpdateSavedHelper = AppRuntime::openSavedHelperUpdate,
+                onRetrySshVerification = AppRuntime::retrySshVerification,
                 onCheckConnection = { AppRuntime.checkConnection(connectionMonitor.state.value) },
                 onFeedbackConsumed = { AppRuntime.consumeFeedback(it) },
                 onCheckUpdate = { UpdateManager.check() },

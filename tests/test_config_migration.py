@@ -31,6 +31,31 @@ class ConfigMigrationTest(unittest.TestCase):
     def _write_legacy(self, value):
         self.legacy_file.write_text(json.dumps(value), encoding="utf-8")
 
+    def test_bad_route_structure_repairs_only_routes_and_preserves_every_original(self):
+        self.app_dir.mkdir()
+        profile = {"port": 3012, "secret": "c" * 32, "helper_enabled": True, "helper_host": "saved.example"}
+        for routes in (None, 42, [None], "malformed route"):
+            with self.subTest(routes=routes):
+                original = json.dumps(dict(profile, dc_ip=routes)).encode()
+                tray_common.CONFIG_FILE.write_bytes(original)
+                config = tray_common.load_config()
+                self.assertEqual(config["dc_ip"], tray_common.DEFAULT_CONFIG["dc_ip"])
+                self.assertEqual({k: config[k] for k in profile}, profile)
+                copies = self.app_dir.glob("config.json.invalid-routes.bak*")
+                self.assertIn(original, [p.read_bytes() for p in copies])
+        for valid in ([], ["2:149.154.167.220"]):
+            tray_common.CONFIG_FILE.write_text(json.dumps(dict(profile, dc_ip=valid)), encoding="utf-8")
+            self.assertEqual(tray_common.load_config()["dc_ip"], valid)
+
+    def test_bad_routes_are_never_overwritten_if_the_copy_fails(self):
+        self.app_dir.mkdir()
+        original = b'{"dc_ip":null}'
+        tray_common.CONFIG_FILE.write_bytes(original)
+        with mock.patch.object(tray_common, "_backup_once", return_value=None), self.assertRaises(OSError):
+            tray_common.load_config()
+        self.assertEqual(tray_common.CONFIG_FILE.read_bytes(), original)
+        self.assertFalse(tray_common.apply_proxy_config({"dc_ip": [None]}))
+
     def test_migrates_old_values_and_backs_up_source(self):
         self._write_legacy({
             "host": "127.0.0.2", "port": 1600,

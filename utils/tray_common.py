@@ -412,6 +412,13 @@ def load_config() -> dict:
         )
     cfg = deepcopy(DEFAULT_CONFIG)
     cfg.update(data)
+    routes = cfg["dc_ip"]
+    if not isinstance(routes, list) or not all(isinstance(item, str) for item in routes):
+        if not missing and _backup_once(CONFIG_FILE, ".invalid-routes.bak") is None:
+            raise OSError("Could not preserve configuration before route repair")
+        cfg["dc_ip"] = deepcopy(DEFAULT_CONFIG["dc_ip"])
+        migrated = True
+        log.warning("Invalid dc_ip structure; using default routes")
     for key in RESOURCE_LIMITS:
         try:
             cfg[key] = resource_value(key, cfg[key])
@@ -526,6 +533,7 @@ _proxy_stop_requested: Optional[threading.Event] = None
 _rust_engine = None
 _proxy_lifecycle_lock = threading.RLock()
 _proxy_diagnostics_state = (0, None)
+_pending_restart = None
 PROXY_STOP_TIMEOUT = 5.0
 
 
@@ -597,8 +605,8 @@ def apply_proxy_config(cfg: dict) -> bool:
     dc_ip_list = cfg.get("dc_ip", DEFAULT_CONFIG["dc_ip"])
     try:
         dc_redirects = parse_dc_ip_list(dc_ip_list)
-    except ValueError as e:
-        log.error("Bad config dc_ip: %s", e)
+    except (ValueError, TypeError):
+        log.error("Invalid dc_ip routes")
         return False
 
     try:
@@ -733,7 +741,9 @@ def start_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
 def stop_proxy() -> bool:
     """Wait for a confirmed shutdown; call from a background UI action."""
     global _proxy_thread, _async_stop, _proxy_stop_requested, _proxy_diagnostics_state, _rust_engine
+    global _pending_restart
     with _proxy_lifecycle_lock:
+        _pending_restart = None
         generation, active = _proxy_diagnostics_state
         _proxy_diagnostics_state = (generation + 1, active)
         thread = _proxy_thread
@@ -775,26 +785,57 @@ def recover_proxy_after_update_stop(
     on_error: Callable[[str], None], is_exiting: Callable[[], bool],
 ) -> bool:
     """Restore only the worker this update stopped, after it really exits."""
+    return _resume_after_stop(pending, cfg, on_error, is_exiting)
+
+
+def _resume_after_stop(pending, cfg, on_error, cancelled):
     thread, generation = pending
     while thread is not threading.current_thread():
         with _proxy_lifecycle_lock:
-            if (is_exiting() or _proxy_thread is not thread
+            if (cancelled() or _proxy_thread is not thread
                     or _proxy_diagnostics_state[0] != generation):
                 return False
             if not thread.is_alive():
-                log.info("Restoring proxy after cancelled update")
+                log.info("Starting proxy after delayed shutdown")
                 return start_proxy(cfg, on_error)
         # A later manual stop, restart or app exit can supersede this request.
         thread.join(timeout=0.25)
     return False
 
 
-def restart_proxy(cfg: dict, on_error: Callable[[str], None]) -> bool:
+def restart_pending() -> bool:
+    return _pending_restart is not None
+
+
+def restart_proxy(cfg: dict, on_error: Callable[[str], None], *, is_exiting=lambda: False) -> bool:
+    """Return whether startup was immediate. A slow shutdown continues in the background."""
+    global _pending_restart
     with _proxy_lifecycle_lock:
-        log.info("Restarting proxy...")
-        if not stop_proxy():
+        if is_exiting():
             return False
-        return start_proxy(cfg, on_error)
+        log.info("Restarting proxy...")
+        if stop_proxy():
+            return not is_exiting() and start_proxy(cfg, on_error)
+        if is_exiting() or _proxy_thread is threading.current_thread():
+            return False
+        pending = _pending_restart = (_proxy_thread, _proxy_diagnostics_state[0])
+
+        def resume():
+            global _pending_restart
+            try:
+                _resume_after_stop(pending, cfg, on_error, is_exiting)
+            finally:
+                with _proxy_lifecycle_lock:
+                    if _pending_restart is pending:
+                        _pending_restart = None
+
+        try:
+            threading.Thread(target=resume, daemon=True, name="proxy-restart-wait").start()
+        except RuntimeError:
+            from ui.i18n import t
+            _pending_restart = None
+            on_error(t("dashboard.restart_failed"))
+        return False
 
 
 def proxy_running() -> bool:

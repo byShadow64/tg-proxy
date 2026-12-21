@@ -39,6 +39,9 @@ internal class AutomaticRoutePlanner(
         val samples = Path.entries.associateWith { Sample() }
         var lastComparison: Long? = null
         var nextId = 0L
+        var retryAllAt: Long? = null
+        var recoveryDelay = FIRST_TRIAL_NS
+        var recoveryIndex = 0
     }
     private data class Choice(val state: Scores, val path: Path, val count: Int, val id: Long)
 
@@ -70,6 +73,19 @@ internal class AutomaticRoutePlanner(
             Scores(target, hint?.path ?: Path.DIRECT)
         }
         val choices = remaining.filter { state.samples.getValue(it).available(at) }
+        if (choices.isEmpty()) {
+            // Only a new client can test an outage. One reservation per DC and
+            // traffic class prevents a burst of simultaneous speculative dials.
+            if (remaining.size != if (backup) 3 else 2) return null
+            val retry = state.retryAllAt ?: return null
+            if (at - retry < 0L) return null
+            val path = remaining.elementAt(state.recoveryIndex)
+            state.recoveryIndex = (state.recoveryIndex + 1) % remaining.size
+            state.retryAllAt = at + SETUP_NS
+            state.recoveryDelay = minOf(state.recoveryDelay * 2, RETRY_NS)
+            state.samples.getValue(path).tried = at
+            return Choice(state, path, 1, ++state.nextId)
+        }
         val preferred = state.preferred
         val other = if (preferred == Path.DIRECT) Path.PRIMARY else Path.DIRECT
         val current = state.samples.getValue(preferred)
@@ -121,6 +137,9 @@ internal class AutomaticRoutePlanner(
         sample.lastInterruption = null
         sample.hardFailure = !interrupted
         sample.retryAt = at + RETRY_NS
+        if (state.samples.all { (key, value) -> (key == Path.BACKUP && !backup) || !value.available(at) }) {
+            state.retryAllAt = at + state.recoveryDelay + kotlin.random.Random.nextLong(500 * NS_PER_MS)
+        }
         sample.latencyMs = null
         sample.transferMs = null
         if (path == state.preferred) {
@@ -138,6 +157,9 @@ internal class AutomaticRoutePlanner(
         if (latency != null) {
             if (id < sample.confirmedId) return
             sample.confirmedId = id
+            state.retryAllAt = null
+            state.recoveryDelay = FIRST_TRIAL_NS
+            state.recoveryIndex = 0
             sample.hardFailure = false
             sample.retryAt = null
         }
@@ -227,6 +249,8 @@ internal class AutomaticRoutePlanner(
         private val onSample: (Double?, Double?) -> Unit,
     ) {
         @Volatile private var sent: Long? = null
+        @Volatile private var requests = 0L
+        private var deliveredRequests = 0L
         private var replied = false
         private var bytes = 0
         private var waitingNs = 0L
@@ -234,6 +258,8 @@ internal class AutomaticRoutePlanner(
         private var activeBurst = false
 
         fun sentFirstPacket() { sent = now() }
+        // Only the upload thread writes this counter.
+        fun sentRequest() { requests++ }
         fun failedFirstReply() { if (!replied) onFailure(false) }
 
         fun upstreamInterrupted(frameTimedOut: Boolean) {
@@ -249,6 +275,9 @@ internal class AutomaticRoutePlanner(
         /** Only bytes delivered to the local client qualify. Exclude client write
          * stalls, control frames and pauses separating different media requests. */
         fun delivered(size: Int, readStart: Long, readEnd: Long) {
+            val current = requests
+            val nextRequest = current != deliveredRequests
+            deliveredRequests = current
             if (!replied) {
                 replied = true
                 lastRead = readEnd
@@ -267,7 +296,7 @@ internal class AutomaticRoutePlanner(
             }
             val wait = readEnd - readStart
             if (wait !in 0L..GAP_NS) {
-                if (activeBurst && wait in GAP_NS..MAX_STALL_NS) onFailure(true)
+                if (!nextRequest && activeBurst && wait in GAP_NS..MAX_STALL_NS) onFailure(true)
                 resetBurst()
                 return
             }
@@ -285,6 +314,7 @@ internal class AutomaticRoutePlanner(
     private companion object {
         const val NS_PER_MS = 1_000_000L
         const val SETUP_NS = 8_000 * NS_PER_MS
+        const val FIRST_TRIAL_NS = 2_000 * NS_PER_MS
         const val RETRY_NS = 30_000 * NS_PER_MS
         const val TRIAL_NS = 5_000 * NS_PER_MS
         const val GAP_NS = 1_500 * NS_PER_MS

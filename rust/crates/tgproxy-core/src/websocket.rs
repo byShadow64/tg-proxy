@@ -1343,7 +1343,7 @@ async fn transfer(
                     write_relay_chunk(&mut client_destination, payload)
                         .await
                         .map_err(TransferError::Client)?;
-                    stats.add_download(payload.len());
+                    stats.add_download(payload.len(), substantive_reply);
                     if let Some(feedback) = media_feedback {
                         let delivered_at = Instant::now();
                         if measuring && substantive_reply && offset == 0 {

@@ -706,6 +706,72 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun profileReadFailureOffersOneExplicitRetryWithoutStartingProxy() {
+        var retries = 0
+        var starts = 0
+        render(state = TgProxyUiState(status = ProxyStatus.ERROR, settingsUnavailable = true),
+            actions = TgProxyActions(onRetrySettings = { retries++ }, onStart = { starts++ }))
+        compose.onNodeWithTag("proxy_action").assertDoesNotExist()
+        scrollTo("overview_content", "retry_settings")
+        compose.onNodeWithTag("retry_settings").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, retries); assertEquals(0, starts) }
+    }
+
+    @Test
+    fun pendingProfileCanBeAppliedWithoutMakingAnotherEdit() {
+        var applied: String? = null
+        render(state = TgProxyUiState(settings = ProxySettingsUi(localPort = "2443"),
+            status = ProxyStatus.RUNNING, runningPort = 1443, hasSavedSettings = true, pendingApply = true),
+            actions = TgProxyActions(onRestartWithSettings = { applied = it.localPort }))
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "pending_apply")
+        compose.onNodeWithTag("pending_apply").assertTextContains("1443", substring = true)
+        scrollTo("routes_content", "save_settings")
+        compose.onNodeWithTag("save_settings").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(null, applied) }
+        compose.onNodeWithText(text(R.string.ui_restart_confirm)).assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals("2443", applied) }
+    }
+
+    @Test
+    fun knownHelperWizardCanBeOpenedAndCancelledWithoutNetwork() {
+        val saved = ProxySettingsUi(helperHost = "192.0.2.10", helperRegistryManaged = true, helperEnabled = true)
+        var state by mutableStateOf(TgProxyUiState(settings = saved, hasSavedSettings = true))
+        var networkCalls = 0
+        compose.setContent { TgProxyApp(state, TgProxyActions(
+            onUpdateSavedHelper = { state = state.copy(sshSetup = SshSetupUiState(
+                host = saved.helperHost, updatingSaved = true)) },
+            onResetHelperSsh = { state = state.copy(sshSetup = SshSetupUiState()) },
+            onProbeHelperSsh = { _, _, _ -> networkCalls++ },
+            onDeployHelperSsh = { _, _, _ -> networkCalls++ },
+            onRetrySshVerification = { networkCalls++ },
+        )) }
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "update_saved_helper")
+        compose.onNodeWithTag("update_saved_helper").assertIsEnabled().performClick()
+        scrollTo("routes_content", "ssh_host")
+        compose.onNodeWithTag("ssh_host").assertIsNotEnabled().assertTextContains(saved.helperHost)
+        scrollTo("routes_content", "ssh_reset")
+        compose.onNodeWithTag("ssh_reset").performClick()
+        compose.onNodeWithTag("ssh_setup").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, networkCalls); assertEquals(saved, state.settings) }
+    }
+
+    @Test
+    fun failedPostInstallCheckOffersVerificationOnly() {
+        var retries = 0
+        render(state = TgProxyUiState(sshSetup = SshSetupUiState(phase = SshSetupPhase.ERROR,
+            host = "192.0.2.10", retryVerification = true)),
+            actions = TgProxyActions(onRetrySshVerification = { retries++ }))
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "ssh_retry_verification")
+        compose.onNodeWithTag("ssh_probe").assertDoesNotExist()
+        compose.onNodeWithTag("ssh_deploy").assertDoesNotExist()
+        compose.onNodeWithTag("ssh_retry_verification").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
+    @Test
     fun runningSettingsRequireExplicitRestartConfirmation() {
         var restarts = 0
         var saves = 0

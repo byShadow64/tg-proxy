@@ -90,6 +90,8 @@ def populate_first_run_window(
     port: int,
     secret: str,
     on_done: Callable[[bool], None],
+    listener_ready: Callable[[], bool] | None = None,
+    running: Callable[[], bool] | None = None,
 ) -> None:
     link_host = get_link_host(host)
     fpx, fpy = FIRST_RUN_FRAME_PAD
@@ -181,7 +183,7 @@ def populate_first_run_window(
         ctk, footer, theme, primary=True, text=t("first_run.connect"), height=44,
         image=icon_image("arrow-right", theme, 18, color="accent_text"), compound="right",
         font=(theme.ui_font_family, 14, "bold"),
-        command=lambda: on_done(True),
+        command=lambda: on_done(True) if listener_ready is None or listener_ready() else None,
     )
     connect_button.pack(fill="x", padx=10, pady=(10, 0))
     later_button = create_action_button(
@@ -192,3 +194,24 @@ def populate_first_run_window(
     )
     later_button.pack(fill="x", padx=10, pady=(8, 10))
     root.protocol("WM_DELETE_WINDOW", lambda: on_done(False))
+    if listener_ready is not None:
+        status = pending = None
+
+        def refresh():
+            nonlocal status, pending
+            ready = listener_ready()
+            state = "ready" if ready else "starting" if running is not None and running() else "stopped"
+            if status != state:
+                status = state
+                heading.configure(text=t("first_run.heading" if ready else
+                                         "dashboard.listener_pending" if state == "starting" else "dashboard.offline"))
+                subtitle.configure(text=t("first_run.subtitle" if ready else "first_run.wait"))
+                connect_button.configure(state="normal" if ready else "disabled")
+            pending = root.after(250, refresh)
+
+        def cancel(event):
+            if event.widget is root and pending is not None:
+                root.after_cancel(pending)
+
+        root.bind("<Destroy>", cancel, add="+")
+        refresh()

@@ -40,7 +40,8 @@ HELPER_FILES_1152 = HELPER_FILES_1151 | frozenset({
 })
 
 
-HELPER_FILES = HELPER_FILES_1152 | {"proxy/route_policy.py"}
+HELPER_FILES_1161 = HELPER_FILES_1152 | {"proxy/route_policy.py"}
+HELPER_FILES = HELPER_FILES_1161 | {"docs/SSH_SETUP.md", "docs/DEVICE_REGISTRY.md", "docs/HELPER_PAIRING.md"}
 
 
 _VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?")
@@ -110,9 +111,12 @@ def _validate_helper_zip(data: bytes, *, version: str | None = None):
             # packages include route_policy; never rewrite immutable assets.
             pre_route_policy = version is not None and _version_key(version) <= _version_key("1.15.2")
             registry_names = {"TgWsProxy-helper/" + n for n in HELPER_FILES_1152}
+            before_guides = version is not None and _version_key(version) < _version_key("1.16.2")
+            previous_names = {"TgWsProxy-helper/" + n for n in HELPER_FILES_1161}
             if (len(entries) != len(actual)
                     or (actual != names and not (pre_registry and actual == pairing_names)
                         and not (pre_route_policy and actual == registry_names)
+                        and not (before_guides and actual == previous_names)
                         and not (historical and actual == old_names))):
                 raise ValueError
             if sum(i.file_size for i in entries) > 8 * 1024 * 1024:

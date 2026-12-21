@@ -224,7 +224,16 @@ async fn background_idle_preserves_cipher_state_and_stop_cancels_a_blocked_write
     let observed = count.clone();
     let mut sessions = tokio::task::JoinSet::new();
     sessions.spawn(async move {
-        forward(source, destination, decode, encode, &count, Vec::new()).await
+        forward(
+            source,
+            destination,
+            decode,
+            encode,
+            &count,
+            Vec::new(),
+            None,
+        )
+        .await
     });
 
     for mut bytes in [*b"ping", *b"back"] {
@@ -461,6 +470,7 @@ async fn relays_encrypted_traffic_both_ways_and_closes_on_stop() {
                 upstream_failures: 0,
                 bytes_up: 79,
                 bytes_down: response.len() as u64,
+                reply_bytes: response.len() as u64,
                 tcp_connections: 1,
                 websocket_connections: 0,
                 relay_connections: 0,

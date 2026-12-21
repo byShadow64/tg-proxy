@@ -46,6 +46,8 @@
 
 [Руководство для Windows](docs/RU/README.windows.md) · [Linux](docs/RU/README.linux.md) · [macOS](docs/RU/README.macos.md)
 
+На Linux и macOS клиент запускается из исходников. Доступно подключение к зарегистрированному Helper по IP. Для хранения токена частного Helper нужен Windows DPAPI. Автоматическая установка обновлений доступна в собранном EXE для Windows.
+
 ### Android
 
 1. На Android 8.0 и новее установите APK из выпуска **TG Proxy Android**. Для повседневного использования выбирайте версию без пометки `-dev`.

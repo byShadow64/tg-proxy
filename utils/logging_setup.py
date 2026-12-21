@@ -24,6 +24,17 @@ def log_size_limit(log_max_mb: float) -> int:
     return max(_MIN_BYTES, int(log_max_mb * 1024 * 1024))
 
 
+def apply_log_size(log_max_mb: float) -> None:
+    limit = log_size_limit(log_max_mb)
+    for handler in logging.getLogger().handlers[:]:
+        if getattr(handler, LOG_HANDLER_ROLE, None) == "file":
+            handler.acquire()
+            try:
+                handler.maxBytes = limit
+            finally:
+                handler.release()
+
+
 def apply_logging_verbosity(verbose: bool) -> None:
     """Change future app records without replacing handlers or their history.
 

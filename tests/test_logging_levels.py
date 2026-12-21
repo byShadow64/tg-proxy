@@ -151,6 +151,19 @@ class LoggingLevelsTest(unittest.TestCase):
         )
         return dialog, current, restart, finish
 
+    def test_saved_log_size_changes_the_current_file_limit_without_a_restart(self):
+        tray_common.setup_logging(verbose=True)
+        handler = next(h for h in self.root.handlers if isinstance(h, logging.handlers.RotatingFileHandler))
+        dialog, current, restart, _ = self.dialog(persist=Mock())
+        with patch.object(settings_dialog, "validate_config_form", return_value={"log_max_mb": 2}), \
+                patch.object(settings_dialog.messagebox, "askyesno") as prompt:
+            dialog.save()
+        prompt.assert_not_called()
+        restart.assert_not_called()
+        self.assertEqual(current["log_max_mb"], 2)
+        self.assertEqual(handler.maxBytes, 2 * 1024 * 1024)
+        self.assertIn(handler, self.root.handlers)
+
     def test_successful_save_changes_logging_even_when_restart_is_declined(self):
         tray_common.setup_logging(verbose=True)
         self.inherited.debug("debug-before-successful-save")

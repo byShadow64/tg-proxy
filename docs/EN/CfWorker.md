@@ -54,7 +54,9 @@ Incoming messages are limited to 2 MiB. The TCP upload queue, including its curr
 write, is limited to 4 MiB and 64 messages, and writes run sequentially. A limit or
 connection error closes both endpoints and clears the queue. Telegram connection
 setup has a 10-second deadline. Replies are forwarded in chunks of at most 64 KiB.
-Application routes and update settings are unchanged.
+After a normal WebSocket close (1000), the Worker stops accepting messages and
+allows up to five seconds to finish pending TCP writes. Other close codes
+and transport failures cancel queued writes immediately.
 
 This is a public Telegram-only relay, not an authenticated private Helper. Anyone
 who knows its domain can use it within these constraints. Cloudflare buffers an

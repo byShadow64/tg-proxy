@@ -81,6 +81,8 @@ from utils.tray_common import (
     load_icon,
     log,
     maybe_notify_update,
+    proxy_listener_ready,
+    proxy_running,
     release_lock,
     restart_proxy,
     save_config,
@@ -262,7 +264,7 @@ def _on_copy_link(icon=None, item=None) -> None:
 
 def _on_restart(icon=None, item=None) -> None:
     threading.Thread(
-        target=lambda: restart_proxy(_config, _show_error),
+        target=lambda: restart_proxy(_config, _show_error, is_exiting=lambda: _exiting),
         daemon=True,
         name="proxy-restart",
     ).start()
@@ -360,7 +362,7 @@ def _edit_config_dialog() -> None:
         ctk=ctk, root=root, widgets=widgets, config=_config,
         defaults=DEFAULT_CONFIG, persist=save_config,
         refresh_menu=_refresh_tray_menu, finish=finish,
-        restart=lambda config: restart_proxy(config, _show_error),
+        restart=lambda config: restart_proxy(config, _show_error, is_exiting=lambda: _exiting),
     )
 
     root.protocol("WM_DELETE_WINDOW", dialog.cancel)
@@ -415,6 +417,8 @@ def _show_first_run() -> None:
         port=port,
         secret=secret,
         on_done=done,
+        listener_ready=proxy_listener_ready,
+        running=proxy_running,
     )
     _activate_app()
 

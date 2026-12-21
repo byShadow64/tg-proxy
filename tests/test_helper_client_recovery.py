@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import ssl
 import struct
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -302,6 +303,77 @@ class LeaseRecoveryTest(unittest.IsolatedAsyncioTestCase):
                           iat=now, exp=now + 600, protocol=protocol.PROTOCOL, access=protocol.ACCESS)
         self.fresh = protocol.issue_lease(key, helper_id, identity.device_id, self.pin, now=now)
         self.signed = dict(v=1, descriptor=protocol.sign_envelope(descriptor, key), token=self.fresh)
+
+    async def test_distinct_targets_share_only_registration_and_renew_once_per_address(self):
+        self.client._registered = False
+        self.client._cache.clear()
+        backup = "192.0.2.11"
+        both_started = threading.Barrier(2)
+        requests = []
+
+        async def authenticate(purpose, target):
+            requests.append((purpose, target))
+            if purpose == "register":
+                await asyncio.sleep(.05)
+                return {"v": 1, "device_id": self.client.identity.device_id, "access": protocol.ACCESS}
+            # Each worker runs an independent event loop. They must be able
+            # to overlap the two network lookups after one registration.
+            both_started.wait(timeout=2)
+            return registry.HelperLease(target, 8444, PIN, "test-lease", int(time.time()) + 500)
+
+        with patch.object(self.client, "_authenticate", side_effect=authenticate), \
+                patch.object(self.client, "_verify_lease", side_effect=lambda result, target: result):
+            results = await asyncio.gather(*(asyncio.to_thread(self.client.lease, host)
+                                             for host in (HOST, backup, HOST, backup)))
+        self.assertIs(results[0], results[2])
+        self.assertIs(results[1], results[3])
+        self.assertCountEqual(requests, [("register", ""), ("lease", HOST), ("lease", backup)])
+
+    async def test_primary_refresh_never_blocks_backup_or_resurrects_a_revoked_device(self):
+        backup = "192.0.2.11"
+        previous = self.client._cache[backup] = registry.HelperLease(
+            backup, 8444, PIN, "backup", int(time.time()) + 500)
+        entered, release = threading.Event(), threading.Event()
+
+        async def authenticate(purpose, target):
+            self.assertEqual(purpose, "lease")
+            if target == backup:
+                raise registry.RegistryError("device_denied")
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(.01)
+            return self.signed
+
+        with patch.object(self.client, "_authenticate", side_effect=authenticate):
+            pending = asyncio.create_task(asyncio.to_thread(self.client.lease, HOST, force=True))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                # The primary stays held until both the hit and the explicit
+                # backup request have returned. No wall-clock race is needed.
+                hit = await asyncio.wait_for(asyncio.to_thread(self.client.lease, backup), 1)
+                self.assertIs(hit, previous)
+                with self.assertRaisesRegex(registry.RegistryError, "device_denied"):
+                    await asyncio.wait_for(asyncio.to_thread(self.client.lease, backup, force=True), 1)
+                with self.assertRaises(registry.RegistryCancelled):
+                    await asyncio.to_thread(self.client.lease, HOST, cancelled=lambda: True)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(registry.RegistryError, "device_denied"):
+                await pending
+            with self.assertRaisesRegex(registry.RegistryError, "device_denied"):
+                await asyncio.to_thread(self.client.lease, HOST, force=True)
+            self.assertFalse(self.client._cache)
+            self.assertFalse(self.client._inflight)
+
+    async def test_transient_manual_lookup_failure_preserves_only_a_valid_cached_lease(self):
+        with patch.object(self.client, "_authenticate", side_effect=registry.RegistryError("registry_unavailable")) as auth:
+            with self.assertRaisesRegex(registry.RegistryError, "registry_unavailable"):
+                await asyncio.to_thread(self.client.lease, HOST, force=True)
+            self.assertIs(await asyncio.to_thread(self.client.lease, HOST), self.old)
+            self.client._cache[HOST] = registry.HelperLease(HOST, 8444, PIN, "expired", int(time.time()) - 1)
+            with self.assertRaisesRegex(registry.RegistryError, "registry_unavailable"):
+                await asyncio.to_thread(self.client.lease, HOST)
+            auth.assert_awaited_once()
 
     async def test_expired_uses_verified_rotated_pin_and_port_on_same_host(self):
         connected = object()

@@ -20,7 +20,7 @@ class Endpoint {
   closes = [];
   accept() { assert.equal(this.binaryType, "arraybuffer"); this.accepted = true; }
   addEventListener(type, listener) { this.events.set(type, listener); }
-  emit(type, data) { this.events.get(type)?.({ data }); }
+  emit(type, data) { this.events.get(type)?.(type === "close" ? data ?? {} : { data }); }
   close(code, reason) { this.closes.push({ code, reason }); }
   send(data) { this.sent.push(new Uint8Array(data)); }
 }
@@ -115,6 +115,53 @@ test("serial queue preserves ordinary 64KiB writes while TCP writer is pending",
   assert.equal(fixture.stats.peakWrites, 1);
   server.emit("close");
   await tick();
+});
+
+test("normal close drains accepted TCP writes in order and ignores later data", async () => {
+  const fixture = socketFixture({ hold: true });
+  const server = new Endpoint();
+  worker.bridge(server, fixture.socket);
+  for (const value of [1, 2, 3]) server.emit("message", binary(32768, value));
+  await tick();
+  server.emit("close", { code: 1000, wasClean: true });
+  server.emit("message", binary(32768, 4));
+  fixture.control().enqueue(new Uint8Array([5]));
+  await tick();
+  assert.equal(fixture.stats.close, 0);
+  assert.deepEqual(server.sent, []);
+  fixture.gate.resolve();
+  await tick();
+  assert.deepEqual(fixture.stats.writes.map(data => data[0]), [1, 2, 3]);
+  assert.equal(fixture.stats.close, 1);
+  assert.equal(fixture.stats.abort, 1);
+  assert.equal(server.closes.length, 1);
+});
+
+test("pending writes have one bounded drain deadline and cancellation still aborts", async t => {
+  const timers = new Map();
+  t.mock.method(globalThis, "setTimeout", (callback, ms) => { timers.set(callback, ms); return callback; });
+  t.mock.method(globalThis, "clearTimeout", key => timers.delete(key));
+  for (const reason of ["timeout", "error", "cancel", "unclean"]) {
+    const fixture = socketFixture({ hold: true });
+    const server = new Endpoint();
+    worker.bridge(server, fixture.socket);
+    server.emit("message", binary(64));
+    server.emit("message", binary(64));
+    await tick();
+    server.emit("close", { code: reason === "cancel" ? 1001 : 1000, wasClean: reason !== "unclean" });
+    if (reason === "timeout") {
+      server.emit("close", { code: 1000 });
+      assert.equal(timers.size, 2);
+      const [expire] = [...timers].find(([, ms]) => ms === 5000);
+      expire();
+    }
+    if (reason === "error") server.emit("error");
+    await tick();
+    assert.equal(fixture.stats.writes.length, 1);
+    assert.equal(fixture.stats.close, 1);
+    assert.equal(fixture.stats.abort, 1);
+    assert.equal(timers.size, 0);
+  }
 });
 
 test("one stalled TCP write below the queue limits closes both sides exactly once", async t => {

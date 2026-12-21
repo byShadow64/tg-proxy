@@ -3,6 +3,7 @@ import gc
 import logging
 import json
 import re
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -437,6 +438,36 @@ class NativeLogViewerTest(NativeUiTest):
 
 
 class NativeHelperTest(NativeUiTest):
+    def test_unix_disables_private_tokens_and_keeps_registered_setup_available(self):
+        from ui import helper_form
+
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform), \
+                    mock.patch.object(helper_form, "sys", SimpleNamespace(platform=platform)):
+                root = self.window()
+                form = helper_form.HelperForm(self.ctk, root, self.theme, default_tray_config())
+                self.assertTrue(all(entry.cget("state") == "disabled" for entry in form.tls_entries))
+                setup = form.ssh_setup
+                setup.registry_var.set(False)
+                form._pairing_busy(True)
+                form._pairing_busy(False)
+                self.assertEqual(setup.install_button.cget("state"), "disabled")
+                with mock.patch.object(setup, "_status") as status:
+                    setup.install()
+                self.assertEqual(status.call_args.args[0], "helper.private_unavailable")
+                setup.registry_var.set(True)
+                self.assertEqual(setup.install_button.cget("state"), "normal")
+                params = dict(enabled=True, mode="tls-pin", host="203.0.113.10", port="8444",
+                              fingerprint="a" * 64, private_supported=form.private_supported)
+                with mock.patch.object(helper_form, "protect_token") as protect:
+                    error = helper_form.validate_helper_values({}, token="synthetic", **params)
+                    self.assertEqual(error, t("helper.private_unavailable"))
+                    managed = helper_form.validate_helper_values({}, token="", registry=True, **params)
+                    self.assertTrue(managed["helper_registry"])
+                    self.assertNotIn("helper_token_dpapi", managed)
+                    protect.assert_not_called()
+                root.destroy()
+
     def test_modes_validation_localization_and_fixed_footer(self):
         for language in ("ru", "en"):
             set_language(language)
@@ -554,6 +585,31 @@ class NativeSettingsAndOnboardingTest(NativeUiTest):
             saved.assert_called_once()
             cancelled.assert_called_once()
             root.destroy()
+
+    def test_first_run_waits_for_a_listener_and_rechecks_when_clicked(self):
+        root = self.window()
+        done = mock.Mock()
+        ready = mock.Mock(return_value=False)
+        ctk_tray_ui.populate_first_run_window(
+            self.ctk, root, self.theme, host="127.0.0.1", port=1443, secret="f" * 32,
+            on_done=done, listener_ready=ready, running=lambda: False)
+        self.show(root, "600x560")
+        connect = self.button(root, "first_run.connect")
+        self.assertEqual(connect.cget("state"), "disabled")
+        connect.invoke()
+        done.assert_not_called()
+        ready.return_value = True
+        deadline = time.monotonic() + 2
+        while connect.cget("state") == "disabled" and time.monotonic() < deadline:
+            self.pump()
+        self.assertEqual(connect.cget("state"), "normal")
+        ready.return_value = False
+        connect.invoke()
+        done.assert_not_called()
+        ready.return_value = True
+        connect.invoke()
+        done.assert_called_once_with(True)
+        root.destroy()
 
     def test_first_run_manual_values_and_actions_are_accessible(self):
         for language in ("ru", "en"):

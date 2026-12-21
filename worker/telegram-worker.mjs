@@ -15,6 +15,7 @@ export const MAX_PENDING_MESSAGES = 64;
 const TCP_CHUNK_BYTES = 64 * 1024;
 const CONNECT_TIMEOUT_MS = 10000;
 const WRITE_TIMEOUT_MS = 30000;
+const CLOSE_DRAIN_MS = 5000;
 
 function parseAddress(value) {
   if (typeof value !== "string" || value.length > 39) return null;
@@ -56,6 +57,9 @@ export function bridge(server, socket) {
   const reader = socket.readable.getReader();
   const writer = socket.writable.getWriter();
   let stopped = false;
+  let closing = false;
+  let closeTimer;
+  let closeDeadline = Infinity;
   let writing = false;
   let writeTimer;
   let pendingBytes = 0;
@@ -66,6 +70,7 @@ export function bridge(server, socket) {
     if (stopped) return;
     stopped = true;
     clearTimeout(writeTimer);
+    clearTimeout(closeTimer);
     queue.length = 0;
     pendingBytes = pendingMessages = 0;
     try { server.close(code, reason); } catch {}
@@ -90,10 +95,11 @@ export function bridge(server, socket) {
           writeTimer = undefined;
         }
         if (stopped) return;
-        if (performance.now() >= deadline) return stop(4002, "TCP write timeout");
+        if (performance.now() >= Math.min(deadline, closeDeadline)) return stop(4002, "TCP write timeout");
         pendingBytes -= data.byteLength;
         pendingMessages--;
       }
+      if (closing) stop();
     } catch {
       stop(4002, "TCP write failed");
     } finally {
@@ -101,7 +107,7 @@ export function bridge(server, socket) {
     }
   }
   server.addEventListener("message", event => {
-    if (stopped) return;
+    if (stopped || closing) return;
     // binaryType is set before accept(); text and unexpected Blob values fail
     // closed rather than introducing asynchronous conversions/reordering.
     if (!(event.data instanceof ArrayBuffer) || event.data.byteLength === 0 ||
@@ -118,7 +124,16 @@ export function bridge(server, socket) {
     queue.push(new Uint8Array(event.data));
     void drain();
   });
-  server.addEventListener("close", () => stop());
+  server.addEventListener("close", event => {
+    if (stopped) return;
+    // Only normal completion may flush previously accepted messages. Errors
+    // and cancellation still abort immediately, even during a drain.
+    if (event.code !== 1000 || event.wasClean === false || !pendingMessages) return stop();
+    if (closing) return;
+    closing = true;
+    closeDeadline = performance.now() + CLOSE_DRAIN_MS;
+    closeTimer = setTimeout(() => stop(4002, "TCP drain timeout"), CLOSE_DRAIN_MS);
+  });
   server.addEventListener("error", () => stop(4002, "WebSocket failed"));
   void (async () => {
     try {
@@ -126,7 +141,7 @@ export function bridge(server, socket) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!(value instanceof Uint8Array)) throw new Error("Invalid TCP data");
-        for (let offset = 0; !stopped && offset < value.byteLength; offset += TCP_CHUNK_BYTES) {
+        for (let offset = 0; !stopped && !closing && offset < value.byteLength; offset += TCP_CHUNK_BYTES) {
           server.send(value.subarray(offset, offset + TCP_CHUNK_BYTES));
         }
       }

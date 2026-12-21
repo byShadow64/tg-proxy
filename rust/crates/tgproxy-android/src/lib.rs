@@ -20,7 +20,7 @@ const INVALID_CONFIGURATION: i32 = -3;
 const PORT_UNAVAILABLE: i32 = -4;
 const PROBE: i64 = 0;
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
-const COUNTER_COUNT: usize = 9;
+const COUNTER_COUNT: usize = 10;
 
 type JniEnv = *mut *const JniArrayFunctions;
 
@@ -160,6 +160,7 @@ unsafe fn write_snapshot(env: *mut c_void, generation: i64, counters: *mut c_voi
         stats.denied,
         stats.invalid_handshakes,
         stats.upstream_failures,
+        stats.reply_bytes,
     ]
     .map(|value| i64::try_from(value).unwrap_or(i64::MAX));
     // SAFETY: The array length was checked and the VM copies the complete buffer.
@@ -263,7 +264,7 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     _env: *mut c_void,
     _bridge: *mut c_void,
 ) -> i32 {
-    4
+    5
 }
 
 #[unsafe(no_mangle)]

@@ -98,7 +98,11 @@ class RegistryClient:
         self._cache = {}
         self._failures = {}
         self._refresh_after = {}
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self._inflight = set()
+        self._registration_lock = threading.Lock()
+        self._registration_generation = 0
+        self._denial_generation = 0
 
     async def _post(self, path, value):
         writer = None
@@ -207,93 +211,124 @@ class RegistryClient:
                 raise RegistryError("invalid_registry_data")
             force = False
         deadline = time.monotonic() + 12
-        while not self._lock.acquire(timeout=.05):
+        with self._lock:
+            while host in self._inflight:
+                if cancelled():
+                    raise RegistryCancelled("cancelled")
+                if time.monotonic() >= deadline:
+                    raise RegistryError("registry_timeout")
+                self._lock.wait(.05)
+                force = False  # Join the lookup already in progress for this IP.
             if cancelled():
                 raise RegistryCancelled("cancelled")
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 raise RegistryError("registry_timeout")
-        try:
-            if cancelled():
-                raise RegistryCancelled("cancelled")
+            if any(code == "device_denied" and now < until for code, until in self._failures.values()):
+                raise RegistryError("device_denied")
             existing = self._cache.get(host)
-            # Compare under the same lock as renewal. A delayed EX for an old
-            # token must never evict a newer signed lease obtained by a peer.
+            # A delayed EX must never evict a newer lease obtained by a peer.
             if expired_lease is not None and existing and existing.token == expired_lease.token:
                 self._cache.pop(host)
                 existing = None
             failure = self._failures.get(host)
-            if not force and failure and time.monotonic() < failure[1]:
+            if failure and now < failure[1] and failure[0] == "rate_limited":
                 raise RegistryError(failure[0])
             if not force and existing and existing.expires_at > time.time() + 30:
                 return existing
-            # If a Helper also rejects the fresh lease, ordinary lookups must
-            # respect the pause even after that token has been evicted.
-            if not force and time.monotonic() < self._refresh_after.get(host, 0):
+            if not force and failure and now < failure[1]:
+                raise RegistryError(failure[0])
+            if not force and now < self._refresh_after.get(host, 0):
                 raise RegistryError("lease_expired")
+            self._inflight.add(host)
+            denial = self._denial_generation
 
-            async def register():
-                registered = await self._authenticate("register", "")
-                if type(registered.get("v")) is not int or registered != {"v": 1, "device_id": self.identity.device_id, "access": "registered-device-public"}:
-                    raise RegistryError("invalid_registry_data")
-                self._registered = True
-
-            async def operation():
-                if not self._registered:
-                    await register()
-                try:
-                    result = await self._authenticate("lease", host)
-                except RegistryError as error:
-                    # Inactive approved registrations may be reclaimed. Only
-                    # this explicit code permits one same-key re-enrollment;
-                    # a revoked/denied key never takes this path.
-                    if str(error) != "device_not_registered":
-                        raise
-                    self._registered = False
-                    await register()
-                    result = await self._authenticate("lease", host)
-                return self._verify_lease(result, host)
-
-            async def run():
-                task = asyncio.create_task(operation())
-                try:
-                    while not task.done():
-                        if cancelled():
-                            raise RegistryCancelled("cancelled")
-                        if time.monotonic() >= deadline:
-                            raise RegistryError("registry_timeout")
-                        await asyncio.wait({task}, timeout=.05)
-                    return await task
-                finally:
-                    if not task.done():
-                        task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
-
-            try:
-                value = asyncio.run(run())
-                if expired_lease is not None and value.token == expired_lease.token:
-                    raise RegistryError("lease_expired")
-            except RegistryError as error:
-                if not isinstance(error, RegistryCancelled):
+        try:
+            value = asyncio.run(self._lookup(host, cancelled, deadline, denial))
+            if expired_lease is not None and value.token == expired_lease.token:
+                raise RegistryError("lease_expired")
+            with self._lock:
+                if cancelled():
+                    raise RegistryCancelled("cancelled")
+                if denial != self._denial_generation:
+                    raise RegistryError("device_denied")
+                self._failures.pop(host, None)
+                if expired_lease is not None:
+                    if host not in self._refresh_after and len(self._refresh_after) >= 8:
+                        self._refresh_after.pop(next(iter(self._refresh_after)))
+                    self._refresh_after[host] = time.monotonic() + LEASE_REFRESH_INTERVAL
+                if host not in self._cache and len(self._cache) >= 8:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[host] = value
+                return value
+        except RegistryError as error:
+            with self._lock:
+                if not isinstance(error, RegistryCancelled) and denial == self._denial_generation:
                     if str(error) == "device_denied":
+                        # Revocation applies to this identity across all targets.
+                        # Discard successful replies still in transit as well.
+                        self._denial_generation += 1
+                        self._cache.clear()
+                    elif str(error) == "helper_not_found":
                         self._cache.pop(host, None)
-                    if len(self._failures) >= 8:
-                        self._failures.clear()
+                    if host not in self._failures and len(self._failures) >= 8:
+                        self._failures.pop(next(iter(self._failures)))
                     delay = 60 if str(error) in {"rate_limited", "device_denied"} else 15
                     self._failures[host] = (str(error), time.monotonic() + delay)
-                raise
-            if cancelled():
-                raise RegistryCancelled("cancelled")
-            self._failures.pop(host, None)
-            if expired_lease is not None:
-                if host not in self._refresh_after and len(self._refresh_after) >= 8:
-                    self._refresh_after.pop(next(iter(self._refresh_after)))
-                self._refresh_after[host] = time.monotonic() + LEASE_REFRESH_INTERVAL
-            if len(self._cache) >= 8:
-                self._cache.clear()
-            self._cache[host] = value
-            return value
+            raise
         finally:
-            self._lock.release()
+            with self._lock:
+                self._inflight.remove(host)
+                self._lock.notify_all()
+
+    async def _lookup(self, host, cancelled, deadline, denial):
+        async def ensure_registered(stale=None):
+            # Registration alone is shared between addresses. Never block the
+            # caller's event loop while a peer is registering the same key.
+            while not self._registration_lock.acquire(blocking=False):
+                await asyncio.sleep(.025)
+            try:
+                with self._lock:
+                    if denial != self._denial_generation:
+                        raise RegistryError("device_denied")
+                if self._registered and stale != self._registration_generation:
+                    return self._registration_generation
+                self._registered = False
+                registered = await self._authenticate("register", "")
+                if type(registered.get("v")) is not int or registered != {
+                        "v": 1, "device_id": self.identity.device_id, "access": "registered-device-public"}:
+                    raise RegistryError("invalid_registry_data")
+                self._registered = True
+                self._registration_generation += 1
+                return self._registration_generation
+            finally:
+                self._registration_lock.release()
+
+        async def operation():
+            generation = await ensure_registered()
+            try:
+                result = await self._authenticate("lease", host)
+            except RegistryError as error:
+                # A reclaimed registration allows one retry with the same key.
+                if str(error) != "device_not_registered":
+                    raise
+                await ensure_registered(stale=generation)
+                result = await self._authenticate("lease", host)
+            return self._verify_lease(result, host)
+
+        task = asyncio.create_task(operation())
+        try:
+            while not task.done():
+                if cancelled():
+                    raise RegistryCancelled("cancelled")
+                if time.monotonic() >= deadline:
+                    raise RegistryError("registry_timeout")
+                await asyncio.wait({task}, timeout=.05)
+            return await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 _client = None

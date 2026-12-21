@@ -411,7 +411,9 @@ if _NATIVE_MODE:
                 "helper_fingerprint": "cd" * 32, "helper_token_dpapi": "synthetic-old-cipher",
             }
             before = deepcopy(config)
-            helper = HelperForm(self.ctk, scroll, self.theme, config)
+            # This scenario deploys a private Helper using Windows token storage.
+            with mock.patch("ui.helper_form.sys", platform="win32"):
+                helper = HelperForm(self.ctk, scroll, self.theme, config)
             persist, finish = mock.Mock(), mock.Mock()
             dialog = settings_dialog.SettingsDialog(
                 ctk=self.ctk, root=window, widgets=SimpleNamespace(helper_busy_var=helper.busy_var),

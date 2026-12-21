@@ -6,6 +6,7 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
     private var up = 0L
     private var down = 0L
     private var until = 0L
+    private var lastProgress: Long? = null
 
     @Synchronized fun connectionOpened(count: Int) {
         active = count
@@ -13,9 +14,20 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
     }
     @Synchronized fun update(count: Int, bytesUp: Long, bytesDown: Long): Boolean {
         val now = nowMs()
-        if (bytesUp > up || bytesDown > down) until = now + TRANSFER_WINDOW_MS
+        val sent = (bytesUp - up).coerceAtLeast(0)
+        val received = (bytesDown - down).coerceAtLeast(0)
+        if (sent > 0 || received > 0) {
+            // Sparse control traffic gets time to finish, but cannot renew the
+            // whole transfer window. Frequent small packets still count as a burst.
+            val continuous = lastProgress?.let { now - it in 0L..5_000L } == true
+            val window = if (continuous || sent >= 1024 || received >= 1024)
+                TRANSFER_WINDOW_MS else SHORT_WINDOW_MS
+            until = maxOf(until, now + window)
+            lastProgress = now
+        }
         active = count; up = bytesUp; down = bytesDown
         if (active == 0 || now >= until) until = 0
+        if (active == 0) lastProgress = null
         return until != 0L
     }
 
@@ -30,12 +42,13 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
         else -> EMPTY_HEALTH_CHECK_MS
     }
 
-    @Synchronized fun reset() { active = 0; up = 0; down = 0; until = 0 }
+    @Synchronized fun reset() { active = 0; up = 0; down = 0; until = 0; lastProgress = null }
     companion object {
         internal const val LIVE_SAMPLE_MS = 1_000L
         internal const val EMPTY_HEALTH_CHECK_MS = 60_000L
         internal const val SETUP_WINDOW_MS = 45_000L
         internal const val TRANSFER_WINDOW_MS = 60_000L
+        internal const val SHORT_WINDOW_MS = 8_000L
         internal const val LOCK_TIMEOUT_MS = 65_000L
     }
 }

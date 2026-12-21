@@ -380,13 +380,16 @@ class ConnectionDiagnostics:
         for result in self.results:
             kind = result.kind if result.kind in _KINDS else "direct"
             label = t(f"connection_diagnostics.kind.{kind}")
+            index = getattr(result, "candidate_index", 0)
+            if kind == "helper" and index in (1, 2):
+                label = t("connection_diagnostics.primary_helper" if index == 1
+                          else "connection_diagnostics.backup_helper")
             if result.dc is not None:
                 label += t("connection_diagnostics.dc", dc=result.dc)
                 if result.media is not None:
                     label += t("connection_diagnostics.media" if result.media else "connection_diagnostics.messages")
             # Aliases identify custom candidates without disclosing their address.
             if kind in {"cf", "worker"}:
-                index = getattr(result, "candidate_index", 0)
                 if isinstance(index, int) and 1 <= index <= 3:
                     label += f" #{index}"
             status = result.status if result.status in {"ok", "error", "skipped", "cancelled", "incomplete"} else "incomplete"

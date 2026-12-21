@@ -137,10 +137,12 @@ wait expires, only that connection closes. The owner can set
 `--relay-memory-mib` between 96 and 2048 for a manually managed service.
 The OS, TLS and process also need memory.
 
-A separate FIFO bounded to two waiters per registered connection admits against both bandwidth budgets
-atomically. Only the first request waits on a refill timer. Completion or cancellation
-wakes the next request immediately. Small downloads cannot overtake an older
-whole-message upload. Cancelled requests spend no quota credit.
+The queue holds at most two waiters per registered connection. Each device's
+requests run in arrival order. While one device waits for its own credit,
+other devices with sufficient credit can transfer data. If the shared budget
+limits a request, younger requests wait so small downloads cannot starve a
+large upload. Admission charges both budgets atomically. Cancellation wakes
+the next eligible requests without spending quota credit.
 Every registered message costs at least 4 KiB of billable budget, limiting tiny
 messages to 1,024/s per device and 4,096/s shared after the bounded initial bursts
 at the default rates. Empty registered uploads are rejected before forwarding.

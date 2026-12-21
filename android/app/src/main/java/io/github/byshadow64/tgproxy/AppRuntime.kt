@@ -81,7 +81,7 @@ object AppRuntime {
     internal fun mainActivityStarted() { visibleActivities.update { it + 1 } }
     internal fun mainActivityStopped() { visibleActivities.update { (it - 1).coerceAtLeast(0) } }
 
-    private val ready = CompletableDeferred<Unit>()
+    private lateinit var profiles: ProfileLoader
     private val saveMutex = Mutex()
     private val ids = AtomicLong()
     private val feedbackIds = AtomicLong()
@@ -94,7 +94,6 @@ object AppRuntime {
     @Volatile private var applied: AppSettings? = null
     // A restart queued during save or a permission dialog belongs to this listener only.
     private var appliedSession: String? = null
-    private var initialized = false
     private val eventTimes = mutableMapOf<String, Long>()
     @Volatile private var enrollmentCancel: AtomicBoolean? = null
     private val enrollmentGeneration = AtomicLong()
@@ -110,6 +109,7 @@ object AppRuntime {
     @Volatile private var sshEndpoint: SshEndpoint? = null
     @Volatile private var sshKey: SshHostKey? = null
     @Volatile private var sshKeyConfirmed = false
+    @Volatile private var installedHelper: InstalledHelperCheck? = null
     private class PendingSshTask(val run: Long, val block: suspend () -> Unit, val abandoned: () -> Unit) {
         val phase = AtomicInteger(0) // queued, claimed, running, complete, abandoned
     }
@@ -324,24 +324,30 @@ object AppRuntime {
     })
 
     @Synchronized fun initialize(ctx: Context) {
-        if (initialized) return
-        initialized = true
+        if (::profiles.isInitialized) return
         context = ctx.applicationContext
         store = SecureSettingsStore(context)
-        scope.launch {
-            try {
-                val s = store.load() ?: AppSettings.fresh().also { store.save(it) }
+        profiles = ProfileLoader(scope, store::load,
+            create = { AppSettings.fresh().also(store::save) },
+            onLoaded = { s ->
                 saved = s
-                mutable.update { it.copy(settings = s.ui(), status = ProxyStatus.STOPPED, hasSavedSettings = true) }
-                ready.complete(Unit)
-            } catch (_: Exception) {
-                mutable.update { it.copy(status = ProxyStatus.ERROR, statusMessage = text(R.string.service_store_error)) }
-                ready.completeExceptionally(StoreException())
+                mutable.update { it.copy(settings = s.ui(), status = ProxyStatus.STOPPED,
+                    statusMessage = null, hasSavedSettings = true, settingsUnavailable = false) }
+            },
+            onFailure = {
+                mutable.update { it.copy(status = ProxyStatus.ERROR, statusMessage = text(R.string.service_store_error),
+                    settingsUnavailable = true) }
             }
-        }
+        )
+        profiles.start()
+    }
+    @Synchronized fun retrySettings() {
+        if (!mutable.value.settingsUnavailable || mutable.value.isSaving) return
+        mutable.update { it.copy(status = ProxyStatus.STARTING, statusMessage = null, settingsUnavailable = false) }
+        profiles.start(retry = true)
     }
     private fun text(id: Int) = context.getString(id)
-    suspend fun settings(): AppSettings { ready.await(); return saved ?: throw StoreException() }
+    suspend fun settings(): AppSettings { profiles.await(); return saved ?: throw StoreException() }
     fun setStatus(status: ProxyStatus, message: String? = null) = synchronized(trafficSampler) {
         clearConnectionCheck()
         preparedHelperStart = null
@@ -350,10 +356,11 @@ object AppRuntime {
             it.copy(
                 status = status,
                 statusMessage = message,
+                pendingApply = status == ProxyStatus.RUNNING && it.pendingApply,
                 helperRecoveryId = null, checkingHelper = false,
                 runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null,
                 metrics = if (status == ProxyStatus.RUNNING) it.metrics else it.metrics.copy(
-                    trafficHistory = emptyList(), quality = ConnectionQuality()),
+                    activeConnections = 0, trafficHistory = emptyList(), quality = ConnectionQuality()),
             )
         }
     }
@@ -371,6 +378,7 @@ object AppRuntime {
         trafficSampler.reset()
         mutable.update {
             it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics(),
+                pendingApply = settings.ui() != it.settings,
                 helperRecoveryId = null, checkingHelper = false)
         }
     }
@@ -381,7 +389,7 @@ object AppRuntime {
         appliedSession = null
         trafficSampler.reset()
         mutable.update {
-            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null, checkingHelper = false,
+            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null, checkingHelper = false, pendingApply = false,
                 metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList(), quality = ConnectionQuality()))
         }
     }
@@ -566,8 +574,36 @@ object AppRuntime {
             if (settings === attempt.enabled) check(stillCurrent())
         }, resume::clear)
         saved = attempt.enabled
-        mutable.update { it.copy(settings = attempt.enabled.ui(), validationErrors = emptyMap(),
+        mutable.update { it.copy(settings = attempt.enabled.ui(), validationErrors = emptyMap(), rejectedDraft = null,
             pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.service_helper_access_verified)) }
+    }
+
+    internal class Restart(val working: AppSettings, val requested: AppSettings)
+
+    internal fun restartProfiles(session: String?): Restart? = synchronized(trafficSampler) {
+        if (!canRestart(session)) return null
+        Restart(runningSettings() ?: return null, saved ?: return null)
+    }
+
+    /** The recovery record still owns the working profile until the replacement binds. */
+    internal suspend fun rejectRestart(restart: Restart, failure: EngineFailureCode?,
+                                       current: () -> Boolean): Int = saveMutex.withLock {
+        if (!current() || saved !== restart.requested) return@withLock R.string.service_saved_restart
+        val message = if (failure == EngineFailureCode.PORT_UNAVAILABLE)
+            R.string.service_port_busy else R.string.service_start_error
+        try {
+            store.save(restart.working)
+        } catch (_: StoreException) {
+            // Still bring the old listener back. Show that the saved profile differs.
+            return@withLock R.string.service_rollback_store_error
+        }
+        saved = restart.working
+        mutable.update {
+            it.copy(settings = restart.working.ui(), rejectedDraft = restart.requested.ui(),
+                validationErrors = if (failure == EngineFailureCode.PORT_UNAVAILABLE)
+                    mapOf(SettingsFields.LOCAL_PORT to text(message)) else emptyMap())
+        }
+        message
     }
 
     @Synchronized fun save(ui: ProxySettingsUi, onRestart: (() -> Unit)? = null) {
@@ -602,8 +638,9 @@ object AppRuntime {
                     store.save(validation.settings)
                     saved = validation.settings
                     mutable.update { it.copy(settings = validation.settings.ui(), validationErrors = emptyMap(),
-                        hasSavedSettings = true, helperRecoveryId = null) }
-                    showMessage(if (onRestart == null && mutable.value.status == ProxyStatus.RUNNING)
+                        rejectedDraft = null, pendingApply = it.status == ProxyStatus.RUNNING &&
+                            applied?.ui() != validation.settings.ui(), hasSavedSettings = true, helperRecoveryId = null) }
+                    if (onRestart == null) showMessage(if (mutable.value.status == ProxyStatus.RUNNING)
                         R.string.service_saved_restart else R.string.service_saved)
                     append(LogLevel.INFO, text(R.string.service_saved))
                     persisted = true
@@ -622,7 +659,8 @@ object AppRuntime {
     /** Enrollment never runs against a live engine and never saves unverified fields. */
     @Synchronized fun connectHelperIp(input: String) {
         val current = mutable.value
-        if (current.isSaving || current.pairingStatus == PairingStatus.CONNECTING || current.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) return
+        if (current.settingsUnavailable || current.isSaving || current.pairingStatus == PairingStatus.CONNECTING ||
+            current.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) return
         val host = try { HelperRegistryClient.numericIp(input) } catch (_: RegistryException) {
             mutable.update { it.copy(pairingStatus = PairingStatus.ERROR, pairingMessage = null,
                 pairingValidationErrors = mapOf(PairingFields.HOST to text(R.string.service_registry_address)), registrySetupRequired = false) }
@@ -642,7 +680,9 @@ object AppRuntime {
                     val next = previous.withRegisteredHelper(verified)
                     store.save(next)
                     saved = next
+                    installedHelper = null
                     mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(),
+                        rejectedDraft = null, sshSetup = SshSetupUiState(),
                         pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.service_registry_success),
                         pairingValidationErrors = emptyMap(), registrySetupRequired = false) }
                     append(LogLevel.INFO, text(R.string.service_registry_success))
@@ -660,20 +700,31 @@ object AppRuntime {
     }
     fun cancelHelperConnect() { enrollmentCancel?.set(true) }
 
+    @Synchronized fun openSavedHelperUpdate() {
+        val current = mutable.value
+        val savedHost = saved?.takeIf { it.helperRegistryManaged }?.helperHost ?: return
+        if (!canStart() || current.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR) ||
+            current.sshSetup.phase != SshSetupPhase.INPUT || current.settings.helperHost != savedHost) return
+        mutable.update { it.copy(sshSetup = SshSetupUiState(host = savedHost, updatingSaved = true)) }
+    }
+
     @Synchronized fun probeHelperSsh(host: String, port: String, user: String) {
-        if (mutable.value.isSaving || mutable.value.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) return
+        val wizard = mutable.value.sshSetup
+        if (mutable.value.settingsUnavailable || mutable.value.isSaving || mutable.value.checkingHelper ||
+            mutable.value.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR) || wizard.retryVerification ||
+            (wizard.updatingSaved && (host != wizard.host || host != saved?.helperHost))) return
         val endpoint = try {
             val ip = HelperRegistryClient.numericIp(host)
             val number = port.toInt(); require(number in 1..65535 && user.matches(Regex("[A-Za-z_][A-Za-z0-9_.-]{0,31}")))
             SshEndpoint(ip, number, user)
         } catch (_: Exception) {
-            mutable.update { it.copy(sshSetup = SshSetupUiState(phase = SshSetupPhase.ERROR, progressMessage = text(R.string.ssh_invalid_input))) }
+            mutable.update { it.copy(sshSetup = wizard.copy(phase = SshSetupPhase.ERROR, progressMessage = text(R.string.ssh_invalid_input))) }
             return
         }
-        sshEndpoint = null; sshKey = null; sshKeyConfirmed = false
+        sshEndpoint = null; sshKey = null; sshKeyConfirmed = false; installedHelper = null
         val run = sshGeneration.incrementAndGet(); val cancel = AtomicBoolean(false); sshCancel = cancel
         mutable.update { it.copy(isSaving = true, sshSetup = SshSetupUiState(SshSetupPhase.PROBING, endpoint.ip,
-            endpoint.port, endpoint.username, progressMessage = text(R.string.ssh_connecting))) }
+            endpoint.port, endpoint.username, progressMessage = text(R.string.ssh_connecting), updatingSaved = wizard.updatingSaved)) }
         enqueueSshTask(run) {
             try {
                 val observed = SshHelperInstaller.preflight(endpoint, cancelled = { cancel.get() })
@@ -696,7 +747,9 @@ object AppRuntime {
     @Synchronized fun deployHelperSsh(password: CharArray, allowRegisteredDevices: Boolean, allowExistingUpgrade: Boolean) {
         val endpoint = sshEndpoint; val accepted = sshKey
         if (mutable.value.isSaving || mutable.value.sshSetup.phase != SshSetupPhase.READY || !sshKeyConfirmed ||
-            endpoint == null || accepted == null || !allowRegisteredDevices || mutable.value.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) {
+            endpoint == null || accepted == null || !allowRegisteredDevices ||
+            (mutable.value.sshSetup.updatingSaved && (!allowExistingUpgrade || endpoint.ip != saved?.helperHost)) ||
+            mutable.value.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) {
             password.fill('\u0000'); return
         }
         val input = password.copyOf(); password.fill('\u0000')
@@ -722,32 +775,70 @@ object AppRuntime {
                         mutable.update { it.copy(sshSetup = it.sshSetup.copy(progressMessage = text(message), percent = percent)) }
                     }
                 })
-                if (cancel.get()) throw SshException(SshFailureCode.CANCELLED)
+                input.fill('\u0000')
                 if (run != sshGeneration.get()) return@enqueueSshTask
-                mutable.update { it.copy(sshSetup = it.sshSetup.copy(phase = SshSetupPhase.VERIFYING, progressMessage = text(R.string.ssh_verifying), percent = null)) }
-                val verified = registryClient().lease(endpoint.ip, forceRefresh = true) { cancel.get() }
-                if (cancel.get()) throw SshException(SshFailureCode.CANCELLED)
-                if (installed.host != verified.ip || installed.port != verified.port || installed.fingerprintHex != verified.fingerprintHex || installed.helperId != verified.helperId)
-                    throw SshException(SshFailureCode.UNVERIFIED_RESULT)
-                saveMutex.withLock {
-                    if (run != sshGeneration.get() || cancel.get()) throw SshException(SshFailureCode.CANCELLED)
-                    val previous = settings()
-                    val next = previous.withRegisteredHelper(verified)
-                    store.save(next); saved = next
-                    mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(), registrySetupRequired = false,
-                        pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.ssh_success), pairingValidationErrors = emptyMap(),
-                        sshSetup = it.sshSetup.copy(phase = SshSetupPhase.SUCCESS, progressMessage = text(R.string.ssh_success))) }
-                    append(LogLevel.INFO, text(R.string.ssh_success))
-                }
+                val check = InstalledHelperCheck(installed)
+                installedHelper = check
+                verifyInstallation(check, run, cancel)
             } catch (e: SshException) { finishSshFailure(run, e.code) }
-            catch (e: RegistryException) {
-                if (e.code == RegistryFailureCode.CANCELLED) finishSshFailure(run, SshFailureCode.CANCELLED)
-                else if (run == sshGeneration.get()) mutable.update { it.copy(sshSetup = it.sshSetup.copy(phase = SshSetupPhase.ERROR,
-                    progressMessage = text(R.string.ssh_registry_unverified), percent = null)) }
-            } catch (_: Exception) { finishSshFailure(run, if (cancel.get()) SshFailureCode.CANCELLED else SshFailureCode.INVALID_PAYLOAD) }
+            catch (_: Exception) { finishSshFailure(run, if (cancel.get()) SshFailureCode.CANCELLED else SshFailureCode.INVALID_PAYLOAD) }
             finally {
                 input.fill('\u0000')
             }
+        }
+    }
+
+    @Synchronized fun retrySshVerification() {
+        val check = installedHelper ?: return
+        val current = mutable.value
+        if (!canStart() || !current.sshSetup.retryVerification ||
+            current.status !in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)) return
+        val run = sshGeneration.incrementAndGet()
+        val cancel = AtomicBoolean(false)
+        sshCancel = cancel
+        mutable.update { it.copy(isSaving = true, sshSetup = it.sshSetup.copy(phase = SshSetupPhase.VERIFYING,
+            progressMessage = text(R.string.ssh_verifying))) }
+        enqueueSshTask(run) { verifyInstallation(check, run, cancel) }
+    }
+
+    private suspend fun verifyInstallation(check: InstalledHelperCheck, run: Long, cancel: AtomicBoolean) {
+        val cancelled = { cancel.get() || run != sshGeneration.get() || installedHelper !== check }
+        mutable.update { it.copy(sshSetup = it.sshSetup.copy(phase = SshSetupPhase.VERIFYING,
+            progressMessage = text(R.string.ssh_installed_checking), percent = null)) }
+        try {
+            val verified = check.verify({ host -> registryClient().lease(host, forceRefresh = true, cancelled = cancelled) }, cancelled)
+            saveMutex.withLock {
+                val previous = settings()
+                if (cancelled()) throw SshException(SshFailureCode.CANCELLED)
+                val next = previous.withRegisteredHelper(verified)
+                try {
+                    store.save(next)
+                    if (cancelled()) throw SshException(SshFailureCode.CANCELLED)
+                } catch (failure: Exception) {
+                    store.save(previous)
+                    throw failure
+                }
+                saved = next
+                installedHelper = null
+                mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(),
+                    rejectedDraft = null, registrySetupRequired = false, pairingStatus = PairingStatus.SUCCESS,
+                    pairingMessage = text(R.string.ssh_success), pairingValidationErrors = emptyMap(),
+                    sshSetup = it.sshSetup.copy(phase = SshSetupPhase.SUCCESS, retryVerification = false,
+                        progressMessage = text(R.string.ssh_success))) }
+                append(LogLevel.INFO, text(R.string.ssh_success))
+            }
+        } catch (failure: Exception) {
+            if (run != sshGeneration.get()) return
+            val message = when {
+                failure is StoreException -> R.string.service_store_error
+                cancel.get() -> R.string.ssh_check_cancelled
+                failure is RegistryException || failure is SshException -> R.string.ssh_registry_unverified
+                else -> R.string.ssh_unreachable
+            }
+            mutable.update { it.copy(sshSetup = it.sshSetup.copy(
+                phase = if (cancel.get()) SshSetupPhase.CANCELLED else SshSetupPhase.ERROR,
+                retryVerification = true, progressMessage = text(message), percent = null)) }
+            append(LogLevel.WARNING, text(message))
         }
     }
 
@@ -768,7 +859,7 @@ object AppRuntime {
     fun cancelHelperSsh(expectedRun: Long? = null) { if (expectedRun == null || expectedRun == sshGeneration.get()) sshCancel?.set(true) }
     @Synchronized fun resetHelperSsh() {
         if (mutable.value.isSaving) return
-        sshGeneration.incrementAndGet(); sshEndpoint = null; sshKey = null; sshKeyConfirmed = false
+        sshGeneration.incrementAndGet(); sshEndpoint = null; sshKey = null; sshKeyConfirmed = false; installedHelper = null
         mutable.update { it.copy(sshSetup = SshSetupUiState()) }
     }
 
@@ -795,7 +886,9 @@ object AppRuntime {
                         helperFingerprint = paired.fingerprintHex, helperToken = paired.token)
                     store.save(next)
                     saved = next
+                    installedHelper = null
                     mutable.update { it.copy(settings = next.ui(), hasSavedSettings = true, validationErrors = emptyMap(),
+                        rejectedDraft = null, sshSetup = SshSetupUiState(),
                         pairingStatus = PairingStatus.SUCCESS, pairingMessage = text(R.string.service_pair_success), pairingValidationErrors = emptyMap()) }
                     append(LogLevel.INFO, text(R.string.service_pair_success))
                 }
@@ -815,7 +908,7 @@ object AppRuntime {
             }
         }
     }
-    fun canStart(): Boolean = mutable.value.let { !it.isSaving && !it.checkingHelper && it.pairingStatus != PairingStatus.CONNECTING &&
+    fun canStart(): Boolean = mutable.value.let { !it.settingsUnavailable && !it.isSaving && !it.checkingHelper && it.pairingStatus != PairingStatus.CONNECTING &&
         it.sshSetup.phase !in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING) }
     /** Reconnect the current listener without applying a different saved profile. */
     internal fun runningSettings(): AppSettings? = applied?.takeIf { mutable.value.status == ProxyStatus.RUNNING }

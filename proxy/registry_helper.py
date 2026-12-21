@@ -18,6 +18,20 @@ class LeaseQuotaExceeded(RegistryError):
     """A verified lease cannot reserve another connection."""
 
 
+class _Waiter:
+    def __init__(self, device, shared):
+        self.device = device
+        self.shared = shared
+        self.loop = get_running_loop()
+        self.ready = Event()
+
+    def wake(self):
+        if self.loop is get_running_loop():
+            self.ready.set()
+        else:
+            self.loop.call_soon_threadsafe(self.ready.set)
+
+
 class RegistryLeaseAuthorizer:
     def __init__(self, public_key_path: Path, configuration_path: Path,
                  certificate_digest: bytes, *, port: int | None = None, clock=time.time,
@@ -123,8 +137,13 @@ class RegistryLeaseAuthorizer:
             raise RegistryError("invalid_data")
         await self.throttle(identifier, max(MIN_REGISTERED_MESSAGE_COST, amount))
 
-    def _delay_and_charge(self, identifier: str, amount: int) -> float:
-        """Only the head calls this, under the budget lock."""
+    def _delay_and_charge(self, identifier: str, amount: int, ticket=None):
+        """Check FIFO precedence, then debit both budgets together under the lock."""
+        for older in self._waiters:
+            if older is ticket:
+                break
+            if older.device == identifier or older.shared:
+                return None, False
         device = self._buckets.get(identifier)
         if device is None or identifier not in self._counts:
             raise RegistryError("denied")
@@ -133,19 +152,22 @@ class RegistryLeaseAuthorizer:
         for bucket, rate in ((device, self.device_rate), (shared, self.shared_rate)):
             bucket[0] = min(self._burst(rate), bucket[0] + (now - bucket[1]) * rate)
             bucket[1] = now
-        delay = max((amount - device[0]) / self.device_rate, (amount - shared[0]) / self.shared_rate, 0)
+        personal_delay = (amount - device[0]) / self.device_rate
+        shared_delay = (amount - shared[0]) / self.shared_rate
+        delay = max(personal_delay, shared_delay, 0)
         if delay <= 0:
             device[0] -= amount
             shared[0] -= amount
-        return delay
+        return delay, delay > 0 and shared_delay >= personal_delay
 
     async def throttle(self, identifier: str, amount: int):
         """Registered traffic only; shared quota remains effective across new keys.
 
         Upload admits a whole <=2MiB message before one unfragmented WS send;
         download admits <=64KiB chunks. New keys cannot reset the shared bucket.
-        A bounded FIFO admits against both buckets atomically; a stream of small
-        downloads cannot indefinitely starve an older whole-message upload.
+        Each device's oldest request can await its own refill independently.
+        Once the shared budget is the limiting factor, younger requests wait
+        for that admission so tiny messages cannot starve a whole upload.
         Waiting is cancellable by Helper Stop.
         """
         if type(amount) is not int or not 0 <= amount <= MAX_REGISTERED_MESSAGE_SIZE:
@@ -158,38 +180,31 @@ class RegistryLeaseAuthorizer:
             # Two relay pumps per admitted connection; no unbounded waiter list.
             if len(self._waiters) >= self.max_registered_connections * 2:
                 raise RegistryError("quota")
-            first = not self._waiters
-            if first:
-                delay = self._delay_and_charge(identifier, amount)
-                if not delay:
-                    return
-            loop = get_running_loop()
-            ready = Event()
-            waiter = (loop, ready)
-            self._waiters.append(waiter)
+            delay, shared = self._delay_and_charge(identifier, amount)
+            if delay == 0:
+                return
+            ticket = _Waiter(identifier, shared)
+            self._waiters.append(ticket)
         try:
-            # Only the head needs a refill timer. A handoff before wait() is
-            # retained by Event, including when a cancelled head exits early.
-            if not first:
-                await ready.wait()
+            while delay != 0:
+                if delay is None:
+                    await ticket.ready.wait()
+                    ticket.ready.clear()
+                else:
+                    await sleep(min(delay, 0.1))
                 with self._lock:
-                    delay = self._delay_and_charge(identifier, amount)
-            while delay > 0:
-                await sleep(min(delay, 0.1))
-                with self._lock:
-                    delay = self._delay_and_charge(identifier, amount)
+                    delay, shared = self._delay_and_charge(identifier, amount, ticket)
+                    ticket.shared |= shared
         finally:
-            successor = None
             with self._lock:
-                if self._waiters[0] is waiter:
-                    self._waiters.popleft()
-                    if self._waiters:
-                        successor = self._waiters[0]
-                else:
-                    self._waiters.remove(waiter)
-            if successor is not None:
-                owner, signal = successor
-                if owner is loop:
-                    signal.set()
-                else:
-                    owner.call_soon_threadsafe(signal.set)
+                self._waiters.remove(ticket)
+                # Reconsider the next head per device. A cancelled head may
+                # already have been notified without having resumed yet.
+                successors = {}
+                for other in self._waiters:
+                    if ticket.shared or other.device == identifier:
+                        successors.setdefault(other.device, other)
+                    if other.shared:
+                        break
+            for successor in successors.values():
+                successor.wake()

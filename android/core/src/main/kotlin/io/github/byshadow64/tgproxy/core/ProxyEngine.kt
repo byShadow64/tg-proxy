@@ -284,6 +284,7 @@ class ProxyEngine internal constructor(
             var upstreamClosedBeforeReply = false
             var interruptedTransfer = false
             fun sentClientPacket() = synchronized(replyGate) {
+                flow?.sentRequest()
                 if (!firstReplySeen && !firstReplyArmed) {
                     flow?.sentFirstPacket()
                     io.expectFirstReply()

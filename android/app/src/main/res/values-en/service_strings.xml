@@ -49,4 +49,8 @@
     <string name="service_helper_check_failed">Couldn’t connect to Helper. Direct mode is still selected.</string>
     <string name="service_helper_network_changed">The network changed during the check. Try starting with Helper again.</string>
     <string name="service_helper_access_verified">Helper access confirmed.</string>
+    <string name="service_pending_apply">Changes are saved but have not been applied yet. Port %1$s is still in use.</string>
+    <string name="service_rollback_store_error">The proxy resumed with the previous settings. They could not be saved to the device.</string>
+    <string name="service_retry_settings">Retry loading settings</string>
+    <string name="service_network_monitor_unavailable">Network monitoring is unavailable. The service will retry. You may need to reconnect after changing networks.</string>
 </resources>

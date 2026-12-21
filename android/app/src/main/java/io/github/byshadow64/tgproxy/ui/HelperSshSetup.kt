@@ -34,7 +34,8 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
     var registeredAccess by remember(ssh.host, ssh.port, ssh.user, ssh.fingerprint) { mutableStateOf(false) }
     var allowExistingUpgrade by remember(ssh.host, ssh.port, ssh.user, ssh.fingerprint) { mutableStateOf(false) }
     val busy = ssh.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
-    val endpointEditable = ssh.phase in setOf(SshSetupPhase.INPUT, SshSetupPhase.ERROR, SshSetupPhase.CANCELLED)
+    val endpointEditable = !ssh.retryVerification &&
+        ssh.phase in setOf(SshSetupPhase.INPUT, SshSetupPhase.ERROR, SshSetupPhase.CANCELLED)
     val stopped = state.status in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)
     LaunchedEffect(ssh.phase) { if (ssh.phase != SshSetupPhase.READY) password = "" }
     Column(Modifier.fillMaxWidth().testTag("ssh_setup"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -46,7 +47,7 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
         )
         Text(stringResource(R.string.ssh_setup_body), style = MaterialTheme.typography.bodySmall)
         OutlinedTextField(value = if (endpointEditable) ip else ssh.host,
-            onValueChange = { ip = it.take(128) }, enabled = endpointEditable && !state.isSaving,
+            onValueChange = { ip = it.take(128) }, enabled = endpointEditable && !ssh.updatingSaved && !state.isSaving,
             label = { Text(stringResource(R.string.registry_ip)) }, singleLine = true,
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
             modifier = Modifier.fillMaxWidth().testTag("ssh_host"),
@@ -112,9 +113,10 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
             GlassButton(primary = true, onClick = {
                 val input = password.toCharArray(); password = ""
                 actions.onDeployHelperSsh(input, registeredAccess, allowExistingUpgrade)
-            }, enabled = stopped && !state.isSaving && password.isNotEmpty() && registeredAccess,
+            }, enabled = stopped && !state.isSaving && password.isNotEmpty() && registeredAccess &&
+                (!ssh.updatingSaved || allowExistingUpgrade),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ssh_deploy")) {
-                Text(stringResource(R.string.ssh_install))
+                Text(stringResource(if (ssh.updatingSaved) R.string.ssh_update_saved else R.string.ssh_install))
             }
         }
         if (busy) {
@@ -126,9 +128,15 @@ internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: T
             }
         }
         ssh.progressMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("ssh_progress")) }
-        if (!busy && ssh.phase != SshSetupPhase.INPUT) {
+        if (!busy && ssh.retryVerification) {
+            GlassButton(primary = true, onClick = actions.onRetrySshVerification, enabled = stopped && !state.isSaving,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ssh_retry_verification")) {
+                Text(stringResource(R.string.ssh_retry_verification))
+            }
+        }
+        if (!busy && (ssh.updatingSaved || ssh.phase != SshSetupPhase.INPUT)) {
             TextButton(onClick = { password = ""; actions.onResetHelperSsh() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("ssh_reset")) {
-                Text(stringResource(R.string.ssh_reset))
+                Text(stringResource(if (ssh.updatingSaved) R.string.ui_cancel else R.string.ssh_reset))
             }
         }
     }

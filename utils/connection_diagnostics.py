@@ -29,7 +29,7 @@ from proxy.helper_conn import (
 )
 from proxy.raw_websocket import RawWebSocket, WsHandshakeError
 from proxy.utils import DC_DEFAULT_IPS, DC_TEST_IPS, WS_PATH, WS_PATH_TEST, ws_domains
-from utils.helper_config import effective_helper_mode
+from utils.helper_config import backup_helper_ip, effective_helper_mode
 
 log = logging.getLogger("tg-diagnostics")
 MAX_PARALLEL = 4
@@ -76,6 +76,7 @@ class DiagnosticsSnapshot:
     helper_fingerprint: str = field(repr=False)
     helper_token: str = field(repr=False)
     helper_registry: bool = field(default=False, repr=False)
+    helper_backup: str = field(default="", repr=False)
     invalid: bool = field(default=False, repr=False)
 
 
@@ -175,6 +176,14 @@ def make_snapshot(config: Mapping, *, running: bool, generation=None, active=Non
     values["redirects"] = tuple(sorted(dict(values["redirects"]).items()))
     values["cf_domains"] = tuple(coerce_domain_list(values["cf_domains"]))
     values["workers"] = tuple(coerce_domain_list(values["workers"]))
+    values["helper_backup"] = ""
+    if (values["helper_mode"] == "tls-pin" and values["helper_host"]
+            and getattr(active, "helper_auto", cfg.get("helper_auto")) is True):
+        try:
+            values["helper_backup"] = backup_helper_ip(
+                getattr(active, "helper_backup", cfg.get("helper_backup", "")), values["helper_host"])
+        except ValueError:
+            pass  # The proxy also ignores an invalid or duplicate reserve.
     payload = {"saved": {k: _identity_value(cfg.get(k)) for k in _NETWORK_KEYS},
                "active": _identity_value(values), "running": bool(running),
                "generation": _identity_value(generation)}
@@ -190,6 +199,8 @@ def _label(kind, dc=None, media=None, candidate_index=0):
         "h2": "HTTP/2 media", "tcp": "Telegram TCP fallback"}.get(kind, "Unknown check")
     if kind in ("cf", "worker") and candidate_index in (1, 2, 3):
         name += f" #{candidate_index}"
+    if kind == "helper" and candidate_index in (1, 2):
+        name = ("Primary " if candidate_index == 1 else "Backup ") + name
     if dc in _DCS:
         name += f" DC{dc}"
     if media is not None:
@@ -246,7 +257,11 @@ def _build_probes(s):
                            "not_configured" if s.helper_mode == "direct" else
                            "legacy_unconfirmed" if s.helper_mode == "legacy" else
                            "")
-            probes.append(_Probe("helper", dc, media, s.helper_host, domains[0], skip=helper_skip))
+            probes.append(_Probe("helper", dc, media, s.helper_host, domains[0], skip=helper_skip,
+                                 candidate_index=1 if s.helper_backup else 0))
+            if s.helper_backup:
+                probes.append(_Probe("helper", dc, media, s.helper_backup, domains[0],
+                                     skip=helper_skip, candidate_index=2))
         cf_total += len(s.cf_domains) if s.use_cf and not s.test_dc else 0
         worker_total += len(s.workers)
         cf_skip = "not_applicable" if s.test_dc else ("disabled" if not s.use_cf else
@@ -435,11 +450,13 @@ async def _connect(probe, snapshot):
         _, writer = await asyncio.open_connection(probe.host, probe.port)
         return writer
     if probe.kind == "helper":
-        if snapshot.helper_registry:
+        reserve = probe.candidate_index == 2
+        if snapshot.helper_registry or reserve:
             from utils.helper_registry import discover_helper
             cancelled = threading.Event()
             try:
-                lease = await asyncio.to_thread(discover_helper, snapshot.helper_host,
+                host = snapshot.helper_backup if reserve else snapshot.helper_host
+                lease = await asyncio.to_thread(discover_helper, host,
                                                cancel_event=cancelled)
                 return await HelperConnection.connect_v2(lease.host, lease.port,
                     lease.fingerprint, lease.token, probe.domain)

@@ -49,4 +49,8 @@
     <string name="service_helper_check_failed">Не удалось подключиться к Helper. Прямой режим сохранён.</string>
     <string name="service_helper_network_changed">Сеть изменилась во время проверки. Запустите Helper ещё раз.</string>
     <string name="service_helper_access_verified">Доступ к Helper подтверждён.</string>
+    <string name="service_pending_apply">Изменения сохранены, но ещё не применены. Сейчас работает порт %1$s.</string>
+    <string name="service_rollback_store_error">Прокси вернулся к прежним настройкам. Не удалось сохранить их на устройстве.</string>
+    <string name="service_retry_settings">Повторить чтение настроек</string>
+    <string name="service_network_monitor_unavailable">Не удалось включить отслеживание сети. Служба повторит попытку. При смене сети может понадобиться переподключение.</string>
 </resources>

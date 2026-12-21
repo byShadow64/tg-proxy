@@ -19,7 +19,7 @@ from utils.tray_common import (
     APP_NAME, DEFAULT_CONFIG, FIRST_RUN_MARKER, IS_FROZEN, LOG_FILE,
     acquire_lock, bootstrap, check_ipv6_warning, check_update_async, connection_config,
     ctk_run_dialog, ensure_ctk_thread, ensure_dirs, load_config, load_icon,
-    log, quit_ctk, release_lock, restart_proxy,
+    log, proxy_listener_ready, proxy_running, quit_ctk, release_lock, restart_proxy,
     save_config, start_proxy, stop_proxy, tg_proxy_url,
 )
 from ui.ctk_tray_ui import (
@@ -38,6 +38,8 @@ _tray_icon: Optional[object] = None
 _config: dict = {}
 _exiting = False
 _update_flow_lock = threading.Lock()
+_settings_window = None
+_settings_opening = False
 
 # dialogs (tkinter messagebox)
 
@@ -117,7 +119,7 @@ def _on_copy_link(icon=None, item=None) -> None:
 
 def _on_restart(icon=None, item=None) -> None:
     threading.Thread(
-        target=lambda: restart_proxy(_config, _show_error), daemon=True
+        target=lambda: restart_proxy(_config, _show_error, is_exiting=lambda: _exiting), daemon=True
     ).start()
 
 
@@ -159,43 +161,79 @@ def _edit_config_dialog() -> None:
         _show_error(t("dialog.ctk_missing"))
         return
 
-    cfg = dict(_config)
-
     def _build(done: threading.Event) -> None:
-        theme = ctk_theme_for_platform()
-        w, h = CONFIG_DIALOG_SIZE
-        root = create_ctk_toplevel(
-            ctk, title=t("app.settings_title"), width=w, height=h, 
-            theme=theme, topmost=False, after_create=_apply_window_icon
-        )
-        fpx, fpy = CONFIG_DIALOG_FRAME_PAD
-        frame = main_content_frame(ctk, root, theme, padx=fpx, pady=fpy)
-        scroll, footer = tray_settings_scroll_and_footer(ctk, frame, theme)
+        global _settings_window, _settings_opening
+        from tkinter import TclError
 
-        def _refresh_tray_menu() -> None:
-            if _tray_icon is not None:
-                _tray_icon.menu = _build_menu()
-
-        widgets = install_tray_config_form(
-            ctk, scroll, theme, cfg, DEFAULT_CONFIG,
-            show_autostart=False,
-            on_update_click=_trigger_update_flow,
-        )
-
-        def _finish() -> None:
-            root.destroy()
+        if _settings_opening:
             done.set()
+            return
+        if _settings_window is not None:
+            try:
+                exists = _settings_window.winfo_exists()
+            except TclError:
+                exists = False  # The root was recreated.
+            if exists:
+                try:
+                    _settings_window.deiconify()
+                    _settings_window.lift()
+                    _settings_window.focus_force()
+                finally:
+                    done.set()
+                return
+            _settings_window = None
+        _settings_opening = True
+        root = None
+        try:
+            cfg = dict(_config)
+            theme = ctk_theme_for_platform()
+            w, h = CONFIG_DIALOG_SIZE
+            root = create_ctk_toplevel(
+                ctk, title=t("app.settings_title"), width=w, height=h,
+                theme=theme, topmost=False, after_create=_apply_window_icon
+            )
+            fpx, fpy = CONFIG_DIALOG_FRAME_PAD
+            frame = main_content_frame(ctk, root, theme, padx=fpx, pady=fpy)
+            scroll, footer = tray_settings_scroll_and_footer(ctk, frame, theme)
 
-        dialog = SettingsDialog(
-            ctk=ctk, root=root, widgets=widgets, config=_config,
-            defaults=DEFAULT_CONFIG, persist=save_config,
-            refresh_menu=_refresh_tray_menu, finish=_finish,
-            restart=lambda config: restart_proxy(config, _show_error),
-        )
+            def _refresh_tray_menu() -> None:
+                if _tray_icon is not None:
+                    _tray_icon.menu = _build_menu()
 
-        root.protocol("WM_DELETE_WINDOW", dialog.cancel)
-        install_tray_config_buttons(ctk, footer, theme, on_save=dialog.save, on_cancel=dialog.cancel,
-                                    busy_var=widgets.helper_busy_var)
+            widgets = install_tray_config_form(
+                ctk, scroll, theme, cfg, DEFAULT_CONFIG,
+                show_autostart=False,
+                on_update_click=_trigger_update_flow,
+            )
+
+            def _finish() -> None:
+                global _settings_window
+                try:
+                    root.destroy()
+                finally:
+                    if _settings_window is root:
+                        _settings_window = None
+                    done.set()
+
+            dialog = SettingsDialog(
+                ctk=ctk, root=root, widgets=widgets, config=_config,
+                defaults=DEFAULT_CONFIG, persist=save_config,
+                refresh_menu=_refresh_tray_menu, finish=_finish,
+                restart=lambda config: restart_proxy(config, _show_error, is_exiting=lambda: _exiting),
+                initial_values=cfg,
+            )
+
+            root.protocol("WM_DELETE_WINDOW", dialog.cancel)
+            install_tray_config_buttons(ctk, footer, theme, on_save=dialog.save, on_cancel=dialog.cancel,
+                                        busy_var=widgets.helper_busy_var)
+
+            _settings_window = root
+        except Exception:
+            if root is not None:
+                root.destroy()
+            raise
+        finally:
+            _settings_opening = False
 
     ctk_run_dialog(_build)
 
@@ -231,7 +269,8 @@ def _show_first_run() -> None:
             if open_tg:
                 _on_open_in_telegram()
 
-        populate_first_run_window(ctk, root, theme, host=host, port=port, secret=secret, on_done=on_done)
+        populate_first_run_window(ctk, root, theme, host=host, port=port, secret=secret, on_done=on_done,
+                                  listener_ready=proxy_listener_ready, running=proxy_running)
 
     ctk_run_dialog(_build)
 

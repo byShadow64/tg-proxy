@@ -150,13 +150,21 @@ class HelperRegistryClient(
     private val device = MessageDigest.getInstance("SHA-256").digest(publicKey)
     private val deviceId = RegistryCrypto.hex(device)
     private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private val inFlight = mutableSetOf<String>()
+    private var registering = false
     private var registered = false
+    private var registrationGeneration = 0L
+    private var denialGeneration = 0L
     // Keep at most the primary and backup leases in RAM. Alternating between them
     // must not request new credentials for every socket. All access is under lock.
-    private val cached = object : LinkedHashMap<String, RegisteredHelperLease>(2, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RegisteredHelperLease>?) = size > 2
+    private class Cached(val lease: RegisteredHelperLease, var rejected: Boolean = false)
+    private val cached = object : LinkedHashMap<String, Cached>(2, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Cached>?) = size > 2
     }
-    private var nextRecoveryNanos: Long? = null
+    private val nextRecoveryNanos = object : LinkedHashMap<String, Long>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 8
+    }
     private val networkEpoch = AtomicLong()
     private class Negative(val code: RegistryFailureCode, val untilNanos: Long, val epoch: Long, val enforced: Boolean) {
         fun active(now: Long, currentEpoch: Long): Boolean = untilNanos - now > 0 && when (code) {
@@ -174,7 +182,7 @@ class HelperRegistryClient(
 
     fun lease(input: String, forceRefresh: Boolean = false, cancelled: () -> Boolean = { false }): RegisteredHelperLease {
         val target = numericIp(input)
-        return withLeaseLock(cancelled) { leaseLocked(target, forceRefresh, cancelled) }
+        return withLeaseLock(target, cancelled) { joined -> leaseLocked(target, forceRefresh && !joined, cancelled) }
     }
 
     /**
@@ -183,34 +191,80 @@ class HelperRegistryClient(
      */
     fun refreshRejected(used: HelperSettings, expired: Boolean, cancelled: () -> Boolean): HelperSettings? {
         val target = numericIp(used.host)
-        return withLeaseLock(cancelled) {
-            val current = cached[target] ?: run {
+        return withLeaseLock(target, cancelled) {
+            val entry = cached[target] ?: run {
                 // A concurrent denial may have retired this lease before the socket replied.
                 checkCooldown(target, networkEpoch.get(), forceRefresh = false)
                 return@withLeaseLock null
             }
+            val current = entry.lease
             val now = clockSeconds()
             if (current.token != used.token) {
+                if (entry.rejected) return@withLeaseLock null
                 return@withLeaseLock current.takeIf { it.expiresAt - now >= 30 && now >= it.issuedAt - 30 }?.settings()
             }
             if (!expired && (now - current.issuedAt < 60 || current.expiresAt - now > 120)) return@withLeaseLock null
             val nanos = monotonicNanos()
-            if (nextRecoveryNanos?.let { it - nanos > 0 } == true) return@withLeaseLock null
-            nextRecoveryNanos = nanos + TimeUnit.SECONDS.toNanos(60)
+            if (nextRecoveryNanos[target]?.let { it - nanos > 0 } == true) {
+                if (expired) entry.rejected = true
+                return@withLeaseLock null
+            }
+            nextRecoveryNanos[target] = nanos + TimeUnit.SECONDS.toNanos(60)
             cached.remove(target)
             // Never use forceRefresh here. A denial, Retry-After or service outage still applies.
             leaseLocked(target, false, cancelled, used.token).settings()
         }
     }
 
-    private fun <T> withLeaseLock(cancelled: () -> Boolean, action: () -> T): T {
+    private fun <T> withLeaseLock(target: String, cancelled: () -> Boolean, action: (Boolean) -> T): T {
         try {
             while (!lock.tryLock(50, TimeUnit.MILLISECONDS)) checkCancelled(cancelled)
         } catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw RegistryException(RegistryFailureCode.CANCELLED) }
         try {
             checkCancelled(cancelled)
-            return action()
+            val joined = target in inFlight
+            while (target in inFlight) awaitChange(cancelled)
+            inFlight.add(target)
+            try { return action(joined) }
+            finally {
+                inFlight.remove(target)
+                changed.signalAll()
+            }
         } finally { lock.unlock() }
+    }
+
+    private fun awaitChange(cancelled: () -> Boolean) {
+        try { changed.await(50, TimeUnit.MILLISECONDS) }
+        catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw RegistryException(RegistryFailureCode.CANCELLED)
+        }
+        checkCancelled(cancelled)
+    }
+
+    // Keep ownership of this target while other addresses can read or refresh
+    // their own lease. Every state transition below still runs under lock.
+    private fun <T> outsideLock(request: () -> T): T {
+        lock.unlock()
+        try { return request() } finally { lock.lock() }
+    }
+
+    private fun ensureRegistered(target: String, cancelled: () -> Boolean, stale: Long? = null) {
+        while (registering) {
+            awaitChange(cancelled)
+            checkCooldown(target, networkEpoch.get(), forceRefresh = false)
+        }
+        if (registered && stale != registrationGeneration) return
+        registering = true
+        registered = false
+        try {
+            outsideLock { register(cancelled) }
+            registered = true
+            registrationGeneration++
+        } finally {
+            registering = false
+            changed.signalAll()
+        }
     }
 
     private fun checkCooldown(target: String, epoch: Long, forceRefresh: Boolean) {
@@ -226,46 +280,68 @@ class HelperRegistryClient(
         checkCancelled(cancelled)
         if (!forceRefresh) {
             val now = clockSeconds()
-            cached[target]?.let { if (it.expiresAt - now >= 30 && now >= it.issuedAt - 30) return it }
+            cached[target]?.let { entry ->
+                if (entry.rejected) {
+                    if (nextRecoveryNanos[target]?.let { it - monotonicNanos() > 0 } == true)
+                        throw RegistryException(RegistryFailureCode.REJECTED)
+                } else if (entry.lease.expiresAt - now >= 30 && now >= entry.lease.issuedAt - 30) return entry.lease
+            }
         }
         checkCooldown(target, epoch, forceRefresh)
+        val denial = denialGeneration
+        val previousFailure = serviceNegative
         try {
-            if (!registered) register(cancelled)
-            val response = try { prove("lease", target, cancelled) }
+            ensureRegistered(target, cancelled)
+            if (denialGeneration != denial) throw RegistryException(RegistryFailureCode.DEVICE_DENIED)
+            val generation = registrationGeneration
+            val response = try { outsideLock { prove("lease", target, cancelled) } }
             catch (failure: RegistryException) {
                 // Only the authenticated, explicit GC/missing-key code permits ONE enrollment retry.
                 // Revocation (`denied`) and generic HTTP403 never enter this path.
                 if (failure.code != RegistryFailureCode.DEVICE_NOT_REGISTERED) throw failure
-                registered = false
-                register(cancelled)
-                prove("lease", target, cancelled)
+                if (denialGeneration != denial) throw RegistryException(RegistryFailureCode.DEVICE_DENIED)
+                checkCooldown(target, networkEpoch.get(), forceRefresh)
+                ensureRegistered(target, cancelled, stale = generation)
+                outsideLock { prove("lease", target, cancelled) }
             }
-            val result = verifyLease(response, target)
+            val result = outsideLock { verifyLease(response, target) }
             checkCancelled(cancelled)
-            if (result.token == rejectedToken) throw RegistryException(RegistryFailureCode.REJECTED)
-            cached[target] = result
-            negatives.remove(target); serviceNegative = null
+            if (denialGeneration != denial) throw RegistryException(RegistryFailureCode.DEVICE_DENIED)
+            if (result.token == rejectedToken || cached[target]?.takeIf { it.rejected }?.lease?.token == result.token)
+                throw RegistryException(RegistryFailureCode.REJECTED)
+            cached[target] = Cached(result)
+            negatives.remove(target)
+            if (serviceNegative === previousFailure) serviceNegative = null
             return result
         } catch (e: RegistryException) {
-            if (e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS)) rememberFailure(target, e, epoch)
+            if (denial == denialGeneration && e.code !in setOf(RegistryFailureCode.CANCELLED, RegistryFailureCode.INVALID_ADDRESS))
+                rememberFailure(target, e, epoch)
             throw e
         }
         catch (_: Exception) {
-            val failure = RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY); rememberFailure(target, failure, epoch); throw failure
+            val failure = RegistryException(RegistryFailureCode.UNVERIFIED_REGISTRY)
+            if (denial == denialGeneration) rememberFailure(target, failure, epoch)
+            throw failure
         }
     }
 
     private fun rememberFailure(target: String, failure: RegistryException, epoch: Long) {
         // A device denial covers this installation key across all targets. A missing Helper is IP-specific.
         val denied = failure.code == RegistryFailureCode.DEVICE_DENIED
-        if (denied) cached.clear()
+        if (denied) {
+            cached.clear()
+            denialGeneration++
+        }
         else if (failure.code == RegistryFailureCode.UNKNOWN_HELPER) cached.remove(target)
         val restricted = denied || failure.code == RegistryFailureCode.RATE_LIMITED
         val seconds = maxOf(if (restricted) 60L else 15L, failure.cooldownSeconds ?: 0L).coerceAtMost(300)
         val negative = Negative(failure.code, monotonicNanos() + TimeUnit.SECONDS.toNanos(seconds), epoch,
             enforced = restricted || failure.cooldownSeconds != null)
         negatives[target] = negative
-        if (failure.code != RegistryFailureCode.UNKNOWN_HELPER) serviceNegative = negative
+        val prior = serviceNegative
+        if (failure.code != RegistryFailureCode.UNKNOWN_HELPER &&
+            (denied || prior == null || !prior.enforced || !prior.active(monotonicNanos(), epoch) ||
+                (negative.enforced && negative.untilNanos - prior.untilNanos > 0))) serviceNegative = negative
     }
 
     private fun checkCancelled(cancelled: () -> Boolean) {
@@ -276,7 +352,6 @@ class HelperRegistryClient(
         val response = RegistryJson.parse(prove("register", "", cancelled))
         require(response.keys == setOf("v", "device_id", "access") && response["v"] == 1L)
         require(response["device_id"] == deviceId && response["access"] == "registered-device-public")
-        registered = true
     }
 
     private fun post(path: String, request: Map<String, Any>, cancelled: () -> Boolean, leaseRequest: Boolean): ByteArray {
