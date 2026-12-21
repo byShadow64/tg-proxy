@@ -252,15 +252,29 @@ class TcpFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bridge._tcp_endpoints)
 
     async def test_late_drain_cannot_extend_the_dial_budget(self):
+        # Keep scheduler delays before the mock dial out of the endpoint's
+        # failure accounting. Run the actual asyncio timeout during drain.
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        origin = clock()
+        started = None
+
+        def setup_clock():
+            return origin if started is None else origin + (clock() - started)
+
         async def delayed_drain():
+            nonlocal started
+            started = clock()
             await asyncio.sleep(1)
 
         self.remote.drain.side_effect = delayed_drain
-        with patch.object(bridge, 'TCP_SETUP_TIMEOUT', .025), \
+        with patch.object(loop, 'time', setup_clock), \
+                patch.object(bridge, 'TCP_SETUP_TIMEOUT', .025), \
                 patch.object(bridge.asyncio, 'open_connection', AsyncMock(return_value=(Mock(), self.remote))), \
                 patch.object(bridge, '_bridge_tcp_reencrypt', AsyncMock()) as forward:
             self.assertFalse(await asyncio.wait_for(self.fallback(), .5))
             forward.assert_not_awaited()
+        self.remote.drain.assert_awaited_once()
         self.remote.close.assert_called_once()
         self.assertEqual(self.endpoint.active, 0)
         self.assertEqual(self.endpoint.failures, 1)

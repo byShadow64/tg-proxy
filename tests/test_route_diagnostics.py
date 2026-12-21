@@ -165,7 +165,10 @@ class RouteTransportTest(unittest.IsolatedAsyncioTestCase):
                 async def local(*args, **kwargs):
                     return await real('127.0.0.1', port)
                 try:
-                    with patch('proxy.raw_websocket.asyncio.open_connection', local), patch.object(d, 'ATTEMPT_TIMEOUT', .08):
+                    # Only the silent peer needs a short deadline. A loaded
+                    # runner may take longer than 80 ms to deliver a real 403.
+                    timeout = .08 if mode == 'slow' else d.ATTEMPT_TIMEOUT
+                    with patch('proxy.raw_websocket.asyncio.open_connection', local), patch.object(d, 'ATTEMPT_TIMEOUT', timeout):
                         result = (await r._run(cases(), False, threading.Event()))[0]
                     expected = {'ok': '', 'fake101': 'http_error', 'challenge': 'ws_upgrade',
                                 'headers': 'ws_upgrade', 'slow': 'timeout', 'forbidden': 'http_forbidden'}[mode]
