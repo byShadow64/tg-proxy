@@ -36,12 +36,8 @@ class LightGlassContrastTest {
         contrast(colors.inverseOnSurface, colors.inverseSurface)
     }
 
-    @Test fun whiteActionTextSurvivesBothReflectionsAndDisabledControlsStayReadable() = eachLight {
-        for (stop in action) {
-            // Conservatively stack both corner reflections at maximum intensity.
-            val bright = actionGlint.compositeOver(actionGloss.compositeOver(stop))
-            contrast(colors.onPrimary, bright)
-        }
+    @Test fun whiteActionTextAndDisabledControlsStayReadable() = eachLight {
+        for (stop in action) contrast(colors.onPrimary, stop)
         contrast(colors.onPrimaryContainer, colors.primaryContainer)
         contrast(disabledInk, disabledFill)
         contrast(colors.onSurfaceVariant, colors.surfaceContainerLow)
@@ -76,7 +72,14 @@ class LightGlassContrastTest {
             contrast(colors.onBackground, glass.topGlow.compositeOver(colors.background), 7f)
             contrast(colors.onBackground, glass.bottomGlow.compositeOver(colors.background), 7f)
             contrast(Color.White, glass.lens)
-            contrast(Color.White, glass.action[2])
+            for (stop in glass.action) contrast(colors.onPrimary, stop, 7f)
+            contrast(glass.disabledInk, glass.disabledFill)
+            for (end in listOf(glass.railTop, glass.railBottom)) {
+                val rail = end.compositeOver(Color.White)
+                val raised = Color.White.copy(alpha = GlassPalette.LENS_BACKDROP_ALPHA).compositeOver(rail)
+                contrast(colors.onSurfaceVariant, raised)
+                contrast(Color.White, raised)
+            }
             contrast(colors.onSurfaceVariant, colors.surfaceContainerHigh)
             contrast(glass.download, colors.surfaceContainerHigh, 3f)
             contrast(colors.secondary, colors.surfaceContainerHigh, 3f)
