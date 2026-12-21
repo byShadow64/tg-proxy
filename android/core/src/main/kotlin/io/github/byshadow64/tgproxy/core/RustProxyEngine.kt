@@ -87,6 +87,7 @@ class RustProxyEngine(
             totalConnections = counters[RustProxyBridge.ACCEPTED],
             bytesUp = counters[RustProxyBridge.BYTES_UP],
             bytesDown = counters[RustProxyBridge.BYTES_DOWN],
+            nativeReplyBytes = counters[RustProxyBridge.REPLY_BYTES],
             directConnections = counters[RustProxyBridge.TELEGRAM_CONNECTIONS],
             relayConnections = counters[RustProxyBridge.RELAY_CONNECTIONS],
         )
@@ -142,12 +143,13 @@ private object RustProxyBridge {
     const val DENIED = 6
     const val INVALID_HANDSHAKES = 7
     const val UPSTREAM_FAILURES = 8
-    const val COUNTER_COUNT = 9
+    const val REPLY_BYTES = 9
+    const val COUNTER_COUNT = 10
 
     private val compatible: Boolean by lazy {
         try {
             System.loadLibrary("tgproxy_android")
-            nativeAbiVersion() == 4
+            nativeAbiVersion() == 5
         } catch (_: LinkageError) {
             // Older/32-bit devices retain the Kotlin engine without a native library.
             false

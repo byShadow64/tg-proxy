@@ -116,41 +116,50 @@ impl RegisteredConnection {
         }
         let (ticket, mut delay) = {
             let mut state = self.budget.state.lock().map_err(|_| quota_denied())?;
-            // Only an empty queue permits the allocation-free fast path.
-            let delay = if state.waiters.is_empty() {
-                let seconds = self.delay_and_charge(&mut state, bytes)?;
-                if seconds <= 0.0 {
-                    return Ok(());
-                }
-                Some(seconds)
-            } else {
-                None
-            };
-            (Ticket::join(&self.budget, &mut state)?, delay)
+            let (delay, shared) = self.delay_and_charge(&mut state, bytes, None)?;
+            if delay == Some(0.0) {
+                return Ok(());
+            }
+            (Ticket::join(self, &mut state, shared)?, delay)
         };
         loop {
-            // Only the head runs a refill timer. notify_one stores a permit
-            // even if the previous head left before we reached this await.
+            // A device's first waiter may wait for its own refill independently.
+            // notify_one retains a permit if its predecessor has already left.
             match delay {
                 Some(seconds) => sleep(Duration::from_secs_f64(seconds)).await,
                 None => ticket.ready.notified().await,
             }
             let mut state = self.budget.state.lock().map_err(|_| quota_denied())?;
-            debug_assert!(
-                state
-                    .waiters
-                    .front()
-                    .is_some_and(|head| Arc::ptr_eq(head, &ticket.ready))
-            );
-            let seconds = self.delay_and_charge(&mut state, bytes)?;
-            if seconds <= 0.0 {
+            let (next, shared) = self.delay_and_charge(&mut state, bytes, Some(&ticket))?;
+            if next == Some(0.0) {
                 return Ok(());
             }
-            delay = Some(seconds);
+            if shared {
+                state
+                    .waiters
+                    .iter_mut()
+                    .find(|entry| Arc::ptr_eq(&entry.ready, &ticket.ready))
+                    .ok_or_else(quota_denied)?
+                    .shared = true;
+            }
+            delay = next;
         }
     }
 
-    fn delay_and_charge(&self, state: &mut BudgetState, bytes: usize) -> io::Result<f64> {
+    fn delay_and_charge(
+        &self,
+        state: &mut BudgetState,
+        bytes: usize,
+        ticket: Option<&Ticket<'_>>,
+    ) -> io::Result<(Option<f64>, bool)> {
+        for older in &state.waiters {
+            if ticket.is_some_and(|own| Arc::ptr_eq(&own.ready, &older.ready)) {
+                break;
+            }
+            if older.device == self.device || older.shared {
+                return Ok((None, false));
+            }
+        }
         let device = state
             .devices
             .get_mut(&self.device)
@@ -160,12 +169,16 @@ impl RegisteredConnection {
         let amount = bytes as f64;
         device.bytes.refill(now);
         shared.refill(now);
-        let delay = device.bytes.delay_for(amount).max(shared.delay_for(amount));
+        let personal_delay = device.bytes.delay_for(amount);
+        let shared_delay = shared.delay_for(amount);
+        let delay = personal_delay.max(shared_delay);
         if delay <= 0.0 {
             device.bytes.tokens -= amount;
             shared.tokens -= amount;
         }
-        Ok(delay)
+        // Once the shared budget is the bottleneck, preserve this waiter's
+        // place across devices so smaller packets cannot starve the upload.
+        Ok((Some(delay), delay > 0.0 && shared_delay >= personal_delay))
     }
 }
 
@@ -191,7 +204,13 @@ struct BudgetState {
     total: usize,
     devices: HashMap<[u8; 32], DeviceBudget>,
     shared: Bucket,
-    waiters: VecDeque<Arc<Notify>>,
+    waiters: VecDeque<Waiter>,
+}
+
+struct Waiter {
+    device: [u8; 32],
+    shared: bool,
+    ready: Arc<Notify>,
 }
 
 struct DeviceBudget {
@@ -236,12 +255,21 @@ struct Ticket<'a> {
 }
 
 impl<'a> Ticket<'a> {
-    fn join(budget: &'a RegisteredBudget, state: &mut BudgetState) -> io::Result<Self> {
+    fn join(
+        connection: &'a RegisteredConnection,
+        state: &mut BudgetState,
+        shared: bool,
+    ) -> io::Result<Self> {
+        let budget = &connection.budget;
         if state.waiters.len() >= 2 * budget.limits.connections {
             return Err(quota_denied());
         }
         let ready = Arc::new(Notify::new());
-        state.waiters.push_back(Arc::clone(&ready));
+        state.waiters.push_back(Waiter {
+            device: connection.device,
+            shared,
+            ready: Arc::clone(&ready),
+        });
         Ok(Self { budget, ready })
     }
 }
@@ -250,24 +278,33 @@ impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         // Success and cancellation both leave through here, including when
         // the next task is cancelled between notification and resumption.
-        let successor = {
+        let successors = {
             let Ok(mut state) = self.budget.state.lock() else {
                 return;
             };
             let Some(index) = state
                 .waiters
                 .iter()
-                .position(|item| Arc::ptr_eq(item, &self.ready))
+                .position(|item| Arc::ptr_eq(&item.ready, &self.ready))
             else {
                 return;
             };
-            state.waiters.remove(index);
-            if index != 0 {
-                return;
+            let removed = state.waiters.remove(index).expect("matched waiter");
+            let mut eligible = Vec::new();
+            let mut devices = std::collections::HashSet::new();
+            for entry in &state.waiters {
+                if (removed.shared || entry.device == removed.device)
+                    && devices.insert(entry.device)
+                {
+                    eligible.push(Arc::clone(&entry.ready));
+                }
+                if entry.shared {
+                    break;
+                }
             }
-            state.waiters.front().cloned()
+            eligible
         };
-        if let Some(ready) = successor {
+        for ready in successors {
             ready.notify_one();
         }
     }
@@ -333,18 +370,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn successful_head_hands_off_without_an_extra_timer_tick() {
+    async fn personal_refill_does_not_block_another_devices_chat() {
         let budget = RegisteredBudget::new(RegisteredLimits::default()).unwrap();
         let first = budget.acquire([1; 32], 32).unwrap();
         let second = budget.acquire([2; 32], 32).unwrap();
         first.charge(REGISTERED_FRAME_LIMIT).await.unwrap();
         let start = Instant::now();
         // The first device needs a refill, but the shared bucket and second
-        // device have enough credit already. The second must still wait.
+        // device have enough credit already. The second can proceed now.
         let (head, next) = tokio::join!(
             biased;
             async {
-                first.charge(64 * 1024).await.unwrap();
+                first.charge(REGISTERED_FRAME_LIMIT).await.unwrap();
                 Instant::now()
             },
             async {
@@ -353,7 +390,7 @@ mod tests {
             },
         );
         assert!(head > start);
-        assert_eq!(next, head);
+        assert_eq!(next, start);
         assert!(budget.state.lock().unwrap().waiters.is_empty());
     }
 
@@ -363,6 +400,8 @@ mod tests {
         let first = budget.acquire([1; 32], 32).unwrap();
         let second = budget.acquire([2; 32], 32).unwrap();
         first.charge(REGISTERED_FRAME_LIMIT).await.unwrap();
+        budget.state.lock().unwrap().shared = Bucket::new(MIN_RATE, Instant::now());
+        budget.state.lock().unwrap().shared.tokens = MIN_MESSAGE_COST as f64;
         let start = Instant::now();
         let mut head = Box::pin(first.charge(REGISTERED_FRAME_LIMIT));
         let mut middle = Box::pin(second.charge_message(1));
@@ -390,10 +429,7 @@ mod tests {
             state.devices[&[2; 32]].bytes.tokens,
             (REGISTERED_FRAME_LIMIT - MIN_MESSAGE_COST) as f64
         );
-        assert_eq!(
-            state.shared.tokens,
-            state.shared.burst - (REGISTERED_FRAME_LIMIT + MIN_MESSAGE_COST) as f64
-        );
+        assert_eq!(state.shared.tokens, 0.0);
     }
 
     #[tokio::test(start_paused = true)]

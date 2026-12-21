@@ -25,6 +25,12 @@
     <string name="ssh_uploading">Загружаем файлы Helper…</string>
     <string name="ssh_installing">Устанавливаем службу Helper и проверяем сертификат…</string>
     <string name="ssh_verifying">Проверяем подписанные параметры и доступ к Helper…</string>
-    <string name="ssh_registry_unverified">Сервер сообщил об установке, но параметры ещё не подтверждены службой доверия. Настройки не заменены; проверьте сервер и повторите подключение по IP.</string>
-    <string name="ssh_success">Helper установлен, зарегистрирован и подтверждён.</string>
+    <string name="ssh_update_saved">Обновить сервер по SSH</string>
+    <string name="ssh_update_notice">Только для владельца сервера. Версия установленного Helper неизвестна. Перед обновлением проверьте ключ SSH и подтвердите изменение сервера.</string>
+    <string name="ssh_installed_checking">Helper установлен. Проверяем регистрацию и ответ Telegram с этого телефона…</string>
+    <string name="ssh_registry_unverified">Сервер сообщил об установке, но служба доверия не подтвердила параметры. Настройки сохранены. Повторите проверку.</string>
+    <string name="ssh_unreachable">Helper установлен. Телефон не получил ответ Telegram через него. Проверьте сеть и доступность порта Helper. Прежние настройки сохранены.</string>
+    <string name="ssh_check_cancelled">Установка завершена. Проверка с телефона отменена. Прежние настройки сохранены.</string>
+    <string name="ssh_retry_verification">Повторить проверку без переустановки</string>
+    <string name="ssh_success">Helper установлен. Телефон получил ответ Telegram через него.</string>
 </resources>

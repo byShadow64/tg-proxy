@@ -25,6 +25,12 @@
     <string name="ssh_uploading">Uploading Helper files…</string>
     <string name="ssh_installing">Installing the Helper service and verifying its certificate…</string>
     <string name="ssh_verifying">Verifying signed Helper settings and access…</string>
-    <string name="ssh_registry_unverified">The server reported installation, but the trust service has not confirmed its settings. Saved settings were preserved; check the server and retry connecting by IP.</string>
-    <string name="ssh_success">Helper installed, registered and verified.</string>
+    <string name="ssh_update_saved">Update server via SSH</string>
+    <string name="ssh_update_notice">For the server owner only. The installed Helper version is unknown. Verify the SSH key and confirm changes to the server before updating.</string>
+    <string name="ssh_installed_checking">Helper installed. Checking registration and a Telegram reply from this phone…</string>
+    <string name="ssh_registry_unverified">The server reported installation, but the trust service could not confirm the settings. Your previous profile is unchanged. Retry the check.</string>
+    <string name="ssh_unreachable">Helper installed. This phone received no reply from Telegram through it. Check the network and the Helper port. Your previous profile is unchanged.</string>
+    <string name="ssh_check_cancelled">Installation finished. The check on this phone was cancelled. Your previous profile is unchanged.</string>
+    <string name="ssh_retry_verification">Retry check without reinstalling</string>
+    <string name="ssh_success">Helper installed. This phone received a reply from Telegram through it.</string>
 </resources>

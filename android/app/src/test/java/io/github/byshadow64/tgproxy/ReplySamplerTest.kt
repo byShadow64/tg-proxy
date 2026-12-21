@@ -9,6 +9,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReplySamplerTest {
+    @Test fun nativeAckCannotEndWaitingOrHideRecoveryOnANewNetwork() {
+        val baseline = connected.copy(bytesDown = 108, nativeReplyBytes = 100)
+        val sampler = ReplySampler(baseline) { now }
+        val ack = baseline.copy(totalConnections = 2, directConnections = 2, bytesUp = 100, bytesDown = 112)
+        assertTrue(sampler.sample(ack).waitingForReply)
+        now += 6_200
+        assertTrue(sampler.sample(ack).firstReplyDelayed)
+        assertEquals(0L, sampler.sample(ack.copy(bytesDown = 192, nativeReplyBytes = 180)).lastReplyAgeSeconds)
+    }
+
     private var now = 0L
     private val listener = EngineStats(state = EngineState.RUNNING, port = 1443)
     private val connected = listener.copy(totalConnections = 1, activeConnections = 1, directConnections = 1)

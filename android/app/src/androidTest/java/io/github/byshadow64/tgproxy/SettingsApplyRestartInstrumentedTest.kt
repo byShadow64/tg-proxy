@@ -54,9 +54,42 @@ class SettingsApplyRestartInstrumentedTest {
                 waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING }
                 assertEquals(firstPort, AppRuntime.state.value.runningPort)
 
+                // Hold a real conflicting socket throughout Apply and recovery. No traffic leaves loopback.
+                ServerSocket(0, 1, loopback).use { occupied ->
+                    val oldSession = checkNotNull(AppRuntime.runningSession())
+                    val oldLink = AppRuntime.telegramUri()
+                    val recovery = SecureSettingsStore(context, prefsName = "tgproxy.private.running")
+                    val rejected = AppRuntime.state.value.settings.copy(localPort = occupied.localPort.toString())
+                    scenario.onActivity { activity ->
+                        AppRuntime.save(rejected) {
+                            ContextCompat.startForegroundService(activity,
+                                Intent(activity, ProxyService::class.java).setAction(ProxyService.ACTION_RESTART)
+                                    .putExtra(ProxyService.EXTRA_RESTART_SESSION, oldSession))
+                        }
+                    }
+                    waitUntil { AppRuntime.state.value.status == ProxyStatus.RUNNING &&
+                        AppRuntime.runningSession()?.let { it != oldSession } == true }
+                    val state = AppRuntime.state.value
+                    assertEquals(firstPort, state.runningPort)
+                    assertEquals(rejected, state.rejectedDraft)
+                    assertFalse(state.pendingApply)
+                    assertEquals(context.getString(R.string.service_port_busy), state.validationErrors["localPort"])
+                    assertTrue("The Telegram link must not change on rollback", oldLink == AppRuntime.telegramUri())
+                    for (record in listOf(SecureSettingsStore(context), recovery)) {
+                        val restored = checkNotNull(record.load())
+                        assertEquals(firstPort, restored.port)
+                        assertTrue("The previous key must survive rollback", restored.secretHex == originalSettings.secretHex)
+                    }
+                    Socket(loopback, firstPort).close()
+                }
+
                 // Save alone changes the next profile; overview/link retain the actual listener.
                 scenario.onActivity { AppRuntime.save(ProxySettingsUi(localPort = secondPort.toString())) }
                 waitUntil { !AppRuntime.state.value.isSaving && AppRuntime.state.value.settings.localPort == secondPort.toString() }
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+                scenario.recreate()
+                assertTrue(AppRuntime.state.value.pendingApply)
                 assertEquals(firstPort, AppRuntime.state.value.runningPort)
                 assertEquals(firstPort.toString(), currentPort())
 
@@ -75,6 +108,7 @@ class SettingsApplyRestartInstrumentedTest {
                     waitUntil { callbacks.get() == 1 && AppRuntime.state.value.status == ProxyStatus.RUNNING && currentPort() == secondPort.toString() }
                     assertTrue("Restart must be enabled after completed persistence", allowed.get())
                     assertEquals(secondPort, AppRuntime.state.value.runningPort)
+                    assertFalse(AppRuntime.state.value.pendingApply)
                     assertEquals(-1, pending.getInputStream().read())
                 }
                 ServerSocket().use { it.reuseAddress = true; it.bind(InetSocketAddress(loopback, firstPort)) }

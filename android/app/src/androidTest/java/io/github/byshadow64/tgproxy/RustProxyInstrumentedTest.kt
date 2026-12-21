@@ -19,7 +19,7 @@ class RustProxyInstrumentedTest {
     private external fun nativeStart(secretHigh: Long, secretLow: Long): Int
     private external fun nativeStop(): Int
     private external fun nativeSnapshot(counters: LongArray): Int
-    private val counters = LongArray(9)
+    private val counters = LongArray(10)
 
     @Test fun loopbackListenerRejectsIncompleteHandshakeAndClosesActiveSockets() {
         assumeTrue("Explicit Rust probe only", InstrumentationRegistry.getArguments().getString("rustProxyProbe") == "1")

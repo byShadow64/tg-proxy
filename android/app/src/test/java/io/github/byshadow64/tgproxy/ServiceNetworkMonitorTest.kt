@@ -1,6 +1,11 @@
 package io.github.byshadow64.tgproxy
 
 import android.net.NetworkCapabilities
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.InetAddress
@@ -99,6 +104,43 @@ class ServiceNetworkMonitorTest {
         monitor.start()
         source.callback.onAvailable(Any())
         assertEquals(1, changes)
+    }
+
+    @Test fun serviceRetriesThenHandlesOneHandoffAndIgnoresRetiredCallbacks() = runBlocking {
+        val source = Source().apply { failRegistration = true }
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes += it }
+        var warnings = 0
+        monitor.startWithRetry({ warnings++ }) { pause ->
+            assertEquals(1_000L, pause)
+            source.failRegistration = false
+        }
+        assertEquals(1, warnings)
+        assertEquals(2, source.callbacks.size)
+        val next = Any()
+        source.callbacks.first().onAvailable(next)
+        source.callback.onAvailable(next)
+        source.callback.onAvailable(next)
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+        monitor.stop()
+        source.callback.onLost(next)
+        assertEquals(1, changes.size)
+    }
+
+    @Test fun serviceBoundsRetriesAndCancellationStopsThePendingWait() = runBlocking {
+        val source = Source().apply { failRegistration = true }
+        val monitor = ServiceNetworkMonitor(source) { fail() }
+        val delays = mutableListOf<Long>()
+        monitor.startWithRetry({}) { delays += it }
+        assertEquals(listOf(1_000L, 4_000L, 16_000L), delays)
+        assertEquals(4, source.callbacks.size)
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            monitor.startWithRetry({}) { awaitCancellation() }
+        }
+        job.cancelAndJoin()
+        monitor.stop()
+        assertEquals(5, source.callbacks.size)
+        assertEquals(source.callbacks, source.removed)
     }
 
     @Test fun sameWifiAddressAdditionsAndDnsChangesRefreshRoutesWithoutReconnecting() {

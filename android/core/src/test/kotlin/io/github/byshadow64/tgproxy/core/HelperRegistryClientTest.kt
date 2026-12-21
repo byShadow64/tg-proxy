@@ -112,6 +112,62 @@ class HelperRegistryClientTest {
         assertNotSame(first, client.lease(ip))
     }
 
+    @Test fun slowPrimaryDoesNotBlockBackupOrResurrectALeaseAfterDenial() {
+        val server = Registry()
+        val backup = "192.0.2.11"
+        server.targets.add(backup)
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val deny = AtomicBoolean()
+        val client = HelperRegistryClient(RegistryTransport { path, body, cancel ->
+            if (deny.get()) throw RegistryHttpException(403, "denied", 60)
+            server.post(path, body, cancel).also {
+                if (path == "/v1/lease" && RegistryJson.parse(body)["target"] == ip) {
+                    held.countDown()
+                    assertTrue(release.await(5, TimeUnit.SECONDS))
+                }
+            }
+        }, server.signer.public.encoded, server.identity) { server.now }
+        val previous = client.lease(backup)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val primary = pool.submit<RegistryFailureCode> {
+                assertThrows(RegistryException::class.java) { client.lease(ip) }.code
+            }
+            assertTrue(held.await(2, TimeUnit.SECONDS))
+            val other = pool.submit<RegisteredHelperLease> { client.lease(backup) }
+            assertSame(previous, other.get(1, TimeUnit.SECONDS))
+            assertNotSame(previous, client.lease(backup, forceRefresh = true))
+            deny.set(true)
+            assertEquals(RegistryFailureCode.DEVICE_DENIED, assertThrows(RegistryException::class.java) {
+                client.lease(backup, forceRefresh = true)
+            }.code)
+            release.countDown()
+            assertEquals(RegistryFailureCode.DEVICE_DENIED, primary.get(2, TimeUnit.SECONDS))
+            deny.set(false)
+            assertEquals(RegistryFailureCode.DEVICE_DENIED, assertThrows(RegistryException::class.java) {
+                client.lease(ip)
+            }.code)
+            assertEquals(1, server.paths.count { it == "/v1/register" })
+        } finally { release.countDown(); pool.shutdownNow() }
+    }
+
+    @Test fun expiredRepliesAreThrottledPerTargetAndNeverReturnARejectedBearer() {
+        val server = Registry()
+        val backup = "192.0.2.11"
+        server.targets.add(backup)
+        val client = server.client()
+        val primary = client.lease(ip).settings()
+        val secondary = client.lease(backup).settings()
+        val renewed = client.refreshRejected(primary, expired = true) { false }!!
+        assertNull(client.refreshRejected(renewed, expired = true) { false })
+        assertEquals(RegistryFailureCode.REJECTED, assertThrows(RegistryException::class.java) {
+            client.lease(ip)
+        }.code)
+        assertEquals(backup, client.refreshRejected(secondary, expired = true) { false }!!.host)
+        assertEquals(4, server.paths.count { it == "/v1/lease" })
+    }
+
     @Test fun legacyRejectionRenewsOnlyAnAgingLeaseAndConcurrentSessionsShareIt() {
         val server = Registry()
         val client = server.client()

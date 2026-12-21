@@ -152,6 +152,7 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
             let mut ack = [0; 4];
             client.read_exact(&mut ack).await.unwrap();
             assert_eq!(ack, [9; 4]);
+            assert_eq!(stats.snapshot().reply_bytes, 0);
             assert_eq!(
                 route.candidates(WebSocketMode::Android(KEY), &routes),
                 vec![&routes[0], &routes[1]]
@@ -186,6 +187,8 @@ async fn streams_data_before_a_whole_frame_arrives_and_confirms_only_application
         result.unwrap();
         assert_eq!(stats.snapshot().bytes_up, 8);
         assert_eq!(stats.snapshot().bytes_down, 130);
+        assert!(stats.snapshot().reply_bytes > 0);
+        assert!(stats.snapshot().reply_bytes <= 126);
         assert_eq!(stats.snapshot().upstream_failures, 0);
     })
     .await

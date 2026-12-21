@@ -184,12 +184,12 @@ fun TgProxyApp(
         // The draft contains a token: it must stay out of rememberSaveable and Bundle state.
         var draft by remember { mutableStateOf(state.settings.copy()) }
         var draftBase by remember { mutableStateOf(state.settings.copy()) }
-        LaunchedEffect(state.settings) {
+        LaunchedEffect(state.settings, state.rejectedDraft) {
             val saved = state.settings
             // A verified Helper may update in the background while the user edits
             // the local port. Preserve that edit, but always take new server secrets
             // from the verified profile; never restore stale hidden credentials.
-            draft = saved.copy(
+            draft = state.rejectedDraft?.copy() ?: saved.copy(
                 localPort = if (draft.localPort != draftBase.localPort) draft.localPort else saved.localPort,
                 helperEnabled = if (saved.helperHost == draftBase.helperHost && draft.helperEnabled != draftBase.helperEnabled)
                     draft.helperEnabled else saved.helperEnabled,
@@ -646,6 +646,19 @@ private fun AppHeader(onAppearance: () -> Unit) {
 @Composable
 private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit,
                      contentPadding: PaddingValues, editorUnchanged: Boolean) {
+    if (state.settingsUnavailable) {
+        LazyColumn(Modifier.fillMaxSize().testTag("overview_content"), contentPadding = contentPadding,
+            verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            item { Notice(stringResource(R.string.service_store_error), true) }
+            item {
+                GlassButton(primary = true, onClick = actions.onRetrySettings, enabled = !state.isSaving,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("retry_settings")) {
+                    Text(stringResource(R.string.service_retry_settings))
+                }
+            }
+        }
+        return
+    }
     val running = state.status == ProxyStatus.RUNNING
     val waitingForSsh = state.sshSetup.phase in setOf(SshSetupPhase.CONFIRM_HOST_KEY, SshSetupPhase.READY)
     val stopped = state.status == ProxyStatus.STOPPED
@@ -929,6 +942,7 @@ private fun Routes(
         state.sshSetup.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.CONFIRM_HOST_KEY,
             SshSetupPhase.READY, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
     val dirty = draft != state.settings
+    val pending = running && state.pendingApply
     var showRestartDialog by remember { mutableStateOf(false) }
     var showSsh by remember { mutableStateOf(state.sshSetup.phase != SshSetupPhase.INPUT) }
     if (showRestartDialog) {
@@ -964,7 +978,8 @@ private fun Routes(
                 Text(stringResource(R.string.link_open))
             }
         }
-        if (state.registrySetupRequired || state.sshSetup.phase != SshSetupPhase.INPUT) {
+        if (!state.sshSetup.updatingSaved &&
+            (state.registrySetupRequired || state.sshSetup.phase != SshSetupPhase.INPUT)) {
             item {
                 AppCard {
                     CardHeading(AppIcon.LOCK, stringResource(R.string.routes_ssh_title))
@@ -997,6 +1012,15 @@ private fun Routes(
                                 Glyph(AppIcon.COPY, Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(stringResource(R.string.link_copy_helper))
+                            }
+                        }
+                        if (state.sshSetup.updatingSaved) {
+                            BodyText(stringResource(R.string.ssh_update_notice))
+                            HelperSshSetup(state, state.settings.helperHost, actions)
+                        } else if (state.sshSetup.phase == SshSetupPhase.INPUT) {
+                            TextButton(onClick = actions.onUpdateSavedHelper, enabled = !running && !busy,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("update_saved_helper")) {
+                                Text(stringResource(R.string.ssh_update_saved))
                             }
                         }
                     } else {
@@ -1053,12 +1077,14 @@ private fun Routes(
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (pending) BodyText(stringResource(R.string.service_pending_apply, state.runningPort.toString()),
+                    Modifier.testTag("pending_apply"))
                 Text(stringResource(if (dirty) R.string.ui_unsaved else if (state.hasSavedSettings) R.string.ui_saved else R.string.ui_not_saved),
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(stringResource(if (running) R.string.ui_running_settings_hint else R.string.ui_stopped_settings_hint),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 GlassButton(primary = true, onClick = { if (running) showRestartDialog = true else actions.onSaveSettings(draft.copy()) },
-                    enabled = !busy && (dirty || !state.hasSavedSettings),
+                    enabled = !busy && !state.settingsUnavailable && (dirty || pending || !state.hasSavedSettings),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("save_settings")) {
                     if (state.isSaving) {
                         CircularProgressIndicator(Modifier.size(18.dp), color = LocalContentColor.current, strokeWidth = 2.dp)

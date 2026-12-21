@@ -56,13 +56,30 @@ class NetworkWakePolicyTest {
     }
     @Test fun payloadProgressRenewsBoundedWindowAndStopClearsOldCounters() {
         var now = 1L; val policy = NetworkWakePolicy { now }
-        policy.connectionOpened(1); assertTrue(policy.update(1, 64, 0))
-        now += 59_000; assertTrue(policy.update(1, 64, 100))
-        now += 59_000; assertTrue(policy.update(1, 64, 100))
-        now += 1_000; assertFalse(policy.update(1, 64, 100))
+        policy.connectionOpened(1); assertTrue(policy.update(1, 4096, 0))
+        now += 59_000; assertTrue(policy.update(1, 4096, 4096))
+        now += 59_000; assertTrue(policy.update(1, 4096, 4096))
+        now += 1_000; assertFalse(policy.update(1, 4096, 4096))
         policy.connectionOpened(2); assertTrue(policy.update(2, 64, 100))
         assertFalse(policy.update(0, 64, 100))
         policy.reset(); assertFalse(policy.update(0, 0, 0))
         policy.connectionOpened(1); assertTrue(policy.update(1, 0, 0))
+    }
+
+    @Test fun isolatedAcknowledgementsReleaseCpuButContinuousTrafficKeepsItAwake() {
+        fun heldSeconds(step: Long, period: Int): Int {
+            var now = 0L
+            val policy = NetworkWakePolicy { now }
+            policy.connectionOpened(1)
+            return (0 until 3600).count {
+                now = it * 1000L
+                policy.update(1, 0, it / period * step)
+            }
+        }
+        assertEquals(45, heldSeconds(0, 30))
+        assertEquals(989, heldSeconds(4, 30))
+        assertEquals(989, heldSeconds(64, 30))
+        assertEquals(3600, heldSeconds(64, 3))
+        assertEquals(3600, heldSeconds(65536, 30))
     }
 }

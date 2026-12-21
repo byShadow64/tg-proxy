@@ -85,6 +85,8 @@ data class EngineStats(
     val relayConnections: Long = 0,
     /** Kotlin can distinguish payload replies by route. Native counters are aggregate only. */
     val replies: RouteReplies? = null,
+    /** Lifetime native payload, separate from wire bytes which include Quick ACK. */
+    val nativeReplyBytes: Long? = null,
 )
 
 data class RouteReplies(val bytes: Long, val chat: RouteKind?, val media: RouteKind?)

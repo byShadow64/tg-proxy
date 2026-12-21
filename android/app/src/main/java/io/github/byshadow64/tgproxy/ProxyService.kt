@@ -95,7 +95,12 @@ class ProxyService : Service() {
                 sampleRequests.trySend(Unit)
             }
         }
-        networkMonitor.start()
+        scope.launch(Dispatchers.Main.immediate) {
+            networkMonitor.startWithRetry(unavailable = {
+                AppRuntime.append(io.github.byshadow64.tgproxy.ui.LogLevel.WARNING,
+                    getString(R.string.service_network_monitor_unavailable))
+            })
+        }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
@@ -153,8 +158,9 @@ class ProxyService : Service() {
         }
         // Stop may have been delivered after the UI queued Apply, even if a
         // different listener with the same port and secret is already running.
-        val staleRestart = action == ACTION_RESTART &&
-            !AppRuntime.canRestart(intent.getStringExtra(EXTRA_RESTART_SESSION))
+        val restart = if (action == ACTION_RESTART)
+            AppRuntime.restartProfiles(intent.getStringExtra(EXTRA_RESTART_SESSION)) else null
+        val staleRestart = action == ACTION_RESTART && restart == null
         if (!restoring && (action !in setOf(ACTION_START, ACTION_RESTART, ACTION_RECONNECT, ACTION_STOP) ||
             (action != ACTION_STOP && !AppRuntime.canStart()) || staleRestart ||
             (action == ACTION_RECONNECT && reconnectSettings == null))) {
@@ -188,7 +194,7 @@ class ProxyService : Service() {
             } }
             return START_NOT_STICKY
         }
-        launchEngine(run, restoring, afterUpdate, reconnectSettings, notificationReconnect)
+        launchEngine(run, restoring, afterUpdate, reconnectSettings, notificationReconnect, restart = restart)
         return START_STICKY
     }
 
@@ -273,7 +279,8 @@ class ProxyService : Service() {
     }
 
     private fun launchEngine(run: Int, restoring: Boolean, afterUpdate: Boolean, reconnectSettings: AppSettings?,
-                             notificationReconnect: Boolean, attempt: HelperAttempt? = null, checkedEpoch: Int? = null) {
+                             notificationReconnect: Boolean, attempt: HelperAttempt? = null, checkedEpoch: Int? = null,
+                             restart: AppRuntime.Restart? = null, rollbackNotice: Int? = null) {
         restartRequested = true
         AppRuntime.setStatus(ProxyStatus.STARTING)
         if (notificationReconnect) updateNotification(R.string.ui_status_starting)
@@ -288,11 +295,11 @@ class ProxyService : Service() {
                 // Reconnect reuses the exact applied profile. Keep the existing
                 // recovery record throughout, including if this process is killed.
                 val replacingProfile = !restoring && reconnectSettings == null
-                if (replacingProfile && attempt == null) resumeSettings.clear()
+                if (replacingProfile && attempt == null && restart == null) resumeSettings.clear()
                 val settings = when {
                     afterUpdate && !ProxyUpdateResume.consume(applicationContext) -> null
                     restoring -> resumeSettings.load()
-                    else -> attempt?.enabled ?: reconnectSettings ?: savedSettings
+                    else -> attempt?.enabled ?: restart?.requested ?: reconnectSettings ?: savedSettings
                 }
                 if (run != generation.get()) return@withLock
                 if (settings == null) {
@@ -327,12 +334,19 @@ class ProxyService : Service() {
                     if (attempt != null) AppRuntime.saveCheckedHelper(attempt, resumeSettings) {
                         run == generation.get() && checkedEpoch == networkEpoch.get()
                     }
-                    else runCatching { resumeSettings.save(settings) }
+                    else if (restart != null) {
+                        try { resumeSettings.save(settings) }
+                        catch (failure: StoreException) {
+                            runCatching { resumeSettings.save(restart.working) }
+                            throw failure
+                        }
+                    } else runCatching { resumeSettings.save(settings) }
                 }
                 val current = withContext(Dispatchers.Main.immediate) {
                     if (run != generation.get()) false else {
                         replySampler = ReplySampler(elapsedMillis = SystemClock::elapsedRealtime)
                         AppRuntime.running(settings)
+                        if (rollbackNotice != null) AppRuntime.showMessage(rollbackNotice)
                         updateNotification(R.string.service_notification)
                         if (attempt != null && attempt.session == null) {
                             // Already in the foreground. This command never starts a listener.
@@ -366,6 +380,19 @@ class ProxyService : Service() {
                 } }
             } catch (e: Exception) {
                 stopEngine()
+                if (restart != null) {
+                    val notice = AppRuntime.rejectRestart(restart, (e as? EngineException)?.code) {
+                        generation.get() == run
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        // Only the original Apply can recover. A second failure is terminal.
+                        if (run == generation.get() && restartRequested) {
+                            launchEngine(generation.incrementAndGet(), false, false, restart.working, false,
+                                rollbackNotice = notice)
+                        }
+                    }
+                    return@withLock
+                }
                 if (attempt?.session != null) {
                     // A failed bind or settings write gets one recovery attempt, never a loop.
                     withContext(Dispatchers.Main.immediate) {
@@ -376,14 +403,14 @@ class ProxyService : Service() {
                     }
                     return@withLock
                 }
-                runCatching { resumeSettings.clear() }
+                if (!AppRuntime.state.value.settingsUnavailable) runCatching { resumeSettings.clear() }
                 runCatching { ProxyUpdateResume.cancel(applicationContext) }
                 withContext(Dispatchers.Main.immediate) { if (run == generation.get()) {
                     restartRequested = false
                     if (attempt != null && checkedEpoch != networkEpoch.get()) {
                         AppRuntime.stopped()
                         AppRuntime.showMessage(R.string.service_helper_network_changed)
-                    } else AppRuntime.failure((e as? EngineException)?.code)
+                    } else if (!AppRuntime.state.value.settingsUnavailable) AppRuntime.failure((e as? EngineException)?.code)
                     stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(latestStartId)
                 } }
             }

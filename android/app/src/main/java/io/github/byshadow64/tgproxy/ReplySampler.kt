@@ -8,7 +8,7 @@ internal class ReplySampler(
     private val baseline: EngineStats = EngineStats(),
     private val elapsedMillis: () -> Long,
 ) {
-    private var previousBytes = if (baseline.replies != null) 0L else baseline.bytesDown
+    private var previousBytes = if (baseline.replies != null) 0L else baseline.nativeReplyBytes ?: baseline.bytesDown
     private var receivedAt: Long? = null
     private var sentBeforeAdmission = baseline.bytesUp
     private var waitingSince: Long? = null
@@ -16,7 +16,7 @@ internal class ReplySampler(
     fun sample(stats: EngineStats): ConnectionQuality {
         val now = elapsedMillis()
         val replies = stats.replies
-        val received = replies?.bytes ?: stats.bytesDown
+        val received = replies?.bytes ?: stats.nativeReplyBytes ?: stats.bytesDown
         // Native totals survive network changes and closing old sockets is asynchronous.
         // Ignore residual bytes until a fresh client and a fresh upstream have appeared.
         val currentRoute = replies != null || (stats.totalConnections > baseline.totalConnections &&

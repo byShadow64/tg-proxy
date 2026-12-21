@@ -234,7 +234,7 @@ pub(crate) async fn relay(
                     relay_read.apply_keystream(payload);
                     client_write.apply_keystream(payload);
                     write_relay_chunk(&mut client_destination, payload).await?;
-                    stats.add_download(read);
+                    stats.add_download(read, true);
                 }
             }
             Ok(())
