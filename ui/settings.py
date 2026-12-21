@@ -11,7 +11,8 @@ from utils.helper_config import helper_is_enabled
 from proxy.config import RESOURCE_LIMITS, resource_value
 
 UI_ONLY_KEYS = frozenset({
-    "appearance", "design", "app_icon", "autostart", "check_updates", "auto_install_updates", "language"
+    "appearance", "design", "app_icon", "autostart", "check_updates", "auto_install_updates",
+    "language", "log_max_mb",
 })
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from tkinter import Misc, TclError
 
 from ui.glass import glass
@@ -16,6 +17,7 @@ from utils.secure_storage import protect_token
 class HelperForm:
     def __init__(self, ctk, parent, theme, config):
         self.section = create_config_section(ctk, parent, theme, "Helper-server")
+        self.private_supported = sys.platform == "win32"
         self.enabled = ctk.BooleanVar(master=parent, value=helper_is_enabled(config))
         saved_mode = config.get("helper_mode", "tls-pin")
         self.mode = ctk.StringVar(master=parent, value=(
@@ -42,6 +44,9 @@ class HelperForm:
             size=11, wraplength=360, justify="left",
         ).pack(fill="x", pady=(7, 0))
         self.fields = ctk.CTkFrame(self.section, fg_color="transparent")
+        if not self.private_supported:
+            create_label(ctk, self.fields, theme, t("helper.private_unavailable"), size=11,
+                         wraplength=360, justify="left").pack(fill="x", pady=(0, 10))
         self.auto = ctk.BooleanVar(master=parent, value=config.get("helper_auto") is True)
         self.backup = ctk.StringVar(master=parent, value=config.get("helper_backup", ""))
         self.routing = ctk.CTkFrame(self.fields, fg_color="transparent")
@@ -110,6 +115,7 @@ class HelperForm:
             ctk, self.fields, theme, on_installed=self._installed,
             on_busy=self._ssh_busy, host_var=self.host,
             registry_default=config.get("helper_registry") is True or not config.get("helper_host"),
+            allow_private=self.private_supported,
         )
         self.ssh_setup.frame.pack(fill="x", pady=(0, 16), after=self.pairing.frame)
         self.advanced_button = glass(ctk.CTkButton)(
@@ -148,6 +154,8 @@ class HelperForm:
         if setup is not None and not setup._closed:
             for widget in (setup.header_button, setup.install_button, *setup._entries):
                 widget.configure(state="disabled" if busy else "normal")
+            if not busy and not setup.allow_private:
+                setup._sync_registry()
         self._connection_busy(busy)
 
     def _connection_busy(self, busy):
@@ -201,8 +209,10 @@ class HelperForm:
             control.configure(state="disabled" if self.busy_var.get() else "normal")
         self.mode_menu.set(t(f"helper.mode.{selected}"))
         for entry in self.tls_entries:
-            entry.configure(state="normal" if selected == "tls-pin" and not self.busy_var.get() else "disabled")
+            editable = self.private_supported and selected == "tls-pin" and not self.busy_var.get()
+            entry.configure(state="normal" if editable else "disabled")
         key = ("helper.legacy_notice" if selected == "legacy" else
+               "helper.private_unavailable" if not self.private_supported else
                "helper.token_saved_hint" if self._has_saved_token else "helper.token_new_hint")
         self.token_hint.configure(text=t(key))
 
@@ -217,7 +227,7 @@ class HelperForm:
 
 
 def validate_helper_values(current, *, enabled, mode, host, port, fingerprint, token, registry=False,
-                           automatic=False, backup=""):
+                           automatic=False, backup="", private_supported=True):
     if not enabled:
         return {"helper_enabled": False}
     mode = mode if mode in ("tls-pin", "legacy") else "tls-pin"
@@ -242,6 +252,8 @@ def validate_helper_values(current, *, enabled, mode, host, port, fingerprint, t
     if managed or current.get("helper_registry") is True:
         values["helper_registry"] = managed
     if mode == "tls-pin":
+        if not managed and not private_supported:
+            return t("helper.private_unavailable")
         fingerprint = fingerprint.strip().lower().replace(":", "").replace(" ", "")
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
             return t("helper.bad_fingerprint")

@@ -95,6 +95,7 @@ class TrayConfigFormWidgets:
     helper_mode_var: Optional[Any] = None
     helper_fields: Optional[Any] = None
     helper_busy_var: Optional[Any] = None
+    helper_private_supported: bool = True
     select_page: Optional[Any] = None
     telegram_client_path_var: Optional[Any] = None
 
@@ -213,6 +214,7 @@ def install_tray_config_form(
         helper_auto_var=helper.auto, helper_backup_var=helper.backup,
         helper_mode_var=helper.mode, helper_fields=helper.fields,
         helper_busy_var=helper.busy_var,
+        helper_private_supported=helper.private_supported,
         select_page=navigate,
         telegram_client_path_var=telegram_client_path_var,
     )
@@ -661,17 +663,19 @@ def _create_updates(ctk, frame, theme, cfg, default_config, on_update_click):
     upd_cb = create_checkbox(ctk, upd_inner, theme, t("label.check_updates"), check_updates_var)
     upd_cb.pack(anchor="w", pady=(0, 8))
     attach_ctk_tooltip(upd_cb, t("tip.check_updates"))
-    auto_install_updates_var = ctk.BooleanVar(
-        master=frame, value=bool(cfg.get("auto_install_updates", True))
-    )
-    automatic_cb = create_checkbox(
-        ctk, upd_inner, theme, t("label.auto_install_updates"), auto_install_updates_var,
-    )
-    automatic_cb.pack(anchor="w", pady=(0, 6))
-    create_label(
-        ctk, upd_inner, theme, t("tip.auto_install_updates"), size=11,
-        justify="left", wraplength=_INNER_W,
-    ).pack(anchor="w", pady=(0, 10))
+    auto_install_updates_var = None
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        auto_install_updates_var = ctk.BooleanVar(
+            master=frame, value=bool(cfg.get("auto_install_updates", True))
+        )
+        automatic_cb = create_checkbox(
+            ctk, upd_inner, theme, t("label.auto_install_updates"), auto_install_updates_var,
+        )
+        automatic_cb.pack(anchor="w", pady=(0, 6))
+        create_label(
+            ctk, upd_inner, theme, t("tip.auto_install_updates"), size=11,
+            justify="left", wraplength=_INNER_W,
+        ).pack(anchor="w", pady=(0, 10))
 
     status_label = create_label(ctk, upd_inner, theme, "", size=11,
                                 justify="left", wraplength=_INNER_W)
@@ -824,6 +828,7 @@ def validate_config_form(
             registry=bool(widgets.helper_registry_var.get()) if widgets.helper_registry_var is not None else False,
             automatic=bool(widgets.helper_auto_var.get()) if widgets.helper_auto_var is not None else False,
             backup=widgets.helper_backup_var.get() if widgets.helper_backup_var is not None else "",
+            private_supported=widgets.helper_private_supported,
         )
         if isinstance(helper_values, str):
             return helper_values

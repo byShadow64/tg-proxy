@@ -8,12 +8,31 @@ import unittest
 from unittest.mock import patch
 
 from proxy import docker_entrypoint, tg_ws_proxy
+from proxy.config import ProxyConfig
 from utils.cli_secrets import read_secret_file, redact_secret_arguments
 
 SECRET = "a" * 32
 
 
 class CliSecretTest(unittest.TestCase):
+    def test_docker_distinguishes_unset_empty_and_explicit_routes_across_restarts(self):
+        ip = "149.154.167.220"
+        for value, extra, expected in (
+                (None, [], {2: ip, 4: ip}), ("", [], {}), ("  ", [], {}),
+                (f"2:{ip}", [], {2: ip}), ("", ["--dc-ip", f"4:{ip}"], {4: ip})):
+            env = {"TG_WS_PROXY_SECRET": SECRET}
+            if value is not None:
+                env["TG_WS_PROXY_DC_IPS"] = value
+            for attempt in range(2):
+                settings = ProxyConfig()
+                with self.subTest(value=value, extra=extra, attempt=attempt), \
+                        patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["entry", *extra]), \
+                        patch.object(tg_ws_proxy, "proxy_config", settings), patch("logging.getLogger"), \
+                        patch("asyncio.run", side_effect=lambda coro: coro.close()):
+                    docker_entrypoint.main()
+                    self.assertEqual(settings.dc_redirects, expected)
+                    self.assertEqual(settings.secret, SECRET)
+
     def test_private_file_is_bounded_and_linked_files_are_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "secret"

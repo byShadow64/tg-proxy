@@ -397,7 +397,8 @@ if _NATIVE_MODE:
             self.check_release(view, "99.0.0", include_asset=False)
             self.assertEqual(view.action.cget("text"), "Release page")
             view.action.invoke()
-            callback.assert_called_once_with()
+            callback.assert_not_called()
+            self.browser.assert_called_once_with(update_check.RELEASES_PAGE_URL, parent=view.task.owner)
 
         def test_network_failure_removes_old_update_action_and_retry_succeeds(self):
             callback = mock.Mock()

@@ -16,12 +16,44 @@ class Window:
         self.focus_force = mock.Mock()
         self.minsize = mock.Mock()
         self.protocol = mock.Mock()
+        self.bind = mock.Mock()
 
     def winfo_exists(self):
         return not self.closed
 
     def destroy(self):
         self.closed = True
+
+
+class LinuxSettingsEditorTest(unittest.TestCase):
+    def test_repeated_open_raises_existing_editor_and_save_merges_only_edits(self):
+        with mock.patch.dict(sys.modules, {"pystray": mock.Mock()}):
+            import linux
+        cfg = dict(linux.DEFAULT_CONFIG, port=1443, appearance="auto")
+        window = Window()
+        self.enterContext(mock.patch.multiple(
+            linux, _settings_window=None, _settings_opening=False, _config=cfg, _tray_icon=None,
+            ensure_ctk_thread=mock.Mock(return_value=True), ctk_theme_for_platform=mock.Mock(),
+            ctk_run_dialog=lambda build: build(threading.Event()), main_content_frame=mock.Mock(),
+            create_ctk_toplevel=mock.Mock(return_value=window),
+            tray_settings_scroll_and_footer=mock.Mock(return_value=(object(), object())),
+            install_tray_config_form=mock.Mock(return_value=SimpleNamespace(helper_busy_var=None)),
+            install_tray_config_buttons=mock.Mock(), save_config=mock.Mock()))
+        linux._edit_config_dialog()
+        linux._edit_config_dialog()
+        linux.install_tray_config_form.assert_called_once()
+        window.lift.assert_called_once()
+        cfg["port"] = 3001
+        save = linux.install_tray_config_buttons.call_args.kwargs["on_save"]
+        with mock.patch("ui.settings_dialog.validate_config_form",
+                        return_value={"port": 1443, "appearance": "dark"}), \
+                mock.patch("ui.settings_dialog.apply_logging_verbosity"), \
+                mock.patch("ui.settings_dialog.set_language"):
+            save()
+        self.assertIsNone(linux._settings_window)
+        self.assertTrue(window.closed)
+        persisted = linux.save_config.call_args.args[0]
+        self.assertEqual((persisted["port"], persisted["appearance"]), (3001, "dark"))
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows settings integration")
@@ -114,6 +146,15 @@ class SingleSettingsEditorTest(unittest.TestCase):
         self.assertEqual(self.form.call_args.args[3]["port"], 19342)
         self.assertEqual(self.form.call_args.kwargs["initial_page"], "routes")
         self.assertFalse(self.events[1].is_set())
+
+    def test_external_window_close_releases_the_installation_wait(self):
+        self.app._edit_config_dialog()
+        closed = self.windows[0].bind.call_args.args[1]
+        closed(SimpleNamespace(widget=object()))
+        self.assertIsNotNone(self.app._settings_window)
+        closed(SimpleNamespace(widget=self.windows[0]))
+        self.assertIsNone(self.app._settings_window)
+        self.assertTrue(self.events[0].is_set())
 
     def test_failed_construction_cleans_partial_window_and_allows_retry(self):
         self.form.side_effect = RuntimeError("Synthetic failure")

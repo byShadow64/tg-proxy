@@ -1,4 +1,5 @@
 """Check the Windows bundle contract without building or launching an EXE."""
+import importlib.util
 import runpy
 import sys
 import tempfile
@@ -6,6 +7,51 @@ import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
+
+
+class IsolatedExecutableTest(unittest.TestCase):
+    def setUp(self):
+        project = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "verify_windows_exe", project / "packaging" / "verify_windows_exe.py")
+        self.check = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", list(sys.path)):
+            spec.loader.exec_module(self.check)
+        self.enterContext(patch.object(self.check, "require_inactive_application"))
+        self.launch = self.enterContext(patch.object(self.check.subprocess, "Popen"))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = folder / "TgWsProxy.exe"
+        self.source.write_bytes(b"synthetic executable")
+
+    def test_existing_portable_profile_is_outside_the_entire_test_run(self):
+        portable = self.source.parent / "TgWsProxy_data"
+        portable.mkdir()
+        for name in ("config.json", "proxy.log"):
+            (portable / name).write_bytes(b"unchanged")
+
+        def capture(command, *, cwd, env):
+            target = Path(command[0])
+            self.assertEqual(target.parent, cwd)
+            self.assertNotEqual(cwd, self.source.parent)
+            self.assertEqual(target.read_bytes(), self.source.read_bytes())
+            self.assertFalse((cwd / portable.name).exists())
+            self.assertEqual(Path(env["APPDATA"]).parent, cwd)
+            self.assertTrue((Path(env["APPDATA"]) / "TgWsProxy" / "config.json").exists())
+            raise RuntimeError("Captured launch")
+
+        self.launch.side_effect = capture
+        with self.assertRaisesRegex(RuntimeError, "Captured launch"):
+            self.check.verify(self.source)
+        self.launch.assert_called_once()
+        for name in ("config.json", "proxy.log"):
+            self.assertEqual((portable / name).read_bytes(), b"unchanged")
+
+    def test_changed_copy_is_never_launched(self):
+        with patch.object(self.check.shutil, "copyfile",
+                          side_effect=lambda src, dest: dest.write_bytes(b"changed")):
+            with self.assertRaisesRegex(RuntimeError, "differs from the original"):
+                self.check.verify(self.source)
+        self.launch.assert_not_called()
 
 
 class WindowsPackagingTest(unittest.TestCase):

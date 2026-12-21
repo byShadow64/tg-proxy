@@ -47,6 +47,10 @@ All settings are configured using environment variables when running the contain
 | `TG_WS_PROXY_DC_IPS`    | DC number:IP pairs separated by space | `2:149.154.167.220 4:149.154.167.220` |
 | `TG_WS_PROXY_CF_WORKER` | Cloudflare Worker domain         | `None`                           |
 
+Omit `TG_WS_PROXY_DC_IPS` to use both default routes shown above. Set
+`-e TG_WS_PROXY_DC_IPS=` to disable DC redirects. A nonempty value
+replaces the full list.
+
 Existing deployments with `TG_WS_PROXY_SECRET` can continue to start. Move
 that value into a mounted secret file to keep it out of the container environment.
 Configure only one of these variables.

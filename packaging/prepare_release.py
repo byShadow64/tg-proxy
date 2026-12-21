@@ -25,6 +25,7 @@ HELPER_FILES = (
     "helper_requirements.txt", "helper_registry_requirements.txt", "helper_certbot_requirements.txt",
     "tg-helper-registry-agent.service", "tg-helper-registry-agent.timer", "tg-helper-enroll.service",
     "tg-helper-certbot-renew.service", "tg-helper-certbot-renew.timer", "helper_registry_renew.sh",
+    "docs/SSH_SETUP.md", "docs/DEVICE_REGISTRY.md", "docs/HELPER_PAIRING.md",
 )
 
 

@@ -235,7 +235,9 @@ if _NATIVE_MODE:
                 self.until(lambda: not form.pairing.busy)
                 self.assertFalse(form.busy_var.get())
                 for control in controls:
-                    self.assertEqual(control.cget("state"), "normal")
+                    private = control in (*form.tls_entries, form.ssh_setup.install_button)
+                    disabled = private and sys.platform != "win32"
+                    self.assertEqual(control.cget("state"), "disabled" if disabled else "normal")
                 self.assertEqual(form.token.get(), "")
 
 

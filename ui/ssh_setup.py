@@ -49,8 +49,10 @@ def _install_server(host, port, username, password, host_key, progress, *, regis
 
 
 class SSHSetup:
-    def __init__(self, ctk, parent, theme, *, on_installed, on_busy=None, host_var=None, registry_default=False):
+    def __init__(self, ctk, parent, theme, *, on_installed, on_busy=None, host_var=None,
+                 registry_default=False, allow_private=True):
         self.theme, self.on_installed, self.on_busy = theme, on_installed, on_busy
+        self.allow_private = allow_private
         self.owner = parent.winfo_toplevel()
         self._busy = self._closed = self._expanded = False
         self._phase = None
@@ -157,6 +159,8 @@ class SSHSetup:
         self.private_upgrade_var.set(False)
 
     def _sync_registry(self, *_):
+        if not self.allow_private:
+            self.install_button.configure(state="normal" if self.registry_var.get() and not self.busy else "disabled")
         if self.registry_var.get():
             self.private_upgrade_frame.pack(fill="x", before=self.install_button)
         else:
@@ -212,6 +216,8 @@ class SSHSetup:
             self.progress.stop()
             self.progress.pack_forget()
         self._notify_busy(value)
+        if not value and not self.allow_private:
+            self._sync_registry()
 
     def _clear_password(self):
         try:
@@ -262,6 +268,9 @@ class SSHSetup:
 
     def install(self):
         if self._closed or self.busy:
+            return
+        if not self.allow_private and not self.registry_var.get():
+            self._status("helper.private_unavailable", self.theme.danger)
             return
         host, user = self.host_var.get().strip(), self.user_var.get().strip()
         if not host:

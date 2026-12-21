@@ -9,7 +9,7 @@ from tkinter import Misc, messagebox
 from ui.settings_form import _appearance_from_cfg, validate_config_form
 from ui.i18n import set_language, t
 from ui.settings import prepare_settings
-from utils.logging_setup import apply_logging_verbosity
+from utils.logging_setup import apply_log_size, apply_logging_verbosity
 
 log = logging.getLogger("tg-ws-tray")
 
@@ -18,12 +18,13 @@ class SettingsDialog:
     def __init__(
         self, *, ctk, root, widgets, config, defaults, persist,
         refresh_menu, finish, restart, include_autostart=False,
-        apply_autostart=None, read_autostart=None,
+        apply_autostart=None, read_autostart=None, initial_values=None,
     ):
         self.ctk = ctk
         self.root = root
         self.widgets = widgets
         self.config = config
+        self.initial_values = deepcopy(initial_values)
         self.defaults = defaults
         self.persist = persist
         self.refresh_menu = refresh_menu
@@ -66,12 +67,16 @@ class SettingsDialog:
         if isinstance(values, str):
             messagebox.showerror(t("app.error_title"), values, parent=self.root)
             return
-        change = prepare_settings(self.config, values, self.defaults)
         autostart_changed = (
             self.include_autostart
             and self.read_autostart is not None
             and bool(values["autostart"]) != self.read_autostart()
         )
+        if self.initial_values is not None:
+            # A second source may have saved unrelated settings since this form opened.
+            values = {k: v for k, v in values.items()
+                      if self.initial_values.get(k) != v or (autostart_changed and k == "autostart")}
+        change = prepare_settings(self.config, values, self.defaults)
         if not change.changed_keys and not autostart_changed:
             apply_logging_verbosity(bool(self.config.get("verbose", False)))
             self._finish()
@@ -83,6 +88,8 @@ class SettingsDialog:
             messagebox.showerror(t("app.error_title"), str(exc), parent=self.root)
             return
         self.config.update(deepcopy(change.config))
+        if "log_max_mb" in change.changed_keys:
+            apply_log_size(change.config["log_max_mb"])
         apply_logging_verbosity(bool(change.config.get("verbose", False)))
         set_language(change.config["language"])
         changed_keys = change.changed_keys | ({"autostart"} if autostart_changed else set())

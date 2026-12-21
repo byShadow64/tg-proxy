@@ -54,7 +54,7 @@ from utils.tray_common import (
     acquire_lock, bootstrap, check_ipv6_warning, check_update_async, connection_config, ctk_run_dialog,
     diagnostics_snapshot,
     ensure_ctk_thread, ensure_dirs, load_config, load_icon, log,
-    proxy_running, proxy_listener_ready, quit_ctk, recover_proxy_after_update_stop,
+    proxy_running, proxy_listener_ready, quit_ctk, recover_proxy_after_update_stop, restart_pending,
     release_lock, restart_proxy, save_config, start_proxy, stop_proxy,
     stop_proxy_for_update, tg_proxy_url,
 )
@@ -85,6 +85,8 @@ _exiting = False
 _win_mutex_handle = None
 _update_flow_lock = threading.Lock()
 _update_install_lock = threading.Lock()
+_settings_condition = threading.Condition()
+_installing_update = False
 _dashboard_window = None
 _dashboard_view = None
 _dashboard_opening = False
@@ -280,6 +282,7 @@ def update_ctk_form(
             root.protocol("WM_DELETE_WINDOW", _close)
 
         def _on_update() -> None:
+            root.attributes("-topmost", False)
             for b in btns:
                 b.configure(state="disabled")
             root.protocol("WM_DELETE_WINDOW", lambda: None)
@@ -310,7 +313,12 @@ def update_ctk_form(
     ctk_run_dialog(_build)
 
 
+def _restart_blocked():
+    return _exiting or _installing_update
+
+
 def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
+    global _installing_update
     if not _update_install_lock.acquire(blocking=False):
         if set_status:
             set_status(t("dashboard.update_progress_busy"))
@@ -325,11 +333,33 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
         if set_status:
             set_status(msg)
 
-    def _before_restart() -> None:
-        nonlocal restarting, pending_stop
+    def _check_cancelled():
         if _exiting or (automatic and (not _config.get("check_updates", True)
                                      or not _config.get("auto_install_updates", True))):
             raise RuntimeError("Update was cancelled before installation")
+
+    def _before_install(run_id):
+        global _installing_update
+        from utils import update_progress
+
+        waiting = False
+        while True:
+            with _settings_condition:
+                _check_cancelled()
+                if not _settings_opening and _settings_window is None:
+                    _installing_update = True
+                    return
+                if waiting:
+                    _settings_condition.wait(timeout=.25)
+                    continue
+            # The Tk thread needs this condition to close the editor.
+            waiting = True
+            update_progress.set_phase(run_id, "waiting_settings")
+            _step(t("dashboard.update_progress_waiting_settings"))
+
+    def _before_restart() -> None:
+        nonlocal restarting, pending_stop
+        _check_cancelled()
         _step(t("update.restarting"))
         stopped, pending_stop = stop_proxy_for_update()
         if not stopped:
@@ -346,7 +376,7 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
 
     try:
         _step(t("update.downloading"))
-        apply_update(asset, _before_restart)
+        apply_update(asset, _before_restart, before_install=_before_install)
     except Exception as exc:
         log.exception("Update failed")
         if pending_stop is not None and not _exiting:
@@ -370,6 +400,8 @@ def _perform_update(asset: dict, set_status=None, *, automatic=False) -> None:
     else:
         os._exit(0)
     finally:
+        with _settings_condition:
+            _installing_update = False
         if not recovery_started:
             _update_install_lock.release()
 
@@ -517,7 +549,7 @@ def _on_copy_link(icon=None, item=None) -> None:
 
 def _on_restart(icon=None, item=None) -> None:
     threading.Thread(
-        target=lambda: restart_proxy(_config, _show_error), daemon=True
+        target=lambda: restart_proxy(_config, _show_error, is_exiting=_restart_blocked), daemon=True
     ).start()
 
 
@@ -572,7 +604,8 @@ def _on_show_dashboard(icon=None, item=None, *, show_logs=False) -> None:
                     on_update=_trigger_update_flow,
                     on_routes=lambda: _on_edit_config(initial_page="routes"),
                     get_diagnostics_snapshot=lambda: diagnostics_snapshot(_config),
-                     get_connection_config=lambda: connection_config(_config),
+                    get_connection_config=lambda: connection_config(_config),
+                    restart_pending=restart_pending,
                     config_path=str(CONFIG_FILE),
                     persist_appearance=save_config,
                     on_icon_change=_refresh_icons,
@@ -612,7 +645,9 @@ def _on_open_logs(icon=None, item=None) -> None:
 
 def _release_tray_windows() -> None:
     global _dashboard_view, _dashboard_window, _settings_window, _settings_widgets
-    _dashboard_view = _dashboard_window = _settings_window = _settings_widgets = None
+    with _settings_condition:
+        _dashboard_view = _dashboard_window = _settings_window = _settings_widgets = None
+        _settings_condition.notify_all()
 
 
 def _on_exit(icon=None, item=None) -> None:
@@ -649,7 +684,11 @@ def _edit_config_dialog(*, initial_page="connection") -> None:
                 navigate("routes")
             done.set()
             return
-        _settings_opening = True
+        with _settings_condition:
+            if _installing_update:
+                done.set()
+                return
+            _settings_opening = True
         _settings_requested_page = initial_page
         root = None
         try:
@@ -679,25 +718,33 @@ def _edit_config_dialog(*, initial_page="connection") -> None:
                 initial_page=initial_page,
             )
 
-            def _finish() -> None:
+            def _editor_closed(event=None) -> None:
                 global _settings_window, _settings_widgets
+                if event is not None and event.widget is not root:
+                    return
+                with _settings_condition:
+                    if _settings_window is root:
+                        _settings_window = _settings_widgets = None
+                        _settings_condition.notify_all()
+                done.set()
+
+            def _finish() -> None:
                 try:
                     root.destroy()
                 finally:
-                    if _settings_window is root:
-                        _settings_window = _settings_widgets = None
-                    done.set()
+                    _editor_closed()
 
             dialog = SettingsDialog(
                 ctk=ctk, root=root, widgets=widgets, config=_config,
                 defaults=DEFAULT_CONFIG, persist=save_config,
                 refresh_menu=_refresh_tray_menu, finish=_finish,
-                restart=lambda config: restart_proxy(config, _show_error),
+                restart=lambda config: restart_proxy(config, _show_error, is_exiting=_restart_blocked),
                 include_autostart=_supports_autostart(),
                 apply_autostart=set_autostart_enabled if _supports_autostart() else None,
                 read_autostart=is_autostart_enabled if _supports_autostart() else None,
             )
             root.protocol("WM_DELETE_WINDOW", dialog.cancel)
+            root.bind("<Destroy>", _editor_closed, add="+")
             buttons = install_tray_config_buttons(
                 ctk, footer, theme, on_save=dialog.save, on_cancel=dialog.cancel, busy_var=widgets.helper_busy_var,
             )
@@ -718,7 +765,9 @@ def _edit_config_dialog(*, initial_page="connection") -> None:
             done.set()
             _show_error(t("dialog.settings_failed"))
         finally:
-            _settings_opening = False
+            with _settings_condition:
+                _settings_opening = False
+                _settings_condition.notify_all()
             _settings_requested_page = None
 
     ctk_run_dialog(_build)
@@ -753,7 +802,8 @@ def _show_first_run() -> None:
             if open_tg:
                 _on_open_in_telegram()
 
-        populate_first_run_window(ctk, root, theme, host=host, port=port, secret=secret, on_done=on_done)
+        populate_first_run_window(ctk, root, theme, host=host, port=port, secret=secret, on_done=on_done,
+                                  listener_ready=proxy_listener_ready, running=proxy_running)
         place_toplevel(root, w, h)
         present_ctk_dialog(root)
 

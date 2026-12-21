@@ -60,6 +60,7 @@ class SidebarUpdates:
         self.width = width
         self.task = BackgroundTask(parent.winfo_toplevel())
         self._checking = False
+        self._installable = False
         self._language = get_language()
         self._snapshot = update_check.get_status()
         self._seen_state = self._snapshot
@@ -194,8 +195,9 @@ class SidebarUpdates:
         # Match the Windows update flow: a source checkout or a release without
         # a verified compatible EXE can only show the release page.
         name = asset_name()
-        installable = (self.on_update is not None and getattr(sys, "frozen", False)
-                       and name is not None and update_check.find_asset(name, status=self._snapshot) is not None)
+        self._installable = installable = (self.on_update is not None and getattr(sys, "frozen", False)
+                                          and name is not None
+                                          and update_check.find_asset(name, status=self._snapshot) is not None)
         if installable:
             key = "dashboard.update_progress_retry" if retry else "dashboard.open_update"
         else:
@@ -208,7 +210,7 @@ class SidebarUpdates:
     def _render_progress(self):
         progress = self._progress
         phase = progress["phase"]
-        if phase not in {"preparing", "downloading", "verifying", "starting_installer", "restarting"}:
+        if phase not in {"preparing", "downloading", "verifying", "waiting_settings", "starting_installer", "restarting"}:
             phase = "preparing"
         self.status.configure(text=t(f"dashboard.update_progress_{phase}"), text_color=self.theme.accent)
         self.progress_frame.pack(fill="x", pady=(3, 0))
@@ -268,7 +270,8 @@ class SidebarUpdates:
             self._render()
             return
         update_progress.clear_finished()
-        if self.on_update is not None:
+        if self.on_update is not None and self._installable:
             self.on_update()
         else:
-            open_release_page(update_check.RELEASES_PAGE_URL, parent=self.task.owner)
+            open_release_page(self._snapshot.get("html_url") or update_check.RELEASES_PAGE_URL,
+                              parent=self.task.owner)

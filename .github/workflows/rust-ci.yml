@@ -4,10 +4,14 @@ on:
   push:
     paths:
       - "rust/**"
+      - "proxy/__init__.py"
+      - "proxy/update_channel.py"
       - ".github/workflows/rust-ci.yml"
   pull_request:
     paths:
       - "rust/**"
+      - "proxy/__init__.py"
+      - "proxy/update_channel.py"
       - ".github/workflows/rust-ci.yml"
   workflow_dispatch:
 

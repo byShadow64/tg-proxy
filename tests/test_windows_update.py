@@ -314,6 +314,17 @@ class ApplyUpdateTest(unittest.TestCase):
         windows_update.apply_update(self.asset, self.prepare)
         self.assertEqual((self.stage / 'payload.exe').read_bytes(), b'fallback')
 
+    def test_wait_for_settings_after_download_and_before_launching_the_helper(self):
+        def gate(run_id):
+            self.download.assert_called_once()
+            self.launch.assert_not_called()
+            raise RuntimeError("cancelled")
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            windows_update.apply_update(self.asset, self.prepare, before_install=gate)
+        self.prepare.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertEqual(list(self.exe.parent.iterdir()), [self.exe])
+
     def test_source_checkout_is_never_replaced(self):
         with mock.patch.object(sys, 'frozen', False):
             with self.assertRaisesRegex(ValueError, 'packaged'):
@@ -337,6 +348,51 @@ class UpdateFlowTest(unittest.TestCase):
         import windows
 
         self.windows = windows
+
+    def test_download_waits_for_settings_and_blocks_new_editors_until_handoff(self):
+        app = self.windows
+        waiting, claimed, release = threading.Event(), threading.Event(), threading.Event()
+        progress = windows_update.update_progress
+        def prepare(asset, stop_for_update, *, before_install):
+            before_install(progress.begin("99.0.0"))
+            claimed.set()
+            release.wait(3)
+            stop_for_update()
+        with ExitStack() as stack:
+            for name, value in (("_settings_window", object()), ("_settings_opening", False),
+                                ("_config", {}), ("_exiting", False), ("_installing_update", False)):
+                stack.enter_context(mock.patch.object(app, name, value))
+            stack.enter_context(mock.patch.object(progress, "_state", dict(progress.get_progress())))
+            stack.enter_context(mock.patch.object(app, "apply_update", side_effect=prepare))
+            stack.enter_context(mock.patch.object(app, "ensure_ctk_thread", return_value=True))
+            stack.enter_context(mock.patch.object(app, "ctk_run_dialog", side_effect=lambda f: f(threading.Event())))
+            stack.enter_context(mock.patch.object(app, "release_lock"))
+            stack.enter_context(mock.patch.object(app, "_release_win_mutex"))
+            create = stack.enter_context(mock.patch.object(app, "create_ctk_toplevel"))
+            stop = stack.enter_context(mock.patch.object(app, "stop_proxy_for_update", return_value=(True, None)))
+            exit_process = stack.enter_context(mock.patch.object(app.os, "_exit"))
+            def status(_):
+                if progress.get_progress()["phase"] == "waiting_settings":
+                    waiting.set()
+            worker = threading.Thread(target=app._perform_update, args=({}, status), kwargs={"automatic": True})
+            worker.start()
+            try:
+                self.assertTrue(waiting.wait(2))
+                stop.assert_not_called()
+                self.assertFalse(claimed.is_set())
+                with app._settings_condition:
+                    app._settings_window = None
+                    app._settings_condition.notify_all()
+                self.assertTrue(claimed.wait(2))
+                app._edit_config_dialog()
+                create.assert_not_called()
+            finally:
+                release.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            stop.assert_called_once_with()
+            exit_process.assert_called_once_with(0)
+            self.assertFalse(app._installing_update)
 
     def test_fallback_dialog_actually_installs_the_selected_asset(self):
         app = self.windows
@@ -401,7 +457,7 @@ class UpdateFlowTest(unittest.TestCase):
     def test_failed_launch_recovers_proxy_and_lock_instead_of_exiting(self):
         app = self.windows
 
-        def fail(asset, before_restart):
+        def fail(asset, before_restart, *, before_install):
             before_restart()
             raise OSError('launch failed')
 
@@ -438,7 +494,7 @@ class UpdateFlowTest(unittest.TestCase):
     def test_shutdown_timeout_keeps_ownership_and_aborts_the_update(self):
         app = self.windows
 
-        def prepare(asset, stop_for_update):
+        def prepare(asset, stop_for_update, *, before_install):
             stop_for_update()
 
         with mock.patch.object(app, 'apply_update', side_effect=prepare), \
@@ -459,7 +515,7 @@ class UpdateFlowTest(unittest.TestCase):
         install_lock = threading.Lock()
         started, release = threading.Event(), threading.Event()
 
-        def prepare(asset, stop_for_update):
+        def prepare(asset, stop_for_update, *, before_install):
             stop_for_update()
 
         def recover(*args):
@@ -566,8 +622,9 @@ class UpdateFlowTest(unittest.TestCase):
     def test_opt_out_during_unattended_download_cancels_the_installer_handoff(self):
         app = self.windows
 
-        def prepare(asset, stop_for_update):
+        def prepare(asset, stop_for_update, *, before_install):
             app._config['auto_install_updates'] = False
+            before_install(0)
             stop_for_update()
 
         with mock.patch.object(app, '_config', {}), \

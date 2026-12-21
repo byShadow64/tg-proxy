@@ -76,7 +76,8 @@ def _cancel_and_clean(stage, token, process):
     installer.release_install_lock({"_stage": stage, "token": token})
 
 
-def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
+def apply_update(asset: dict, before_restart: Callable[[], None], *,
+                 before_install: Optional[Callable[[int], None]] = None) -> None:
     """Prepare a helper before asking the application to release locks and exit.
 
     The executable is still unchanged when this returns. A separate process
@@ -119,6 +120,10 @@ def apply_update(asset: dict, before_restart: Callable[[], None]) -> None:
         update_progress.set_phase(run_id, "verifying")
         digest = installer.verify_payload(downloaded, actual_asset.get("digest"), actual_asset.get("size"))
         verifying = False
+        # A settings editor can hold a deployment result that still needs saving.
+        # Wait before starting the helper's bounded ready/exit handshake.
+        if before_install is not None:
+            before_install(run_id)
         raw_manifest = actual_asset.get("_signed_manifest")
         if (actual_asset.get("name") == "TgWsProxy_windows.exe"
                 and installer.native_installer() is not None

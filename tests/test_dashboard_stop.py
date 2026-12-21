@@ -252,6 +252,21 @@ if _NATIVE_MODE:
                 self.assertEqual(view.telegram_button.cget("state"), "normal")
                 self.assertEqual(view.stop_button.cget("state"), "disabled")
 
+        def test_waiting_restart_can_be_cancelled(self):
+            stop = mock.Mock()
+            view, restart, telegram, _ = self.view({"alive": True}, on_stop=stop)
+            view.restart_pending = lambda: True
+            view.refresh()
+            self.assertEqual(view.connection_title.cget("text"), t("dashboard.restart_pending"))
+            self.assertEqual(view.stop_button.cget("text"), t("button.cancel"))
+            view.telegram_button.invoke()
+            view.restart_button.invoke()
+            view.stop_button.invoke()
+            self.until(lambda: not view.stop_task.running)
+            stop.assert_called_once_with()
+            restart.assert_not_called()
+            telegram.assert_not_called()
+
         def test_stopped_or_missing_stop_callback_keeps_stop_disabled(self):
             callback = mock.Mock()
             view, _, _, _ = self.view({"alive": False}, on_stop=callback)

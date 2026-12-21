@@ -94,6 +94,7 @@ if _NATIVE_MODE:
             self.dpapi = self.stack.enter_context(mock.patch.object(
                 secure_storage, "_dpapi", return_value=b"synthetic-protected-inline-token",
             ))
+            self.stack.enter_context(mock.patch("ui.helper_form.sys", platform="win32"))
 
         def tearDown(self):
             for window in self.windows:
