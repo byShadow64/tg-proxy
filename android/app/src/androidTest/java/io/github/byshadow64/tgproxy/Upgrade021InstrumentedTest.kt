@@ -31,6 +31,38 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stableToDev053Phase") -> Baseline(
+            "stableToDev053", 69L, "1.1.13", "0.1.53-dev",
+            "81d1adb71c227ca1a03988d071c53e259e6b9b7ec66ae3b8e1389f677a503088",
+        )
+        args.containsKey("upgrade053Phase") -> Baseline(
+            "upgrade053", 68L, "0.1.52-dev", "0.1.53-dev",
+            "7ebe5211e9a0c0f6a451c3021b8c9dd431dcad5011e6b88d2fd88eb30f57718a", nextCode = 70,
+        )
+        args.containsKey("stableToDev052Phase") -> Baseline(
+            "stableToDev052", 67L, "1.1.12", "0.1.52-dev",
+            "76c4474deaac2bc2c81acc6317b9ca4960188b32013e5ca67a2870839613c9db",
+        )
+        args.containsKey("upgrade052Phase") -> Baseline(
+            "upgrade052", 66L, "0.1.51-dev", "0.1.52-dev",
+            "190f9430ce9c1f692a5540547f412aa27e77447af16198e3003fcb5a595ddd5f", nextCode = 68,
+        )
+        args.containsKey("stableToDev051Phase") -> Baseline(
+            "stableToDev051", 65L, "1.1.11", "0.1.51-dev",
+            "bf1e4f66547ed6e5f7ad12c97aa8bc09b612db4643d10b459c0445e328fdac9d",
+        )
+        args.containsKey("upgrade051Phase") -> Baseline(
+            "upgrade051", 64L, "0.1.50-dev", "0.1.51-dev",
+            "c399bc41a1371f1e3b56f9fb557b4f719a2d5ec9bca5d1f4f3167cca5d0153ba", nextCode = 66,
+        )
+        args.containsKey("stableToDev050Phase") -> Baseline(
+            "stableToDev050", 63L, "1.1.10", "0.1.50-dev",
+            "1825c57bd2eb31aff6c5f825d180169ffee215481ddee32d1a95c7dd68b90537",
+        )
+        args.containsKey("upgrade050Phase") -> Baseline(
+            "upgrade050", 62L, "0.1.49-dev", "0.1.50-dev",
+            "a5432eccd85d8306556f13d7aa6c242fc0406f901ee1a4f19b87da61edfa41d0", nextCode = 64,
+        )
         args.containsKey("stable1113Phase") -> Baseline(
             "stable1113", 67L, "1.1.12", "1.1.13",
             "76c4474deaac2bc2c81acc6317b9ca4960188b32013e5ca67a2870839613c9db", nextCode = 69,
@@ -261,6 +293,9 @@ class Upgrade021InstrumentedTest {
         "upgrade042", "upgrade043", "upgrade044", "upgrade045", "upgrade046", "stableToDev046",
         "upgrade047", "stableToDev047",
         "upgrade048", "stableToDev048",
+        "upgrade049", "stableToDev049", "upgrade050", "stableToDev050",
+        "upgrade051", "stableToDev051", "upgrade052", "stableToDev052",
+        "upgrade053", "stableToDev053",
     ) || recentStable
     private val phase get() = args.getString("${testId}Phase")
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -387,7 +422,11 @@ class Upgrade021InstrumentedTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             if (upgrade041 || checkSavedHelper) awaitStoppedProfile() else Thread.sleep(500)
-            if (testId in setOf("stableToDev046", "stableToDev047", "stableToDev048")) {
+            if (testId in setOf(
+                    "stableToDev046", "stableToDev047", "stableToDev048", "stableToDev049",
+                    "stableToDev050", "stableToDev051", "stableToDev052", "stableToDev053",
+                )
+            ) {
                 // Reproduce an explicit Dev selection without contacting the public update feed.
                 val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
                 while (!UpdateManager.isInitializedReady && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
