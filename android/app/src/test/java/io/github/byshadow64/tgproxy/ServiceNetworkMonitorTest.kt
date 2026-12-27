@@ -127,6 +127,51 @@ class ServiceNetworkMonitorTest {
         assertEquals(1, changes.size)
     }
 
+    @Test fun handoffDuringFailedRegistrationIsReportedOnceAfterRecovery() = runBlocking {
+        val source = Source().apply { failRegistration = true }
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes += it }
+        val replacement = Any()
+        source.duringRegistration = { it.onAvailable(source.network!!) }
+        monitor.startWithRetry({}) { pause ->
+            assertTrue(changes.isEmpty())
+            source.network = replacement
+            source.failRegistration = pause == 1_000L
+        }
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+        source.callback.onAvailable(replacement)
+        source.callbacks.first().onAvailable(Any())
+        assertEquals(1, changes.size)
+    }
+
+    @Test fun failedSampleDuringRetryDoesNotDiscardTheLastNetwork() = runBlocking {
+        val source = Source().apply { failRegistration = true }
+        val changes = mutableListOf<NetworkChange>()
+        val monitor = ServiceNetworkMonitor(source) { changes += it }
+        monitor.startWithRetry({}) {
+            source.failRegistration = false
+            source.failSample = true
+        }
+        assertTrue(changes.isEmpty())
+        source.callback.onAvailable(Any())
+        assertEquals(listOf(NetworkChange.RECONNECT_SESSIONS), changes)
+    }
+
+    @Test fun stopWhileWaitingPreventsAStaleRetryFromRegistering() = runBlocking {
+        val source = Source().apply { failRegistration = true }
+        val monitor = ServiceNetworkMonitor(source) { fail() }
+        monitor.startWithRetry({}) {
+            monitor.stop()
+            source.failRegistration = false
+        }
+        assertEquals(1, source.callbacks.size)
+        assertEquals(source.callbacks, source.removed)
+        source.network = Any()
+        assertTrue(monitor.start())
+        assertEquals(2, source.callbacks.size)
+        monitor.stop()
+    }
+
     @Test fun serviceBoundsRetriesAndCancellationStopsThePendingWait() = runBlocking {
         val source = Source().apply { failRegistration = true }
         val monitor = ServiceNetworkMonitor(source) { fail() }

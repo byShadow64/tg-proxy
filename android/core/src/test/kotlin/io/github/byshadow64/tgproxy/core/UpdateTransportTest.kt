@@ -11,10 +11,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 
 class UpdateTransportTest {
-    private fun request(peer: Socket): String {
+    private fun request(peer: Socket, offset: Int? = null): String {
         val reader = peer.getInputStream().bufferedReader(Charsets.US_ASCII)
         val first = reader.readLine()
-        while (!reader.readLine().isNullOrEmpty()) {}
+        val ranges = generateSequence { reader.readLine() }.takeWhile { it.isNotEmpty() }
+            .filter { it.startsWith("Range:", ignoreCase = true) }.map { it.substringAfter(':').trim() }.toList()
+        assertEquals(listOfNotNull(offset?.let { "bytes=$it-" }), ranges)
         return first
     }
     private fun reply(peer: Socket, data: ByteArray, declared: Int = data.size, status: String = "200 OK", extra: String = "") {
@@ -72,19 +74,90 @@ class UpdateTransportTest {
         } finally { directory.deleteRecursively() }
     }
 
-    @Test fun corruptOrTruncatedApkIsDeletedInsteadOfPublished() {
-        for (truncated in listOf(false, true)) {
-            val bytes = ByteArray(1024) { 1 }; val manifest = UpdateFixture.verified(bytes)
-            val directory = directory(); val target = File(directory, "ready.apk")
-            try {
-                TlsFixture.server { peer ->
-                    request(peer); reply(peer, if (truncated) bytes.copyOf(512) else ByteArray(1024) { 2 }, declared = 1024)
-                }.use { server ->
-                    reject(if (truncated) UpdateFailureCode.SIZE else UpdateFailureCode.HASH) { transport(server.port).download(manifest, target) }
-                    server.assertSuccess()
+    @Test fun corruptApkIsDeletedWithoutRetry() {
+        val manifest = UpdateFixture.verified(ByteArray(1024) { 1 })
+        val directory = directory(); val target = File(directory, "ready.apk")
+        try {
+            TlsFixture.server { peer ->
+                request(peer); reply(peer, ByteArray(1024) { 2 })
+            }.use { server ->
+                reject(UpdateFailureCode.HASH) { transport(server.port).download(manifest, target) }
+                server.assertSuccess()
+            }
+            assertTrue(directory.list()!!.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
+    private fun interruptedApk(
+        expected: UpdateFailureCode? = null,
+        response: (Socket, ByteArray) -> Unit,
+    ) {
+        val bytes = ByteArray(8192) { (it % 251).toByte() }
+        val manifest = UpdateFixture.verified(bytes)
+        val directory = directory(); val target = File(directory, "ready.apk")
+        val progress = mutableListOf<Long>()
+        var first = true
+        try {
+            TlsFixture.server(2) { peer ->
+                assertEquals("GET ${manifest.apkPath} HTTP/1.1", request(peer, if (first) null else 3073))
+                if (first) {
+                    reply(peer, bytes.copyOf(3073), declared = bytes.size)
+                    first = false
+                } else response(peer, bytes.copyOfRange(3073, bytes.size))
+            }.use { server ->
+                val download = {
+                    transport(server.port).download(manifest, target) { received, total ->
+                        assertFalse(target.exists())
+                        assertEquals(bytes.size.toLong(), total)
+                        progress += received
+                    }
                 }
-                assertFalse(target.exists()); assertTrue(directory.list()!!.isEmpty())
-            } finally { directory.deleteRecursively() }
+                if (expected == null) download() else reject(expected, download)
+                server.assertSuccess()
+            }
+            assertTrue(progress.zipWithNext().all { (left, right) -> left < right })
+            if (expected == null) {
+                assertArrayEquals(bytes, target.readBytes())
+                assertEquals(0L, progress.first())
+                assertEquals(bytes.size.toLong(), progress.last())
+                assertEquals(listOf("ready.apk"), directory.list()!!.toList())
+            } else assertTrue(directory.list()!!.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
+    @Test fun exactRangeResumesTheSameSignedApkAndPreservesProgress() = interruptedApk { peer, tail ->
+        reply(peer, tail, status = "206 Partial Content", extra = "Content-Range: bytes 3073-8191/8192\r\n")
+    }
+
+    @Test fun resumedApkStillRequiresTheFullHashAndAllowsOnlyOneContinuation() {
+        val header = "Content-Range: bytes 3073-8191/8192\r\n"
+        interruptedApk(UpdateFailureCode.HASH) { peer, tail ->
+            tail[0]++
+            reply(peer, tail, status = "206 Partial Content", extra = header)
+        }
+        interruptedApk(UpdateFailureCode.NETWORK) { peer, tail ->
+            reply(peer, tail.copyOf(15), tail.size, "206 Partial Content", header)
+        }
+        interruptedApk(UpdateFailureCode.SIZE) { peer, tail ->
+            reply(peer, byteArrayOf(), tail.size + 1, "206 Partial Content", header)
+        }
+    }
+
+    @Test fun ignoredMissingAmbiguousOrMismatchedRangeCannotBeAppended() {
+        interruptedApk(UpdateFailureCode.HTTP) { peer, tail -> reply(peer, tail) }
+        val header = "Content-Range: bytes 3073-8191/8192\r\n"
+        for (extra in listOf("", header + header, header.replace("3073", "3072"),
+            header.replace("8191", "8190"), header.replace("8192", "8193"))) {
+            interruptedApk(UpdateFailureCode.HTTP) { peer, tail ->
+                reply(peer, tail, status = "206 Partial Content", extra = extra)
+            }
+        }
+    }
+
+    @Test fun interruptedMetadataIsNotResumedAndDoesNotReportAnInvalidSignature() {
+        TlsFixture.server { peer -> request(peer); reply(peer, byteArrayOf(1), declared = 10) }.use { server ->
+            reject(UpdateFailureCode.NETWORK) { transport(server.port).fetchManifest() }
+            server.assertSuccess()
         }
     }
 
@@ -104,6 +177,7 @@ class UpdateTransportTest {
 
     @Test fun redirectsAndAmbiguousFramingAreRejected() {
         val variants = listOf("302 Found" to "Location: https://attacker.invalid/apk\r\n", "200 OK" to "Transfer-Encoding: chunked\r\n",
+            "200 OK" to "Content-Range: bytes 0-0/5\r\n", "206 Partial Content" to "Content-Range: bytes 0-0/5\r\n",
             "200 OK" to "Content-Length: 1\r\n", "200 OK" to "cOnTeNt-LeNgTh: 1\r\n",
             "200 OK" to "Content-Encoding: gzip\r\n", "200 OK" to "X-Note: one\r\nX-Note: two\r\n")
         for ((status, extra) in variants) {

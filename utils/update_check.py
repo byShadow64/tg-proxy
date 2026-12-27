@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Callable, Dict, Literal, Optional
@@ -546,6 +546,19 @@ class _DownloadProgress:
             self.emit(count, force=True)
 
 
+def _exact_asset_response(response, size, offset):
+    """Only join unencoded, explicitly sized parts of the expected file."""
+    if not size or getattr(response, "status", None) != (206 if offset else 200):
+        return False
+    # HTTPResponse.getheader combines duplicates with a comma. A repeated
+    # length or range therefore cannot pass these exact matches.
+    expected_range = f"bytes {offset}-{size - 1}/{size}" if offset else None
+    return (response.getheader("Content-Range") == expected_range
+            and response.getheader("Content-Length") == str(size - offset)
+            and response.getheader("Transfer-Encoding") is None
+            and response.getheader("Content-Encoding", "identity").lower() == "identity")
+
+
 def download_asset(
     url: str, dest_dir: Path, suffix: str = ".tmp", digest: str = "",
     timeout: float = 30.0,
@@ -571,20 +584,41 @@ def download_asset(
         reporter.emit(0, force=True)
         sha = hashlib.sha256()
         deadline = time.monotonic() + 300
-        with os.fdopen(fd, "wb") as out, _open_response(url, timeout=timeout, response_timeout=300) as resp:
-            _response_url(resp, url)
-            while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Update download exceeded its time limit")
-                chunk = _read_chunk(resp, 65536)
-                if not chunk:
-                    break
-                count += len(chunk)
-                if count > (size if size is not None else MAX_ASSET_BYTES):
-                    raise DownloadIntegrityError("Release asset exceeds its expected size")
-                out.write(chunk)
-                sha.update(chunk)
-                reporter.emit(count)
+
+        def receive(out, offset=0):
+            nonlocal count
+            remaining = deadline - time.monotonic() if offset else 300
+            if remaining <= 0:
+                raise TimeoutError("Update download exceeded its time limit")
+            request = Request(url, headers={"Range": f"bytes={offset}-"}) if offset else url
+            with _open_response(request, timeout=min(timeout, remaining), response_timeout=remaining) as resp:
+                _response_url(resp, url)
+                exact = _exact_asset_response(resp, size, offset)
+                if offset and not exact:
+                    raise DownloadIntegrityError("Unexpected update byte range")
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Update download exceeded its time limit")
+                    try:
+                        chunk = _read_chunk(resp, 65536)
+                    except (ConnectionError, TimeoutError, IncompleteRead):
+                        if not offset and exact and 0 < count < size:
+                            return True
+                        raise
+                    if not chunk:
+                        return not offset and exact and 0 < count < size
+                    count += len(chunk)
+                    if count > (size if size is not None else MAX_ASSET_BYTES):
+                        raise DownloadIntegrityError("Release asset exceeds its expected size")
+                    out.write(chunk)
+                    sha.update(chunk)
+                    reporter.emit(count)
+
+        with os.fdopen(fd, "wb") as out:
+            if receive(out):
+                # Retry only the missing suffix, using the original URL and
+                # deadline. Never trust a redirect target as a new source.
+                receive(out, count)
         reporter.finish(count)
         _notify(on_verifying)
         if size is not None and count != size:

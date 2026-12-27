@@ -7,6 +7,10 @@ import android.util.Base64
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.byshadow64.tgproxy.ui.theme.Appearance
+import io.github.byshadow64.tgproxy.ui.theme.AppearancePreferences
+import io.github.byshadow64.tgproxy.ui.theme.GlassStyle
+import io.github.byshadow64.tgproxy.ui.theme.ThemeMode
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -27,6 +31,14 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable1112Phase") -> Baseline(
+            "stable1112", 65L, "1.1.11", "1.1.12",
+            "bf1e4f66547ed6e5f7ad12c97aa8bc09b612db4643d10b459c0445e328fdac9d", nextCode = 67,
+        )
+        args.containsKey("devToStable1112Phase") -> Baseline(
+            "devToStable1112", 66L, "0.1.51-dev", "1.1.12",
+            "190f9430ce9c1f692a5540547f412aa27e77447af16198e3003fcb5a595ddd5f",
+        )
         args.containsKey("stable1111Phase") -> Baseline(
             "stable1111", 63L, "1.1.10", "1.1.11",
             "1825c57bd2eb31aff6c5f825d180169ffee215481ddee32d1a95c7dd68b90537", nextCode = 65,
@@ -234,6 +246,7 @@ class Upgrade021InstrumentedTest {
         "stable119", "devToStable119",
         "stable1110", "devToStable1110",
         "stable1111", "devToStable1111",
+        "stable1112", "devToStable1112",
     )
     private val checkSavedHelper get() = testId in setOf(
         "upgrade042", "upgrade043", "upgrade044", "upgrade045", "upgrade046", "stableToDev046",
@@ -319,6 +332,14 @@ class Upgrade021InstrumentedTest {
         assertTrue("UPGRADE_UNEXPECTED_START", AppRuntime.state.value.status == io.github.byshadow64.tgproxy.ui.ProxyStatus.STOPPED)
     }
 
+    // Exercise three independent non-default choices across the UI upgrade.
+    private val savedAppearance get() = Appearance(ThemeMode.LIGHT, GlassStyle.SAPPHIRE, GlassStyle.AMBER)
+
+    private fun verifyAppearance(context: Context) {
+        val icon = LauncherIcons.current(context)
+        assertEquals(savedAppearance, AppearancePreferences.from(context).read(icon))
+    }
+
     private fun snapshot(context: Context): JSONObject {
         val settings = SecureSettingsStore(context).load()!!
         val ciphertext = ciphertext(context)
@@ -350,6 +371,11 @@ class Upgrade021InstrumentedTest {
             .put("wifi", updates.getBoolean("wifi", true))
         File(context.filesDir, "$testId-update-policy.json").writeText(policy.toString())
         assertTrue(updates.edit().putBoolean("automatic", false).putBoolean("wifi", false).commit())
+        if (release.code >= 65L) {
+            assertTrue(LauncherIcons.apply(context, savedAppearance.icon.id))
+            AppearancePreferences.from(context).save(savedAppearance)
+            verifyAppearance(context)
+        }
         ActivityScenario.launch(MainActivity::class.java).use {
             if (upgrade041 || checkSavedHelper) awaitStoppedProfile() else Thread.sleep(500)
             if (testId in setOf("stableToDev046", "stableToDev047", "stableToDev048")) {
@@ -395,6 +421,10 @@ class Upgrade021InstrumentedTest {
             }
             val afterLaunch = if (legacy041) hash(ciphertext(context).toByteArray()) else null
             val now = snapshot(context)
+            if (release.code >= 65L) {
+                verifyAppearance(context)
+                now.put("appearancePreserved", true)
+            }
             for (field in listOf("secretSha256", "registryPublicKeySha256", "localPort", "helperRegistryManaged"))
                 assertEquals("UPGRADE_CHANGED_$field", baseline.get(field), now.get(field))
             val settings = SecureSettingsStore(context).load()!!

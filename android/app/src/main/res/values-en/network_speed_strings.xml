@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="ui_speed_title">Network speed</string>
+    <string name="ui_speed_title">Transfer speed</string>
     <string name="ui_speed_upload">Upload</string>
     <string name="ui_speed_download">Download</string>
     <string name="ui_speed_per_second">%1$s/s</string>

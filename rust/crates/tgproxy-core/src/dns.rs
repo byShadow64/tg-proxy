@@ -36,6 +36,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    invalidated: watch::Sender<()>,
     limits: Arc<Limits>,
 }
 
@@ -65,6 +66,7 @@ impl Resolver {
     fn with_limits(limits: Arc<Limits>) -> Self {
         Self(Arc::new(Shared {
             state: Mutex::default(),
+            invalidated: watch::Sender::new(()),
             limits,
         }))
     }
@@ -83,6 +85,7 @@ impl Resolver {
         state.generation = state.generation.wrapping_add(1);
         state.cache.clear();
         state.pending.clear();
+        self.0.invalidated.send_replace(());
     }
 
     #[cfg(test)]
@@ -107,7 +110,7 @@ impl Resolver {
                 started.store(true, Ordering::Relaxed);
             }
         };
-        let (generation, request) = {
+        let (generation, request, mut invalidated) = {
             let mut state = self.0.state.lock().expect("DNS state");
             let now = Instant::now();
             if let Some(cached) = state.cache.get(domain).filter(|entry| now < entry.until) {
@@ -138,7 +141,9 @@ impl Resolver {
                     request
                 }
             };
-            (generation, request)
+            // Subscribe under the generation lock. A reset between joining a
+            // lookup and the first poll must also wake this waiter.
+            (generation, request, self.0.invalidated.subscribe())
         };
         let mut receiver = request.as_ref().clone();
         // Each waiter has its own setup deadline. A full local queue or
@@ -150,7 +155,11 @@ impl Resolver {
                 LookupState::Running => mark_started(),
                 LookupState::Complete(result) => break result.clone(),
             }
-            receiver.changed().await.map_err(|_| network_changed())?;
+            tokio::select! {
+                biased;
+                _ = invalidated.changed() => return Err(network_changed()),
+                progress = receiver.changed() => progress.map_err(|_| network_changed())?,
+            }
         };
         if !self.is_current(generation) {
             return Err(network_changed());
@@ -431,20 +440,70 @@ mod tests {
         }));
         assert_pending(old.as_mut()).await;
         waiting.await.unwrap();
+        let mut joined = Box::pin(resolver.resolve(name, |_| panic!("duplicate lookup")));
+        assert_pending(joined.as_mut()).await;
+        let mut worker = resolver.0.state.lock().unwrap().pending[name]
+            .upgrade()
+            .unwrap()
+            .as_ref()
+            .clone();
         resolver.reset();
-
+        // Both waiters leave before the OS call, which must still count
+        // against the worker and queue limits.
+        assert_eq!(old.await.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(joined.await.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(resolver.0.limits.workers.available_permits(), 1);
+        assert_eq!(
+            resolver.0.limits.submissions.available_permits(),
+            MAX_PENDING_NAMES - 1
+        );
         let current = resolver
             .resolve(name, |_| Ok(vec![address(9)]))
             .await
             .unwrap();
         complete.send(()).unwrap();
-        assert_eq!(old.await.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        worker
+            .wait_for(|state| matches!(state, LookupState::Complete(_)))
+            .await
+            .unwrap();
         let retained = resolver
             .resolve(name, |_| panic!("cache miss"))
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&current, &retained));
         assert_eq!(retained.as_ref(), [address(9)]);
+    }
+
+    #[tokio::test]
+    async fn reset_releases_queued_queries_before_workers_are_available() {
+        let resolver = Resolver::with_limits(Limits::new());
+        let _workers = resolver.0.limits.workers.acquire_many(2).await.unwrap();
+        let started = AtomicBool::new(false);
+        let mut query = Box::pin(resolver.resolve_for_attempt(
+            "relay.example.org",
+            Some(&started),
+            |_| panic!("stale lookup started"),
+        ));
+        assert_pending(query.as_mut()).await;
+        tokio::task::yield_now().await;
+        resolver.reset();
+        let error = tokio::time::timeout(Duration::from_secs(2), query)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!started.load(Ordering::Relaxed));
+        let _slots = tokio::time::timeout(
+            Duration::from_secs(2),
+            resolver
+                .0
+                .limits
+                .submissions
+                .acquire_many(MAX_PENDING_NAMES as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     #[tokio::test]

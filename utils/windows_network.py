@@ -11,6 +11,7 @@ from proxy.utils import DC_DEFAULT_IPS
 
 _SETTLE = 0.75
 _MAX_SETTLE = 3.0
+_RETRY_DELAYS = (0.5, 1.5, 4.0)
 _UNKNOWN = object()
 _log = logging.getLogger('tg-mtproto-proxy')
 
@@ -134,21 +135,33 @@ class _Observer:
     def _listen(self, ip):
         previous = _route(ip)
         last_online = previous if previous is not _UNKNOWN else None
+        retries = iter(_RETRY_DELAYS if previous is _UNKNOWN or previous is None else ())
+        resumed = False
         while True:
             with self.wake:
-                self.wake.wait_for(lambda: self.changed is None or self.deadline is not None)
+                if self.deadline is None:
+                    # The IP stack may not have a source address yet after
+                    # wake. Retry only unresolved or absent routes. A fresh
+                    # signal or Stop always interrupts the wait.
+                    self.wake.wait_for(lambda: self.changed is None or self.deadline is not None,
+                                       timeout=next(retries, None))
                 if self.changed is None:
                     return
-                remaining = self.deadline - time.monotonic()
-                if remaining > 0:
-                    self.wake.wait(remaining)
-                    continue
-                self.deadline = None
-                resumed, self.resumed = self.resumed, False
+                if self.deadline is not None:
+                    remaining = self.deadline - time.monotonic()
+                    if remaining > 0:
+                        self.wake.wait(remaining)
+                        continue
+                    self.deadline = None
+                    resumed |= self.resumed
+                    self.resumed = False
+                    retries = iter(_RETRY_DELAYS)
             current = _route(ip)
             if current is _UNKNOWN:
                 continue
-            if resumed or (previous is not _UNKNOWN and current != previous):
+            if current is not None:
+                retries = iter(())
+            if resumed or current != previous:
                 # The native command retires live sessions. Only a change of
                 # selected interface/source justifies it, never a gateway
                 # update, transient loss or wake on the same connection.
@@ -157,6 +170,7 @@ class _Observer:
                 with self.wake:
                     if self.changed is not None:
                         self.changed(current is not None, replaced)
+            resumed = False
             previous = current
             if current is not None:
                 last_online = current

@@ -17,7 +17,9 @@
   <string name="update_ready">The update is downloaded and verified. Ready to install.</string>
   <string name="update_installing">Passing the update to the Android installer…</string>
   <string name="update_confirm">Confirm the installation in Android.</string>
-  <string name="update_network_error">Could not check or download the update. Try again later; the proxy keeps running.</string>
+  <string name="update_network_error">Could not retrieve the update. Check your connection and try again.</string>
+  <string name="update_tls_error">Could not connect securely to the update server. Check your device’s date and time or try another network.</string>
+  <string name="update_file_error">Could not save the update. Check the available storage on your device.</string>
   <string name="update_verification_error">The update failed verification. Installation is blocked.</string>
   <string name="update_install_error">Installation was not completed. You can try again.</string>
   <string name="update_notification_available">Open TG Proxy to download the update.</string>
