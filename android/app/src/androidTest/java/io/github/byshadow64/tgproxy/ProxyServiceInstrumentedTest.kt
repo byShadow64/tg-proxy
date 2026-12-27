@@ -66,6 +66,18 @@ class ProxyServiceInstrumentedTest {
                 try {
                     waitUntil { AppRuntime.state.value.metrics.activeConnections > 0 }
                     waitUntil { networkWakeHeld() }
+                    // A stale local entry may retry beside a pending socket. These
+                    // rejects must not keep the CPU awake or abort the pending read.
+                    repeat(40) {
+                        Socket(loopback, port).use { client ->
+                            client.soTimeout = 2_000
+                            client.getOutputStream().write(ByteArray(64))
+                            assertEquals(-1, client.getInputStream().read())
+                        }
+                        Thread.sleep(110L)
+                    }
+                    assertFalse("Rejected headers renewed the wake lock", networkWakeHeld())
+                    waitUntil { AppRuntime.state.value.metrics.activeConnections == 1 }
                     val notifications = context.getSystemService(NotificationManager::class.java).activeNotifications
                     val notification = notifications.single { it.packageName == context.packageName }.notification
                     assertTrue(notification.flags and android.app.Notification.FLAG_ONGOING_EVENT != 0)

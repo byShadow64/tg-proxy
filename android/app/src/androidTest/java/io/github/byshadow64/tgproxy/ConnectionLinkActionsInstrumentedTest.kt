@@ -6,6 +6,7 @@ import android.app.Instrumentation
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.IntentSender
 import android.os.Build
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -16,6 +17,8 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.byshadow64.tgproxy.ui.ProxyStatus
+import io.github.byshadow64.tgproxy.core.EngineStats
+import io.github.byshadow64.tgproxy.ui.ConnectionQuality
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +40,100 @@ class ConnectionLinkActionsInstrumentedTest {
             Thread.sleep(50)
         }
         assertTrue(label, condition())
+    }
+
+    @Suppress("DEPRECATION")
+    @Test fun onlyAChosenLocalLinkOrLiveTrafficOffersReuseAndSetupNeedsFreshConsent() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val history = context.getSharedPreferences("tgproxy.telegram.ports", 0)
+        val ports = (42000..42999).filterNot { history.contains(it.toString()) }.take(3)
+        assertEquals(3, ports.size)
+        val dispatched = mutableListOf<Intent>()
+        val monitor = object : Instrumentation.ActivityMonitor() {
+            override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                if (intent.action !in setOf(Intent.ACTION_CHOOSER, Intent.ACTION_VIEW, Intent.ACTION_MAIN)) return null
+                dispatched.add(Intent(intent))
+                return Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            waitUntil("SETTINGS_NOT_READY") { AppRuntime.state.value.hasSavedSettings }
+            assertEquals(ProxyStatus.STOPPED, AppRuntime.state.value.status)
+            val settings = AppSettings(port = ports[0], secretHex = AppSettings.fresh().secretHex)
+            val other = AppSettings(port = ports[1], secretHex = settings.secretHex)
+            instrumentation.addMonitor(monitor)
+            try {
+                scenario.onActivity { AppRuntime.running(settings); it.openTelegram() }
+                compose.onNodeWithTag("proxy_handoff_confirm").performClick()
+                assertEquals(1, dispatched.size)
+                assertFalse(TelegramLinkSelected.known(context, settings.port))
+                fun chooserCallback(intent: Intent): IntentSender? =
+                    intent.getParcelableExtra<IntentSender>(Intent.EXTRA_CHOSEN_COMPONENT_INTENT_SENDER)
+                        ?: if (Build.VERSION.SDK_INT >= 35)
+                            intent.getParcelableExtra(Intent.EXTRA_CHOOSER_RESULT_INTENT_SENDER, IntentSender::class.java)
+                        else null
+                val cancelled = chooserCallback(dispatched.single())
+                assertNotNull(cancelled)
+                scenario.onActivity { it.openTelegram() }
+                compose.onNodeWithTag("proxy_handoff_confirm").performClick()
+                assertEquals(2, dispatched.size)
+                assertThrows(IntentSender.SendIntentException::class.java) { cancelled!!.sendIntent(context, 0, null, null, null) }
+                val selected = chooserCallback(dispatched.last())
+                assertNotNull(selected)
+                // A fill-in cannot change the port of the immutable callback.
+                selected!!.sendIntent(context, 0, Intent().putExtra("local_port", ports[2]), null, null)
+                waitUntil("LOCAL_PORT_NOT_REMEMBERED") { TelegramLinkSelected.known(context, settings.port) }
+                assertFalse(TelegramLinkSelected.known(context, ports[2]))
+                assertTrue(history.all[settings.port.toString()] == true)
+
+                // A new listener on the same port reuses the saved entry, even without recent replies.
+                scenario.onActivity { AppRuntime.stopped(); AppRuntime.running(settings); it.openTelegram() }
+                compose.onNodeWithTag("proxy_handoff_confirm").assertDoesNotExist()
+                compose.onNodeWithTag("telegram_open_app").assertIsDisplayed().performClick()
+                // No Telegram client is required on the test device. A normal launch never carries a link.
+                for (intent in dispatched.drop(2)) {
+                    val target = if (intent.action == Intent.ACTION_CHOOSER)
+                        intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!! else intent
+                    assertEquals(Intent.ACTION_MAIN, target.action)
+                    assertNull(target.data)
+                    assertNull(target.clipData)
+                    assertNull(target.extras)
+                }
+                val before = dispatched.size
+                scenario.onActivity { it.openTelegram() }
+                compose.onNodeWithTag("telegram_setup_again").performClick()
+                assertEquals(before, dispatched.size)
+                compose.onNodeWithTag("proxy_handoff_cancel").performClick()
+                assertEquals(before, dispatched.size)
+                scenario.onActivity { it.openTelegram() }
+                compose.onNodeWithTag("telegram_setup_again").performClick()
+                compose.onNodeWithTag("proxy_handoff_confirm").performClick()
+                assertEquals(before + 1, dispatched.size)
+                val initial = dispatched.first().getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+                val repeated = dispatched.last().getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
+                assertTrue("RECONFIGURE_CHANGED_LINK", initial.data == repeated.data)
+
+                scenario.onActivity { AppRuntime.running(other); it.openTelegram() }
+                compose.onNodeWithTag("proxy_handoff_confirm").assertIsDisplayed()
+                compose.onNodeWithTag("proxy_handoff_cancel").performClick()
+                assertFalse(TelegramLinkSelected.known(context, other.port))
+                scenario.onActivity {
+                    AppRuntime.metrics(EngineStats(activeConnections = 1), ConnectionQuality(lastReplyAgeSeconds = 0))
+                    it.openTelegram()
+                }
+                compose.onNodeWithTag("telegram_open_app").assertIsDisplayed()
+                compose.onNodeWithTag("telegram_setup_again").performClick()
+                scenario.onActivity { AppRuntime.running(settings) }
+                compose.onNodeWithTag("proxy_handoff_confirm").performClick()
+                assertEquals("Stale link sent", before + 1, dispatched.size)
+                assertFalse(AppRuntime.journalReport().contains(settings.secretHex))
+            } finally {
+                instrumentation.removeMonitor(monitor)
+                scenario.onActivity { AppRuntime.stopped() }
+                history.edit().apply { ports.forEach { remove(it.toString()) } }.commit()
+            }
+        }
     }
 
     @Suppress("DEPRECATION")

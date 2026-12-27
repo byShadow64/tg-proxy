@@ -1,5 +1,6 @@
 package io.github.byshadow64.tgproxy.core
 
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -15,7 +16,37 @@ internal class StreamCipher(key: ByteArray, iv: ByteArray) {
     }
     fun update(bytes: ByteArray, count: Int = bytes.size): ByteArray =
         if (count == 0) ByteArray(0) else cipher.update(bytes, 0, count)
+    fun updateInto(bytes: ByteArray, count: Int, output: ByteArray) {
+        check(cipher.update(bytes, 0, count, output, 0) == count)
+    }
     fun skipInit() { update(ByteArray(64)) }
+}
+
+/** Owned by one download loop. Only the current chunk is written, even after a larger frame. */
+internal class ReplyBuffer(private val fromTelegram: StreamCipher, private val toClient: StreamCipher) {
+    private var scratch = ByteArray(0)
+    private var wire = ByteArray(0)
+    private var length = 0
+
+    fun encode(data: ByteArray) {
+        length = 0
+        if (data.isEmpty()) return
+        if (data.size > scratch.size) {
+            // Grow small chat buffers on demand. A full TLS record needs no further allocation.
+            val capacity = maxOf(data.size, minOf(TLS_CHUNK_BYTES, maxOf(256, scratch.size * 2)))
+            scratch = ByteArray(capacity)
+            wire = ByteArray(capacity)
+        }
+        try {
+            fromTelegram.updateInto(data, data.size, scratch)
+            toClient.updateInto(scratch, data.size, wire)
+            length = data.size
+        } finally {
+            scratch.fill(0, 0, data.size)
+        }
+    }
+
+    fun writeTo(output: OutputStream) = output.write(wire, 0, length)
 }
 
 internal class CryptoContext(

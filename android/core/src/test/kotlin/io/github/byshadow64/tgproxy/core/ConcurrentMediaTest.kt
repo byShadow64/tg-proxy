@@ -11,6 +11,29 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class ConcurrentMediaTest {
+    @Test fun reusedReplyBuffersPreserveFragmentedMediaAndDoNotSendPreviousTails() {
+        fun stream(id: Int) = StreamCipher(ByteArray(32) { (it + id).toByte() }, ByteArray(16) { (it * id).toByte() })
+        val source = stream(7)
+        val client = stream(11)
+        val reply = ReplyBuffer(stream(7), stream(11))
+        val output = java.io.ByteArrayOutputStream()
+        val random = java.util.Random(937)
+        val sizes = listOf(4, 1, 15, 16, 17, 256, 257, 1025, TLS_CHUNK_BYTES, 0, 3,
+            STREAM_CHUNK_BYTES, 4, 4097, 8, 0, 1)
+        repeat(16) {
+            for (size in sizes) {
+                val data = ByteArray(size).also(random::nextBytes)
+                val original = data.copyOf()
+                val expected = client.update(source.update(data))
+                reply.encode(data)
+                output.reset()
+                reply.writeTo(output)
+                assertArrayEquals(original, data)
+                assertArrayEquals(expected, output.toByteArray())
+            }
+        }
+    }
+
     @Test fun twentyFourParallelMediaAndChatSessionsCoalescePacketsAndPreserveDownstreamQuickAck() {
         val count = 24
         val token = "independent-local-fixture-token-".repeat(2)

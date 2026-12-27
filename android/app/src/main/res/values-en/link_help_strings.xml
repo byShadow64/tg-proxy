@@ -3,6 +3,12 @@
     <string name="link_handoff_warning">The selected app will receive the proxy address and secret. Choose a Telegram client you trust.</string>
     <string name="link_handoff_choose">Choose app</string>
     <string name="link_handoff_changed">The local connection changed. Open the link again.</string>
+    <string name="telegram_open_app">Open Telegram</string>
+    <string name="telegram_setup_again">Set up again</string>
+    <string name="telegram_reuse_title">Proxy in Telegram</string>
+    <string name="telegram_reuse_body">If the proxy is off, select the saved 127.0.0.1:%1$s entry in Telegram settings. You only need the link for another client or if you deleted the entry.</string>
+    <string name="telegram_existing_entry">If 127.0.0.1:%1$s already works in Telegram, select that entry instead of adding it again.</string>
+    <string name="help_telegram_duplicates">In Telegram, go to Settings → Data and Storage → Proxy Settings. If the same address and port appear twice, keep the connected entry showing a ping. Remove only the outdated entry. If warnings continue, restart Telegram.</string>
     <string name="help_tab">Help</string>
     <string name="nav_routes">Routes</string>
     <string name="routes_simple_subtitle">Helper server and local port</string>
@@ -31,7 +37,7 @@
     <string name="help_routes_body">Helper adds a route through a separate server. To use an existing server, open Routes, enter its IP address and tap Connect by IP.</string>
     <string name="help_routes_button">Open routes</string>
     <string name="help_logs_title">Connection issues and slow downloads</string>
-    <string name="help_logs_body">Check that the proxy is running. Tap Open in Telegram and confirm the connection. If the connection dropped after switching networks, tap Reconnect in Overview. The port and link stay the same.</string>
+    <string name="help_logs_body">Check that the proxy is running and selected in Telegram. After switching networks, tap Reconnect in Overview. The port and link stay the same.</string>
     <string name="help_journal_button">Open journal</string>
     <string name="link_open">Connect Helper by link</string>
     <string name="link_title">Helper link</string>
@@ -52,7 +58,7 @@
     <string name="link_local_stopped">Start TG Proxy in Overview first.</string>
     <string name="link_endpoint">Server: %1$s\nPort: %2$d</string>
     <string name="link_secret_masked">Key hidden</string>
-    <string name="link_telegram_topic">How do I check a proxy link?</string>
+    <string name="link_telegram_topic">Telegram proxies and links</string>
     <string name="link_telegram_title">Telegram proxy link</string>
     <string name="link_telegram_action">Check link</string>
     <string name="link_helper_hint">Copy the link from Routes on a device with Helper set up.</string>
@@ -70,5 +76,5 @@
     <string name="help_expanded">Expanded</string>
     <string name="help_collapsed">Collapsed</string>
     <string name="help_start_open">Tap Open in Telegram and choose your app.</string>
-    <string name="help_start_confirm">Confirm the connection in Telegram.</string>
+    <string name="help_start_confirm">Confirm the proxy the first time you connect. After that, select the saved entry in Telegram.</string>
 </resources>

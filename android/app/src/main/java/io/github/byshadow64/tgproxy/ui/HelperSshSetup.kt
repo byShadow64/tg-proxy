@@ -23,21 +23,21 @@ import io.github.byshadow64.tgproxy.R
 /** Password stays only in this unsaved composition and is cleared before dispatch. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: TgProxyActions) {
+internal fun HelperSshSetup(state: TgProxyUiState, initialIp: String, actions: TgProxyActions, entrySession: Int) {
     val ssh = state.sshSetup
     var ip by remember(initialIp) { mutableStateOf(initialIp) }
     var port by remember { mutableStateOf("22") }
     var user by remember { mutableStateOf("root") }
-    var password by remember { mutableStateOf("") }
-    var fingerprintChecked by remember(ssh.host, ssh.port, ssh.user, ssh.fingerprint) { mutableStateOf(false) }
+    val prompt = remember(entrySession, ssh.phase, ssh.host, ssh.port, ssh.user, ssh.fingerprint) { Any() }
+    var password by remember(prompt) { mutableStateOf("") }
+    var fingerprintChecked by remember(prompt) { mutableStateOf(false) }
     // This changes access to the server, so the owner must opt in explicitly.
-    var registeredAccess by remember(ssh.host, ssh.port, ssh.user, ssh.fingerprint) { mutableStateOf(false) }
-    var allowExistingUpgrade by remember(ssh.host, ssh.port, ssh.user, ssh.fingerprint) { mutableStateOf(false) }
+    var registeredAccess by remember(prompt) { mutableStateOf(false) }
+    var allowExistingUpgrade by remember(prompt) { mutableStateOf(false) }
     val busy = ssh.phase in setOf(SshSetupPhase.PROBING, SshSetupPhase.DEPLOYING, SshSetupPhase.VERIFYING)
     val endpointEditable = !ssh.retryVerification &&
         ssh.phase in setOf(SshSetupPhase.INPUT, SshSetupPhase.ERROR, SshSetupPhase.CANCELLED)
     val stopped = state.status in setOf(ProxyStatus.STOPPED, ProxyStatus.ERROR)
-    LaunchedEffect(ssh.phase) { if (ssh.phase != SshSetupPhase.READY) password = "" }
     Column(Modifier.fillMaxWidth().testTag("ssh_setup"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
             stringResource(R.string.ssh_setup_title),

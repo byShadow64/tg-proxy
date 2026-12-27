@@ -142,7 +142,9 @@ async fn check_single_slot_after_probe(try_stale_link: bool) {
         let stats = server.stats();
         let (stop, signal) = watch::channel(false);
         let run = tokio::spawn(server.run(signal));
+        let mut validated = stats.subscribe_validated();
         close_empty_probe(listen, &stats).await;
+        assert_eq!(validated.current(), 0);
 
         let mut activity = stats.subscribe_activity();
         if try_stale_link {
@@ -163,10 +165,12 @@ async fn check_single_slot_after_probe(try_stale_link: bool) {
         }
 
         // A zero active count alone would not detect a leaked admission permit.
+        assert_eq!(validated.current(), 0);
         let mut client = TcpStream::connect(listen).await.unwrap();
         assert_eq!(activity.changed().await, Some(1));
         let (init, _, mut incoming) = client_init(&SECRET, 2);
         client.write_all(&init).await.unwrap();
+        assert_eq!(validated.changed().await, Some(1));
         let (mut peer, _) = upstream.accept().await.unwrap();
         let mut relay = [0; INIT_LEN];
         peer.read_exact(&mut relay).await.unwrap();

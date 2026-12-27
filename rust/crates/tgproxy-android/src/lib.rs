@@ -168,17 +168,30 @@ unsafe fn write_snapshot(env: *mut c_void, generation: i64, counters: *mut c_voi
     0
 }
 
+// The low byte holds the number of sockets (max 64). The remaining positive
+// bits identify changes in successful local handshakes, including a new
+// session replacing a closed one between two reads of the same socket count.
+fn activity_state(active: u64, validated: u64) -> i32 {
+    if active > 64 {
+        return FAILED;
+    }
+    ((validated & 0x7f_ffff) << 8 | active) as i32
+}
+
 fn await_activity(generation: i64, known: i32) -> i32 {
-    let Some((mut activity, mut shutdown, runtime)) = with_running(generation, |run| {
-        (
-            run.stats.subscribe_activity(),
-            run.shutdown.subscribe(),
-            run.runtime_handle.clone(),
-        )
-    }) else {
+    let Some((mut activity, mut validated, mut shutdown, runtime)) =
+        with_running(generation, |run| {
+            (
+                run.stats.subscribe_activity(),
+                run.stats.subscribe_validated(),
+                run.shutdown.subscribe(),
+                run.runtime_handle.clone(),
+            )
+        })
+    else {
         return FAILED;
     };
-    let current = i32::try_from(activity.current()).unwrap_or(FAILED);
+    let current = activity_state(activity.current(), validated.current());
     if current != known {
         return current;
     }
@@ -186,9 +199,11 @@ fn await_activity(generation: i64, known: i32) -> i32 {
     runtime.block_on(async {
         tokio::select! {
             biased;
-            _ = shutdown.wait_for(|requested| *requested) => FAILED,
-            next = activity.changed() => next.and_then(|count| i32::try_from(count).ok()).unwrap_or(FAILED),
+            _ = shutdown.wait_for(|requested| *requested) => return FAILED,
+            next = activity.changed() => if next.is_none() { return FAILED; },
+            next = validated.changed() => if next.is_none() { return FAILED; },
         }
+        activity_state(activity.current(), validated.current())
     })
 }
 
@@ -264,7 +279,7 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     _env: *mut c_void,
     _bridge: *mut c_void,
 ) -> i32 {
-    5
+    6
 }
 
 #[unsafe(no_mangle)]
@@ -337,4 +352,23 @@ pub extern "system" fn Java_io_github_byshadow64_tgproxy_core_RustProxyBridge_na
     known: i32,
 ) -> i32 {
     catch_unwind(|| await_activity(generation, known)).unwrap_or(FAILED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_state_preserves_count_and_validation_across_wrap() {
+        assert_eq!(activity_state(0, 0), 0);
+        assert_eq!(activity_state(65, 1), FAILED);
+        for count in [0, 1, 64] {
+            for sequence in [0, 1, 0x7f_ffff, 0x80_0000, u64::MAX] {
+                let state = activity_state(count, sequence);
+                assert!(state >= 0);
+                assert_eq!((state & 255) as u64, count);
+                assert_ne!(state, activity_state(count, sequence.wrapping_add(1)));
+            }
+        }
+    }
 }

@@ -109,6 +109,9 @@ object PairingFields {
     const val CODE = "pairCode"
 }
 
+/** A null port means a non-local link. The actual URI never enters Compose UI state. */
+data class TelegramPrompt(val localPort: Int? = null, val offerReuse: Boolean = false)
+
 data class TgProxyUiState(
     val settings: ProxySettingsUi = ProxySettingsUi(),
     val status: ProxyStatus = ProxyStatus.STOPPED,
@@ -133,7 +136,7 @@ data class TgProxyUiState(
     val registrySetupRequired: Boolean = false,
     val sshSetup: SshSetupUiState = SshSetupUiState(),
     val incomingHelperLink: HelperIpLink? = null,
-    val proxyLinkHandoffPending: Boolean = false,
+    val telegramPrompt: TelegramPrompt? = null,
     val update: io.github.byshadow64.tgproxy.UpdateUiState = io.github.byshadow64.tgproxy.UpdateUiState(),
 )
 
@@ -157,6 +160,8 @@ data class TgProxyActions(
     val onStop: () -> Unit = {},
     val onOpenTelegram: () -> Unit = {},
     val onCopyTelegramLink: () -> Unit = {},
+    val onOpenTelegramApp: () -> Unit = {},
+    val onSetupTelegramAgain: () -> Unit = {},
     val onConfirmProxyLinkHandoff: () -> Unit = {},
     val onCancelProxyLinkHandoff: () -> Unit = {},
     val onSaveSettings: (ProxySettingsUi) -> Unit = {},

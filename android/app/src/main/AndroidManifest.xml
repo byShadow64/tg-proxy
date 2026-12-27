@@ -9,11 +9,18 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tg" />
+        </intent>
+    </queries>
     <!-- Some system surfaces always use the package icon, regardless of the active launcher alias. -->
     <application android:label="TG Proxy" android:icon="@mipmap/ic_proxy_system" android:roundIcon="@mipmap/ic_proxy_system"
         android:theme="@style/Theme.TGProxy" android:allowBackup="false"
         android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false" android:supportsRtl="true">
+        <receiver android:name=".TelegramLinkSelected" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

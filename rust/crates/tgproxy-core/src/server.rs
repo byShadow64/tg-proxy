@@ -176,6 +176,7 @@ impl ProxyConfig {
 pub struct ProxyStats {
     accepted: AtomicU64,
     active: watch::Sender<u64>,
+    validated: watch::Sender<u64>,
     denied: AtomicU64,
     invalid_handshakes: AtomicU64,
     upstream_failures: AtomicU64,
@@ -224,6 +225,7 @@ impl Default for ProxyStats {
         Self {
             accepted: AtomicU64::default(),
             active: watch::channel(0).0,
+            validated: watch::channel(0).0,
             denied: AtomicU64::default(),
             invalid_handshakes: AtomicU64::default(),
             upstream_failures: AtomicU64::default(),
@@ -244,6 +246,11 @@ impl ProxyStats {
     /// readers get the current count without holding up CPU or network I/O.
     pub fn subscribe_activity(&self) -> ActivitySubscription {
         ActivitySubscription(self.active.subscribe())
+    }
+
+    /// Changes only when a local header has passed validation and has a supported route.
+    pub fn subscribe_validated(&self) -> ActivitySubscription {
+        ActivitySubscription(self.validated.subscribe())
     }
 
     #[cfg(any(feature = "helper", feature = "websocket"))]
@@ -643,6 +650,7 @@ async fn relay_client(
     let Some(address) = config.routes.endpoint(handshake.data_center) else {
         return Ok(());
     };
+    stats.validated.send_modify(|n| *n = n.wrapping_add(1));
     let relay = handshake
         .relay_init()
         .map_err(|_| io::Error::other("secure randomness unavailable"))?;

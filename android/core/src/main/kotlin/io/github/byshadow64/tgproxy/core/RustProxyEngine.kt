@@ -117,7 +117,11 @@ class RustProxyEngine(
                 emit(EventCode.STOPPED)
                 return
             }
-            if (observed != known) emit(if (observed > known) EventCode.CONNECTION_OPENED else EventCode.CONNECTION_CLOSED, observed)
+            // Same layout as activity_state in the Android bridge.
+            val active = observed and 0xff
+            val before = known and 0xff
+            if (active != before) emit(if (active > before) EventCode.CONNECTION_OPENED else EventCode.CONNECTION_CLOSED, active)
+            if (active > 0 && (observed ushr 8) != (known ushr 8)) emit(EventCode.CLIENT_READY, active)
             known = observed
         }
     }
@@ -149,7 +153,7 @@ private object RustProxyBridge {
     private val compatible: Boolean by lazy {
         try {
             System.loadLibrary("tgproxy_android")
-            nativeAbiVersion() == 5
+            nativeAbiVersion() == 6
         } catch (_: LinkageError) {
             // Older/32-bit devices retain the Kotlin engine without a native library.
             false

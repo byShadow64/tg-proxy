@@ -445,6 +445,7 @@ object AppRuntime {
             EventCode.STARTED -> R.string.event_started
             EventCode.STOPPED -> R.string.event_stopped
             EventCode.CONNECTION_OPENED -> R.string.event_connection_opened
+            EventCode.CLIENT_READY -> return // Internal power-management signal, no new journal entry.
             EventCode.ROUTE_CONNECTED -> when (e.route) {
                 RouteKind.HELPER_TLS -> R.string.event_helper_connected
                 RouteKind.RELAY_WSS -> R.string.event_relay_connected

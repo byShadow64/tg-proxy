@@ -109,6 +109,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.byshadow64.tgproxy.R
 import io.github.byshadow64.tgproxy.BuildConfig
 import io.github.byshadow64.tgproxy.core.AndroidUpdateProtocol
@@ -142,6 +144,10 @@ fun TgProxyApp(
         val view = LocalView.current
         val inputMethod = LocalContext.current.getSystemService(InputMethodManager::class.java)
         var routesHasFocus by remember { mutableStateOf(false) }
+        // The pager can retain a neighbouring page, including its text fields.
+        // End the SSH entry session explicitly, even on a quick return.
+        var sshEntrySession by remember { mutableIntStateOf(0) }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { sshEntrySession++ }
         val keyboardInsets = WindowInsets.ime
         val density = LocalDensity.current
         val navigation = rememberCoroutineScope()
@@ -152,7 +158,10 @@ fun TgProxyApp(
         fun navigateToTab(page: Int, lensAlreadyMoving: Boolean) {
             val leavingEditor = pager.currentPage == 1 && page != 1
             val editing = leavingEditor && (routesHasFocus || keyboardInsets.getBottom(density) > 0)
-            if (leavingEditor) releaseEditor()
+            if (leavingEditor) {
+                sshEntrySession++
+                releaseEditor()
+            }
             // While the window resizes after hiding the keyboard, target the
             // new page at the next layout instead of competing with relocation.
             val interruptingScroll = pager.isScrollInProgress && page == pager.currentPage
@@ -178,7 +187,10 @@ fun TgProxyApp(
             var previous = pager.settledPage
             snapshotFlow { pager.settledPage }.collect { page ->
                 // The pager can keep a focused editor composed after it leaves the viewport.
-                if (previous == 1 && page != 1) releaseEditor()
+                if (previous == 1 && page != 1) {
+                    sshEntrySession++
+                    releaseEditor()
+                }
                 previous = page
             }
         }
@@ -218,19 +230,40 @@ fun TgProxyApp(
                 onHelperConfirmed = { selectTab(1) },
             )
         }
-        if (state.proxyLinkHandoffPending) {
+        state.telegramPrompt?.let { prompt ->
             GlassAlertDialog(
                 onDismissRequest = actions.onCancelProxyLinkHandoff,
-                title = { Text(stringResource(R.string.ui_open_telegram)) },
-                text = { Text(stringResource(R.string.link_handoff_warning)) },
+                title = { Text(stringResource(if (prompt.offerReuse) R.string.telegram_reuse_title else R.string.ui_open_telegram)) },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (prompt.offerReuse) {
+                            Text(stringResource(R.string.telegram_reuse_body, prompt.localPort.toString()))
+                        } else {
+                            prompt.localPort?.let { Text(stringResource(R.string.telegram_existing_entry, it.toString())) }
+                            Text(stringResource(R.string.link_handoff_warning))
+                        }
+                    }
+                },
                 confirmButton = {
-                    TextButton(onClick = actions.onConfirmProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_confirm")) {
-                        Text(stringResource(R.string.link_handoff_choose))
+                    if (prompt.offerReuse) {
+                        TextButton(onClick = actions.onOpenTelegramApp, modifier = Modifier.testTag("telegram_open_app")) {
+                            Text(stringResource(R.string.telegram_open_app))
+                        }
+                    } else {
+                        TextButton(onClick = actions.onConfirmProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_confirm")) {
+                            Text(stringResource(R.string.link_handoff_choose))
+                        }
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = actions.onCancelProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_cancel")) {
-                        Text(stringResource(R.string.ui_cancel))
+                    if (prompt.offerReuse) {
+                        TextButton(onClick = actions.onSetupTelegramAgain, modifier = Modifier.testTag("telegram_setup_again")) {
+                            Text(stringResource(R.string.telegram_setup_again))
+                        }
+                    } else {
+                        TextButton(onClick = actions.onCancelProxyLinkHandoff, modifier = Modifier.testTag("proxy_handoff_cancel")) {
+                            Text(stringResource(R.string.ui_cancel))
+                        }
                     }
                 },
             )
@@ -295,6 +328,7 @@ fun TgProxyApp(
                                 editorUnchanged = draft == state.settings && helperIp == state.settings.helperHost)
                             1 -> Routes(
                                 state = state,
+                                sshEntrySession = sshEntrySession,
                                 draft = draft,
                                 onDraftChange = { draft = it },
                                 helperIp = helperIp,
@@ -570,6 +604,8 @@ private fun Help(
         item(key = "help_telegram_links") {
             HelpTopic(AppIcon.TELEGRAM, stringResource(R.string.link_telegram_topic),
                 showTelegramLinks, { showTelegramLinks = !showTelegramLinks }, "help_links_toggle") {
+                BodyText(stringResource(R.string.help_telegram_duplicates))
+                Spacer(Modifier.height(12.dp))
                 BodyText(stringResource(R.string.link_format_only))
                 Spacer(Modifier.height(10.dp))
                 GlassButton(onClick = onImportLink,
@@ -991,6 +1027,7 @@ private fun ConnectionMark(accent: Color, running: Boolean, modifier: Modifier) 
 @Composable
 private fun Routes(
     state: TgProxyUiState,
+    sshEntrySession: Int,
     draft: ProxySettingsUi,
     onDraftChange: (ProxySettingsUi) -> Unit,
     helperIp: String,
@@ -1046,7 +1083,7 @@ private fun Routes(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("helper_setup_instructions")) {
                         Text(stringResource(R.string.registry_setup))
                     }
-                    if (showSsh) HelperSshSetup(state, helperIp, actions)
+                    if (showSsh) HelperSshSetup(state, helperIp, actions, sshEntrySession)
                 }
             }
         }
@@ -1074,7 +1111,7 @@ private fun Routes(
                         }
                         if (state.sshSetup.updatingSaved) {
                             BodyText(stringResource(R.string.ssh_update_notice))
-                            HelperSshSetup(state, state.settings.helperHost, actions)
+                            HelperSshSetup(state, state.settings.helperHost, actions, sshEntrySession)
                         } else if (state.sshSetup.phase == SshSetupPhase.INPUT) {
                             TextButton(onClick = actions.onUpdateSavedHelper, enabled = !running && !busy,
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("update_saved_helper")) {
