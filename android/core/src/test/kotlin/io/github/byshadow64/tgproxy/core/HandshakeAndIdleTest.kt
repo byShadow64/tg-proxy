@@ -238,6 +238,7 @@ class HandshakeAndIdleTest {
             assertEquals(0, dials.get()); assertEquals(0L, engine.snapshot().bytesUp); assertEquals(0L, engine.snapshot().bytesDown)
             val rejected = events.filter { it.code == EventCode.INVALID_HANDSHAKE }
             assertEquals(12, rejected.size)
+            assertTrue(events.none { it.code == EventCode.CLIENT_READY })
             assertTrue(rejected.all { it.handshakeFailure == HandshakeFailure.SECRET_OR_PROTOCOL && it.stage == EngineStage.CLIENT_HANDSHAKE && it.dc == null && it.routeStrategy == null })
         }
     }
@@ -253,8 +254,10 @@ class HandshakeAndIdleTest {
     }
 
     @Test fun quietVerifiedClientSendsExactlyOneInitAndNoRepeatedForwarding() {
+        val events = CopyOnWriteArrayList<EngineEvent>()
         val dials = AtomicInteger(); val sent = CopyOnWriteArrayList<ByteArray>(); val connected = CountDownLatch(1); val port = freePort()
         val connector: (ClientHandshake, SessionIo) -> BinaryTransport = { _, io ->
+            assertEquals(1, events.count { it.code == EventCode.CLIENT_READY && it.activeConnections == 1 })
             dials.incrementAndGet()
             object : BinaryTransport {
                 override fun send(bytes: ByteArray) { sent += bytes.copyOf(); connected.countDown() }
@@ -262,11 +265,12 @@ class HandshakeAndIdleTest {
                 override fun close() {}
             }
         }
-        ProxyEngine(EngineConfig(port, secret), connector).use { engine ->
+        ProxyEngine(EngineConfig(port, secret), connector, events::add).use { engine ->
             engine.start()
             Socket("127.0.0.1", port).use { client ->
                 client.getOutputStream().write(clientInit(hex(secret), TransportProtocol.PADDED_INTERMEDIATE, 2))
                 assertTrue(connected.await(1, TimeUnit.SECONDS)); Thread.sleep(350)
+                assertEquals(1, events.count { it.code == EventCode.CLIENT_READY })
                 assertEquals(1, dials.get()); assertEquals(listOf(64), sent.map { it.size })
                 assertEquals(0L, engine.snapshot().bytesUp); assertEquals(0L, engine.snapshot().bytesDown)
             }

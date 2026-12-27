@@ -3,6 +3,12 @@
     <string name="link_handoff_warning">Выбранное приложение получит адрес и секрет прокси. Выберите клиент Telegram, которому доверяете.</string>
     <string name="link_handoff_choose">Выбрать приложение</string>
     <string name="link_handoff_changed">Локальное подключение изменилось. Откройте ссылку заново.</string>
+    <string name="telegram_open_app">Открыть Telegram</string>
+    <string name="telegram_setup_again">Настроить заново</string>
+    <string name="telegram_reuse_title">Прокси в Telegram</string>
+    <string name="telegram_reuse_body">Если прокси выключен, выберите сохранённую запись 127.0.0.1:%1$s в настройках Telegram. Новая ссылка нужна только для другого клиента или если запись удалена.</string>
+    <string name="telegram_existing_entry">Если в Telegram уже есть рабочая запись 127.0.0.1:%1$s, выберите её вместо повторного добавления.</string>
+    <string name="help_telegram_duplicates">В Telegram откройте «Настройки» → «Данные и память» → «Настройки прокси». Если один адрес и порт указаны дважды, оставьте подключённую запись с пингом. Удалите только устаревшую. Если предупреждения продолжаются, перезапустите Telegram.</string>
     <string name="help_tab">Помощь</string>
     <string name="nav_routes">Связь</string>
     <string name="routes_simple_subtitle">Сервер Helper и порт на устройстве</string>
@@ -31,7 +37,7 @@
     <string name="help_routes_body">Helper добавляет маршрут через отдельный сервер. Для подключения к настроенному серверу откройте «Связь», введите IP и нажмите «Подключить по IP».</string>
     <string name="help_routes_button">Открыть «Связь»</string>
     <string name="help_logs_title">Нет связи или медленная загрузка</string>
-    <string name="help_logs_body">Проверьте, что прокси запущен. Нажмите «Открыть в Telegram» и подтвердите подключение. Если связь пропала после смены сети, выберите «Переподключить» в «Обзоре». Порт и ссылка сохранятся.</string>
+    <string name="help_logs_body">Проверьте, что прокси запущен и выбран в Telegram. После смены сети нажмите «Переподключить» в «Обзоре». Порт и ссылка сохранятся.</string>
     <string name="help_journal_button">Открыть журнал</string>
     <string name="link_open">Подключить Helper по ссылке</string>
     <string name="link_title">Ссылка на Helper</string>
@@ -52,7 +58,7 @@
     <string name="link_local_stopped">Сначала запустите TG Proxy в «Обзоре».</string>
     <string name="link_endpoint">Сервер: %1$s\nПорт: %2$d</string>
     <string name="link_secret_masked">Ключ скрыт</string>
-    <string name="link_telegram_topic">Как проверить ссылку на прокси?</string>
+    <string name="link_telegram_topic">Прокси и ссылки в Telegram</string>
     <string name="link_telegram_title">Ссылка на прокси Telegram</string>
     <string name="link_telegram_action">Проверить ссылку</string>
     <string name="link_helper_hint">Скопируйте ссылку в разделе «Связь» на устройстве с настроенным Helper.</string>
@@ -70,5 +76,5 @@
     <string name="help_expanded">Развёрнуто</string>
     <string name="help_collapsed">Свёрнуто</string>
     <string name="help_start_open">Нажмите «Открыть в Telegram» и выберите приложение.</string>
-    <string name="help_start_confirm">Подтвердите подключение в Telegram.</string>
+    <string name="help_start_confirm">При первом подключении подтвердите добавление прокси. В дальнейшем выбирайте сохранённую запись в Telegram.</string>
 </resources>

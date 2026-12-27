@@ -312,19 +312,12 @@ class ProxyService : Service() {
                 }
                 val listener: (EngineEvent) -> Unit = { event -> if (run == generation.get()) {
                     when (event.code) {
-                        EventCode.CONNECTION_OPENED -> {
-                            wakePolicy.connectionOpened(event.activeConnections)
-                            updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
-                            sampleRequests.trySend(Unit)
-                        }
-                        EventCode.CONNECTION_CLOSED -> {
-                            updateWakeLock(nextStats = null, active = event.activeConnections, expectedRun = run)
-                            if (event.activeConnections == 0) sampleRequests.trySend(Unit)
-                        }
+                        EventCode.CONNECTION_OPENED, EventCode.CLIENT_READY, EventCode.CONNECTION_CLOSED ->
+                            clientActivity(event, run)
                         EventCode.STOPPED -> sampleRequests.trySend(Unit)
                         else -> Unit
                     }
-                    AppRuntime.event(event)
+                    if (event.code != EventCode.CLIENT_READY) AppRuntime.event(event)
                 } }
                 val next = createEngine(settings, listener)
                 engine.set(next)
@@ -362,12 +355,11 @@ class ProxyService : Service() {
                     // This snapshot covers earlier requests. New activity can still interrupt the idle wait.
                     sampleRequests.tryReceive()
                     val replies = replySampler
-                    val stats = next.snapshot()
+                    val stats = sampleNetwork(next, run)
                     if (stats.state == EngineState.STOPPED) {
                         onEngineStopped(run, next)
                         return@tick
                     }
-                    updateWakeLock(stats, expectedRun = run)
                     withContext(Dispatchers.Main.immediate) {
                         // A queued snapshot must not restore observations from a previous network.
                         if (run == generation.get() && engine.get() === next && replies === replySampler &&
@@ -436,11 +428,29 @@ class ProxyService : Service() {
         stopping?.stop()
         releaseNetworkWakeLock()
     }
-    @Synchronized private fun updateWakeLock(nextStats: EngineStats?, active: Int = nextStats?.activeConnections ?: 0, expectedRun: Int) {
-        if (generation.get() != expectedRun || engine.get() == null) return
-        // Only payload progress renews the transfer window; keep-alives and a quiet listener do not.
-        val stats = nextStats ?: engine.get()?.snapshot() ?: return
-        if (!wakePolicy.update(active, stats.bytesUp, stats.bytesDown)) {
+    @Synchronized private fun clientActivity(event: EngineEvent, run: Int) {
+        if (run != generation.get()) return
+        val current = engine.get() ?: return
+        when (event.code) {
+            EventCode.CONNECTION_OPENED -> if (!wakePolicy.pendingClient(event.activeConnections)) return
+            EventCode.CLIENT_READY -> wakePolicy.clientReady(event.activeConnections)
+            EventCode.CONNECTION_CLOSED -> if (event.activeConnections != 0 || !wakePolicy.hasClients()) return
+            else -> return
+        }
+        // Verify the live count. Another connection can arrive between the event and this callback.
+        sampleNetwork(current, run)
+        sampleRequests.trySend(Unit)
+    }
+    // Take the sample under the same lock as clientActivity. Otherwise an older,
+    // idle sample can clear protection granted to a client in the meantime.
+    @Synchronized private fun sampleNetwork(source: ProxyEngineController, run: Int): EngineStats {
+        val stats = source.snapshot()
+        if (run == generation.get() && engine.get() === source && stats.state == EngineState.RUNNING)
+            updateWakeLock(stats)
+        return stats
+    }
+    private fun updateWakeLock(stats: EngineStats) {
+        if (!wakePolicy.update(stats.activeConnections, stats.bytesUp, stats.bytesDown)) {
             networkWakeLock?.let { if (it.isHeld) it.release() }; return
         }
         val lock = networkWakeLock ?: getSystemService(PowerManager::class.java)

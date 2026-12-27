@@ -1036,6 +1036,24 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun backgroundingSshFormClearsPasswordAndConsent() {
+        render(state = TgProxyUiState(sshSetup = SshSetupUiState(phase = SshSetupPhase.READY, host = "192.0.2.10")))
+        compose.onNodeWithTag("nav_1").performClick()
+        scrollTo("routes_content", "ssh_password")
+        compose.onNodeWithTag("ssh_password").performTextReplacement("synthetic-ui-password")
+        scrollTo("routes_content", "ssh_registered_access")
+        compose.onNodeWithTag("ssh_registered_access").performClick().assertIsOn()
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        scrollTo("routes_content", "ssh_password")
+        assertEquals("", compose.onNodeWithTag("ssh_password").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        scrollTo("routes_content", "ssh_registered_access")
+        compose.onNodeWithTag("ssh_registered_access").assertIsOff()
+        scrollTo("routes_content", "ssh_deploy")
+        compose.onNodeWithTag("ssh_deploy").assertIsNotEnabled()
+    }
+
+    @Test
     fun leavingSshReadyScreenClearsPasswordAndPublicAccessConsent() {
         render(state = TgProxyUiState(sshSetup = SshSetupUiState(phase = SshSetupPhase.READY, host = "192.0.2.10")))
         compose.onNodeWithTag("nav_1").performClick()

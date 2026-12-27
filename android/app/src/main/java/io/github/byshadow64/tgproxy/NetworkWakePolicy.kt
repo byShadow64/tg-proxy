@@ -7,8 +7,23 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
     private var down = 0L
     private var until = 0L
     private var lastProgress: Long? = null
+    private var nextProbeAt = 0L
 
-    @Synchronized fun connectionOpened(count: Int) {
+    // Protect the first handoff from a sleeping client briefly. A port check or
+    // a stale entry must not renew this window, even if it reconnects in a loop.
+    @Synchronized fun pendingClient(count: Int): Boolean {
+        val now = nowMs()
+        if (count != 1 || active != 0 || now < nextProbeAt) return false
+        active = count
+        until = now + PROBE_WINDOW_MS
+        nextProbeAt = now + SETUP_WINDOW_MS
+        return true
+    }
+
+    @Synchronized fun hasClients() = active > 0
+
+    @Synchronized fun clientReady(count: Int) {
+        if (count <= 0) return
         active = count
         until = maxOf(until, nowMs() + SETUP_WINDOW_MS)
     }
@@ -42,13 +57,14 @@ internal class NetworkWakePolicy(private val nowMs: () -> Long) {
         else -> EMPTY_HEALTH_CHECK_MS
     }
 
-    @Synchronized fun reset() { active = 0; up = 0; down = 0; until = 0; lastProgress = null }
+    @Synchronized fun reset() { active = 0; up = 0; down = 0; until = 0; lastProgress = null; nextProbeAt = 0 }
     companion object {
         internal const val LIVE_SAMPLE_MS = 1_000L
         internal const val EMPTY_HEALTH_CHECK_MS = 60_000L
+        internal const val PROBE_WINDOW_MS = 3_000L
         internal const val SETUP_WINDOW_MS = 45_000L
-        internal const val TRANSFER_WINDOW_MS = 60_000L
-        internal const val SHORT_WINDOW_MS = 8_000L
+        internal const val TRANSFER_WINDOW_MS = 20_000L
+        internal const val SHORT_WINDOW_MS = 4_000L
         internal const val LOCK_TIMEOUT_MS = 65_000L
     }
 }

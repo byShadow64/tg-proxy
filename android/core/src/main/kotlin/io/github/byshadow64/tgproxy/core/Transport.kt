@@ -18,7 +18,7 @@ internal const val HANDSHAKE_TIMEOUT_MS = 15_000
 internal const val READ_TIMEOUT_MS = 120_000
 internal const val WRITE_TIMEOUT_MS = 30_000
 internal const val IDLE_WATCHDOG_MS = 5_000L
-private const val TLS_CHUNK_BYTES = 16 * 1024
+internal const val TLS_CHUNK_BYTES = 16 * 1024
 internal const val QUICK_ACK_BYTES = 4
 
 internal class ProtocolException : Exception()

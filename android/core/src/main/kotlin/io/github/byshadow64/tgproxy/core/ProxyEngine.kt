@@ -302,6 +302,7 @@ class ProxyEngine internal constructor(
                 val handshake = inspected.handshake
                 if (handshake == null) { emit(EventCode.INVALID_HANDSHAKE, stage = EngineStage.CLIENT_HANDSHAKE, handshakeFailure = inspected.failure); return }
                 if (!TelegramRelayPolicy.supportsDc(handshake.dc)) { emit(EventCode.UNSUPPORTED_DC); return }
+                emit(EventCode.CLIENT_READY, handshake)
                 val output = client.getOutputStream()
                 client.soTimeout = 0 // A quiet direction is normal while Telegram transfers on the other one.
                 val relay = Obfuscated2.relayInit(handshake)
@@ -411,6 +412,7 @@ class ProxyEngine internal constructor(
                 connected.send(relay)
                 relayWritten = true
                 upstream.add(connected)
+                val reply = ReplyBuffer(crypto.telegramDecrypt, crypto.clientEncrypt)
                 while (!io.closed) {
                     val readStart = if (selection != null && handshake.media) System.nanoTime() else 0L
                     val data = try {
@@ -444,9 +446,9 @@ class ProxyEngine internal constructor(
                             true
                         }
                     }
-                    val encrypted = crypto.clientEncrypt.update(crypto.telegramDecrypt.update(data))
+                    reply.encode(data)
                     try {
-                        io.operation("client-write", WRITE_TIMEOUT_MS) { output.write(encrypted); output.flush() }
+                        io.operation("client-write", WRITE_TIMEOUT_MS) { reply.writeTo(output); output.flush() }
                     } catch (_: java.io.IOException) {
                         // On seek the first sign of local cancellation may be a failed
                         // Quick ACK write, before the upload thread sees the reset.
