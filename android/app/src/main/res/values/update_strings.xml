@@ -17,7 +17,9 @@
   <string name="update_ready">Обновление проверено и готово к установке.</string>
   <string name="update_installing">Передаём обновление установщику Android…</string>
   <string name="update_confirm">Подтвердите установку в окне Android.</string>
-  <string name="update_network_error">Не удалось проверить или скачать обновление. Повторите позже; прокси продолжает работать.</string>
+  <string name="update_network_error">Не удалось получить обновление. Проверьте подключение и повторите попытку.</string>
+  <string name="update_tls_error">Не удалось установить защищённое соединение с сервером обновлений. Проверьте дату и время на устройстве или смените сеть.</string>
+  <string name="update_file_error">Не удалось сохранить обновление. Проверьте свободное место на устройстве.</string>
   <string name="update_verification_error">Обновление не прошло проверку. Установка заблокирована.</string>
   <string name="update_install_error">Установка не завершена. Повторите попытку.</string>
   <string name="update_notification_available">Откройте TG Proxy, чтобы скачать обновление.</string>

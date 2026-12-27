@@ -108,6 +108,81 @@ def _opener(response):
     return mock.Mock(return_value=opener)
 
 
+class ResumeDownloadTest(unittest.TestCase):
+    url = 'https://example.invalid/release'
+
+    @staticmethod
+    def response(body, *, size=7, status=200, extra=''):
+        stream = io.BytesIO((
+            f'HTTP/1.1 {status} Test\r\nContent-Length: {size}\r\n{extra}\r\n'
+        ).encode('ascii') + body)
+        response = HTTPResponse(mock.Mock(makefile=mock.Mock(return_value=stream)))
+        response.url = 'https://cdn.invalid/file'
+        response.begin()
+        return response
+
+    def test_partial_body_continues_at_exact_offset_with_one_deadline(self):
+        for failure in (None, ConnectionResetError(), TimeoutError(), IncompleteRead(b'')):
+            first = self.response(b'pay')
+            if failure is not None:
+                first.read1 = mock.Mock(side_effect=[b'pay', failure])
+            tail = self.response(b'load', size=4, status=206, extra='Content-Range: bytes 3-6/7\r\n')
+            progress = []
+            now = [0]
+
+            def open_part(request, **_):
+                if request == self.url:
+                    now[0] += 295
+                    return first
+                self.assertEqual(request.full_url, self.url)
+                self.assertEqual(request.get_header('Range'), 'bytes=3-')
+                return tail
+
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(update_check, '_open_response', side_effect=open_part) as opener, \
+                    mock.patch.object(update_check.time, 'monotonic', side_effect=lambda: now[0]):
+                path = update_check.download_asset(self.url, Path(directory), digest=DIGEST, size=7,
+                                                    progress=lambda n, _: progress.append(n))
+                self.assertEqual(path.read_bytes(), PAYLOAD)
+                self.assertTrue(first.closed and tail.closed)
+                self.assertEqual(opener.call_count, 2)
+                self.assertEqual(opener.call_args.kwargs, dict(timeout=5, response_timeout=5))
+                self.assertEqual(progress, sorted(progress))
+                self.assertEqual((progress[0], progress[-1]), (0, 7))
+
+    def test_ambiguous_mismatched_truncated_or_corrupt_suffix_never_becomes_an_installer(self):
+        header = 'Content-Range: bytes 3-6/7\r\n'
+        for status, size, body, extra in (
+            (200, 7, PAYLOAD, ''), (206, 4, b'load', ''), (206, 4, b'load', header * 2),
+            (206, 4, b'load', header.replace('3-6', '2-5')), (206, 4, b'load', header.replace('/7', '/8')),
+            (206, 4, b'load', header + 'Content-Encoding: gzip\r\n'),
+            (206, 4, b'load', header + 'Content-Length: 4\r\n'),
+            (206, 5, b'load', header), (206, 4, b'lo', header), (206, 4, b'LOAD', header),
+        ):
+            first = self.response(b'pay')
+            tail = self.response(body, size=size, status=status, extra=extra)
+            with self.subTest(status=status, size=size, extra=extra, body=body), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(update_check, '_open_response', side_effect=[first, tail]) as opener:
+                with self.assertRaises(update_check.DownloadIntegrityError):
+                    update_check.download_asset(self.url, Path(directory), digest=DIGEST, size=7)
+                self.assertEqual(opener.call_count, 2)
+                self.assertTrue(first.closed and tail.closed)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_no_retry_for_wrong_declared_size_or_untrusted_tls(self):
+        for tls in (False, True):
+            first = self.response(b'pay', size=7 if tls else 3)
+            if tls:
+                first.read1 = mock.Mock(side_effect=[b'pay', ssl.SSLError()])
+            with self.subTest(tls=tls), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(update_check, '_open_response', return_value=first) as opener:
+                with self.assertRaises(ssl.SSLError if tls else update_check.DownloadIntegrityError):
+                    update_check.download_asset(self.url, Path(directory), digest=DIGEST, size=7)
+                opener.assert_called_once()
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+
 class DownloadAssetTest(unittest.TestCase):
     def _download(self, response, digest=DIGEST):
         with tempfile.TemporaryDirectory() as tmp:

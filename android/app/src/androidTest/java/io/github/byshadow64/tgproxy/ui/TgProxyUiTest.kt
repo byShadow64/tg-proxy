@@ -6,6 +6,8 @@ import android.os.Build
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.requiredSize
@@ -114,6 +116,8 @@ class TgProxyUiTest {
         render(actions = TgProxyActions(onStart = { starts++ }, onOpenTelegram = { opens++ }, onCopyTelegramLink = { copies++ }), dark = false)
 
         compose.onNodeWithText(text(R.string.ui_status_stopped)).assertIsDisplayed()
+        compose.onNodeWithTag("network_state").assertTextContains(text(R.string.ui_network_unknown))
+        compose.onNodeWithTag("connection_controls").assertIsDisplayed()
         captureReview("overview-light", "Overview with fake STOPPED state", theme = "light")
         compose.onNodeWithTag("proxy_action").assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals(1, starts) }
@@ -168,9 +172,11 @@ class TgProxyUiTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         compose.onNodeWithTag("telegram_reply").assertTextContains(context.getString(R.string.connection_reply_hours, 1))
         compose.runOnIdle { state = state.copy(connection = ConnectionAvailability.OFFLINE) }
+        compose.onNodeWithTag("network_state").assertTextContains(text(R.string.ui_network_offline))
         compose.onNodeWithTag("telegram_reply").assertDoesNotExist()
         compose.onNodeWithText(text(R.string.connection_offline_body)).assertIsDisplayed()
         compose.runOnIdle { state = state.copy(connection = ConnectionAvailability.AVAILABLE, metrics = UiMetrics()) }
+        compose.onNodeWithTag("network_state").assertTextContains(text(R.string.ui_network_available))
         compose.onNodeWithTag("telegram_reply").assertTextContains(text(R.string.connection_waiting))
     }
 
@@ -535,6 +541,22 @@ class TgProxyUiTest {
     }
 
     @Test
+    fun edgeToEdgePagesStayAboveSystemNavigationButExtendUnderTheGlassTabs() {
+        compose.activityRule.scenario.onActivity { it.enableEdgeToEdge() }
+        render(localeTag = "ru")
+        compose.onNodeWithTag("nav_3").performClick().assertIsSelected()
+        val page = compose.onNodeWithTag("tab_pages").fetchSemanticsNode().boundsInWindow
+        val rail = compose.onNodeWithTag("glass_tab_track").fetchSemanticsNode().boundsInWindow
+        compose.activityRule.scenario.onActivity {
+            val decor = it.window.decorView
+            val bars = requireNotNull(ViewCompat.getRootWindowInsets(decor))
+                .getInsets(WindowInsetsCompat.Type.navigationBars())
+            assertTrue("System navigation overlaps content", page.bottom <= decor.height - bars.bottom + 1)
+            assertTrue("Tab bar no longer floats above the page", page.bottom >= rail.bottom)
+        }
+    }
+
+    @Test
     fun leavingRoutesReleasesEditorFocusButKeepsTheDraft() {
         compose.activityRule.scenario.onActivity {
             it.enableEdgeToEdge()
@@ -813,6 +835,8 @@ class TgProxyUiTest {
         )))
         compose.onNodeWithTag("nav_2").performClick()
         compose.onNodeWithTag("journal_event_3").assertIsDisplayed()
+        compose.onNodeWithTag("journal_event_3").assertTextContains("10:00:02")
+            .assertTextContains("ui-error-event").assertTextContains(text(R.string.ui_event_error))
         captureReview("journal", "Journal with three synthetic INFO, WARNING and ERROR events")
 
         compose.onNodeWithTag("journal_filter_3").performClick().assertIsSelected()

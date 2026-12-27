@@ -24,6 +24,7 @@ internal class ServiceNetworkMonitor(
     )
 
     private var registration: DefaultNetworkSource.Listener? = null
+    private var generation = 0L
     private var known = false
     private var network: Any? = null
     private var path: DefaultNetworkPath? = null
@@ -39,26 +40,41 @@ internal class ServiceNetworkMonitor(
         unavailable: () -> Unit,
         wait: suspend (Long) -> Unit = { delay(it) },
     ) {
-        if (start()) return
+        val run = synchronized(this) {
+            if (start()) return
+            generation
+        }
         unavailable()
         for (pause in longArrayOf(1_000, 4_000, 16_000)) {
             wait(pause)
-            if (start()) return
+            synchronized(this) {
+                if (generation != run || start()) return
+            }
         }
     }
 
     @Synchronized fun start(): Boolean {
         if (registration != null) return true
-        // Sampling before registration means its normal initial onAvailable callback
-        // does not reset healthy sessions. A failed sample is only an unknown baseline.
-        known = try { network = source.current(); true } catch (_: Exception) { network = null; false }
+        // Keep the first known network across registration failures. A new
+        // sample after a retry may already be on the other side of a handoff.
+        val retry = known
+        val original = network
+        try {
+            network = source.current()
+            known = true
+        } catch (_: Exception) {
+            // A failed sample is not a disconnect.
+        }
+        val hadBaseline = known
+        val baseline = if (retry) original else network
+        var registering = true
         val next = object : DefaultNetworkSource.Listener {
             override val observesPath = true
 
             override fun onAvailable(network: Any) = synchronized(this@ServiceNetworkMonitor) {
                 if (registration !== this) return@synchronized
                 val replaced = this@ServiceNetworkMonitor.network != network
-                val notify = known && replaced
+                val notify = !registering && known && replaced
                 known = true
                 this@ServiceNetworkMonitor.network = network
                 if (replaced) clearPath()
@@ -69,7 +85,7 @@ internal class ServiceNetworkMonitor(
                 if (registration !== this || !known || this@ServiceNetworkMonitor.network != network) return@synchronized
                 this@ServiceNetworkMonitor.network = null
                 clearPath()
-                changed(NetworkChange.RECONNECT_SESSIONS)
+                if (!registering) changed(NetworkChange.RECONNECT_SESSIONS)
             }
 
             override fun onPathChanged(network: Any, path: DefaultNetworkPath) = synchronized(this@ServiceNetworkMonitor) {
@@ -127,15 +143,18 @@ internal class ServiceNetworkMonitor(
         registration = next
         try { source.register(next) }
         catch (_: Exception) {
-            registration = null; known = false; network = null; legacyIdle = false
+            registration = null; known = hadBaseline; network = baseline; legacyIdle = false
             clearPath()
             runCatching { source.unregister(next) }
             return false
         }
+        registering = false
+        if (hadBaseline && baseline != network) changed(NetworkChange.RECONNECT_SESSIONS)
         return true
     }
 
     @Synchronized fun stop() {
+        generation++
         val previous = registration
         registration = null; known = false; network = null; legacyIdle = false
         clearPath()

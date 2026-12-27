@@ -78,6 +78,83 @@ def test_observer_coalesces_bursts_filters_noise_and_distinguishes_reconnect():
         assert len(events) == 5
 
 
+@pytest.mark.parametrize('initial, resumed, final, expected', [
+    (network._UNKNOWN, False, (1, 2, 3), (True, False)),
+    ((1, 2, 3), True, (1, 2, 3), (True, False)),
+    ((1, 2, 3), False, (2, 5, 6), (True, True)),
+    ((1, 2, 3), True, None, (False, False)),
+])
+def test_inconclusive_route_recovers_without_second_notification(initial, resumed, final, expected):
+    observed = []
+
+    def changed(*args):
+        observed.append(args)
+        observer.stop()
+
+    observer = network._Observer(changed)
+    if initial is not network._UNKNOWN:
+        observer.signal(resumed)
+        observer.deadline = 0
+    with (patch.object(network, '_RETRY_DELAYS', (0, 0, 0)),
+          patch.object(network, '_route', side_effect=[initial, network._UNKNOWN, final]) as sample):
+        thread = threading.Thread(target=observer._listen, args=(None,), daemon=True)
+        thread.start()
+        thread.join(1)
+        observer.stop()
+        thread.join(1)
+        assert observed == [expected]
+        assert sample.call_count == 3
+
+
+def test_wake_can_report_loss_then_recover_even_without_a_second_signal():
+    observed = []
+
+    def changed(online, replaced):
+        observed.append((online, replaced))
+        if online:
+            observer.stop()
+
+    observer = network._Observer(changed)
+    with (patch.object(network, '_RETRY_DELAYS', (0, 0, 0)),
+          patch.object(network, '_SETTLE', 0),
+          patch.object(network, '_route', side_effect=[(1, 2, 3), None, None, (2, 3, 4)])):
+        observer.signal(True)
+        thread = threading.Thread(target=observer._listen, args=(None,), daemon=True)
+        thread.start()
+        thread.join(1)
+        observer.stop()
+        thread.join(1)
+        assert observed == [(False, False), (True, True)]
+
+
+def test_route_retries_are_bounded_and_stop_interrupts_wait():
+    observer = network._Observer(Mock())
+    waiting = threading.Event()
+    waits = []
+    original = observer.wake.wait_for
+
+    def wait_for(predicate, timeout=None):
+        waits.append(timeout)
+        if timeout is None:
+            waiting.set()
+        return original(predicate, timeout)
+
+    with (patch.object(network, '_RETRY_DELAYS', (0, 0, 0)),
+          patch.object(observer.wake, 'wait_for', wait_for),
+          patch.object(network, '_route', return_value=network._UNKNOWN) as sample):
+        thread = threading.Thread(target=observer._listen, args=(None,), daemon=True)
+        thread.start()
+        try:
+            assert waiting.wait(1)
+            assert waits == [0, 0, 0, None]
+            assert sample.call_count == 4
+            observer.changed.assert_not_called()
+        finally:
+            observer.stop()
+            thread.join(1)
+        assert not thread.is_alive()
+
+
 def test_continuous_notifications_cannot_defer_refresh_forever():
     observer = network._Observer(Mock())
     with patch.object(network, 'time') as clock:

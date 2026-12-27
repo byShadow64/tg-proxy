@@ -3,7 +3,11 @@ package io.github.byshadow64.tgproxy.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -13,9 +17,14 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.TextFieldColors
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -34,7 +43,6 @@ import io.github.byshadow64.tgproxy.ui.theme.LocalGlass
 @Composable
 internal fun Modifier.glassAtmosphere(): Modifier {
     val colors = MaterialTheme.colorScheme
-    val dark = colors.background.luminance() < 0.42f
     val base = colors.background
     val glass = LocalGlass.current
     val topGlow = glass.topGlow
@@ -53,20 +61,10 @@ internal fun Modifier.glassAtmosphere(): Modifier {
             center = Offset(0.85f * size.width, size.height),
             radius = span * 0.48f,
         )
-        val clear = glass.band.copy(alpha = 0f)
-        val light = glass.band.copy(alpha = if (dark) 0.20f else 0.42f)
-        val bands = Brush.linearGradient(
-            0.08f to clear, 0.22f to light, 0.24f to clear,
-            0.66f to clear, 0.76f to light, 0.79f to clear,
-            0.855f to clear, 0.905f to light, 0.917f to clear,
-            start = Offset.Zero,
-            end = Offset(span * 0.52f, span * 0.92f),
-        )
         onDrawBehind {
             drawRect(base)
             drawRect(top)
             drawRect(bottom)
-            drawRect(bands)
         }
     }
 }
@@ -82,84 +80,37 @@ internal fun Modifier.glassSurface(
     val colors = MaterialTheme.colorScheme
     val dark = colors.background.luminance() < 0.42f
     val base = if (inset) colors.surfaceContainerHigh else colors.surface
-    val body = when {
-        tint == Color.Unspecified -> base
-        dark -> lerp(base, tint, 0.10f)
-        tint == colors.primary -> colors.primaryContainer
-        tint == colors.secondary -> colors.secondaryContainer
-        tint == colors.error -> colors.errorContainer
-        else -> lerp(base, tint, 0.08f)
-    }
     val glass = LocalGlass.current
-    val highlight = when {
-        primaryAction -> glass.actionGlint
-        !dark -> Color.White
-        tint != Color.Unspecified -> tint
-        else -> glass.rim
-    }
+    val accent = if (tint == Color.Unspecified) colors.outline else tint
+    val body = if (tint == Color.Unspecified) base else lerp(base, tint, if (dark) 0.075f else 0.045f)
     return clip(RoundedCornerShape(radius)).drawWithCache {
         if (size.minDimension <= 0f) return@drawWithCache onDrawWithContent { drawContent() }
         val opacity = when {
             modal -> 1f
-            dark -> if (inset) 0.78f else 0.61f
-            inset -> 0.88f
-            else -> 0.84f
+            inset -> 0.90f
+            dark -> 0.78f
+            else -> 0.86f
         }
-        val fill = if (primaryAction && !dark) {
-            Brush.verticalGradient(glass.action)
-        } else if (primaryAction) {
-            val stops = glass.action
-            Brush.verticalGradient(
-                0f to stops[0], 0.17f to stops[1], 0.51f to stops[2],
-                0.83f to stops[3], 1f to stops[4],
-            )
-        } else {
-            Brush.verticalGradient(
-                0f to lerp(body, Color.White, if (dark) 0.12f else 0.38f).copy(alpha = opacity),
-                0.16f to body.copy(alpha = opacity),
-                0.78f to lerp(body, if (dark) Color.Black else colors.background, 0.24f).copy(alpha = opacity),
-                1f to body.copy(alpha = opacity),
-            )
-        }
-        val glossColor = if (!dark && primaryAction) glass.actionGloss
-            else Color.White.copy(alpha = if (dark) 0.29f else 0.58f)
-        val glintColor = if (!dark && primaryAction) glass.actionGlint
-            else highlight.copy(alpha = if (dark) 0.48f else 0.54f)
-        val gloss = Brush.radialGradient(
-            listOf(glossColor, glossColor.copy(alpha = 0f)),
-            Offset(size.width * 0.14f, 0f),
-            (size.minDimension * 0.65f).coerceAtMost(54.dp.toPx()),
+        val fill = if (primaryAction) Brush.verticalGradient(glass.action) else Brush.linearGradient(
+            listOf(
+                lerp(body, Color.White, if (dark) 0.025f else 0.14f).copy(alpha = opacity),
+                body.copy(alpha = opacity),
+            ),
+            start = Offset.Zero, end = Offset(size.width * 0.65f, size.height),
         )
-        val caustic = Brush.radialGradient(
-            listOf(glintColor, glintColor.copy(alpha = 0f)),
-            Offset(size.width * 0.96f, size.height * 1.03f),
-            (size.minDimension * 0.69f).coerceAtMost(78.dp.toPx()),
-        )
-        val white = Color.White
-        // Keep the upper reflection but define the lower edge against the pale window.
-        val edgeColor = when {
-            dark -> highlight
-            primaryAction -> colors.primary
-            tint != Color.Unspecified -> tint
-            else -> colors.outline
-        }
         val rim = Brush.linearGradient(
-            0f to white, 0.10f to white.copy(alpha = 0.89f),
-            0.30f to edgeColor.copy(alpha = if (dark) 0.37f else 0.24f),
-            0.68f to edgeColor.copy(alpha = if (dark) 0.20f else 0.34f),
-            0.89f to edgeColor.copy(alpha = if (dark) 0.81f else 0.42f),
-            1f to if (dark) white else edgeColor.copy(alpha = 0.24f),
+            0f to Color.White.copy(alpha = if (dark || primaryAction) 0.24f else 0.97f),
+            0.4f to accent.copy(alpha = if (dark) 0.19f else 0.14f),
+            1f to accent.copy(alpha = if (dark) 0.28f else 0.24f),
             start = Offset.Zero, end = Offset(size.width, size.height),
         )
-        val line = (if (primaryAction) 1.25.dp else 0.9.dp).toPx().coerceAtMost(size.minDimension)
+        val line = 0.8.dp.toPx().coerceIn(1f, size.minDimension)
         val edge = Offset(line / 2f, line / 2f)
         val edgeSize = Size(size.width - line, size.height - line)
         val corner = CornerRadius((radius.toPx().coerceAtMost(size.minDimension / 2f) - edge.x).coerceAtLeast(0f))
         val outline = Stroke(line)
         onDrawWithContent {
             drawRect(fill)
-            drawRect(gloss)
-            drawRect(caustic)
             drawContent()
             drawRoundRect(rim, topLeft = edge, size = edgeSize, cornerRadius = corner, style = outline)
         }
@@ -177,25 +128,18 @@ internal fun GlassButton(
 ) {
     val colors = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    val radius = 16.dp
+    val radius = 14.dp
     val shape = RoundedCornerShape(radius)
-    val dark = colors.background.luminance() < 0.42f
-    val surface = if (enabled) modifier.glassSurface(
-        radius, tint = if (!dark && !primary) colors.primary else Color.Unspecified,
-        inset = true, primaryAction = primary,
-    ) else modifier
+    val surface = if (enabled) modifier.glassSurface(radius, inset = true, primaryAction = primary)
+        else modifier
     Button(
         onClick = onClick, enabled = enabled, shape = shape,
         modifier = surface.heightIn(min = 48.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = Color.Transparent,
-            contentColor = when {
-                dark -> if (primary) Color.White else colors.onSurface
-                primary -> colors.onPrimary
-                else -> colors.onPrimaryContainer
-            },
-            disabledContentColor = if (dark) colors.onSurface.copy(alpha = 0.58f) else glass.disabledInk,
-            disabledContainerColor = if (dark) colors.onSurface.copy(alpha = 0.08f) else glass.disabledFill,
+            contentColor = if (primary) colors.onPrimary else colors.onSurface,
+            disabledContentColor = glass.disabledInk,
+            disabledContainerColor = glass.disabledFill,
         ),
         elevation = null,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -218,10 +162,10 @@ internal fun GlassPanel(
 internal fun GlassAlertDialog(
     onDismissRequest: () -> Unit,
     confirmButton: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
     dismissButton: @Composable (() -> Unit)? = null,
     title: @Composable (() -> Unit)? = null,
     text: @Composable (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
 ) {
     val resources = LocalResources.current
     fun localized(content: @Composable () -> Unit): @Composable () -> Unit =
@@ -243,7 +187,7 @@ internal fun GlassAlertDialog(
 internal fun glassFieldColors(): TextFieldColors {
     val colors = MaterialTheme.colorScheme
     val glass = LocalGlass.current
-    if (colors.background.luminance() >= 0.42f) return OutlinedTextFieldDefaults.colors(
+    return OutlinedTextFieldDefaults.colors(
         focusedContainerColor = colors.surfaceContainerLowest,
         unfocusedContainerColor = colors.surfaceContainerLow,
         disabledContainerColor = glass.disabledFill,
@@ -255,12 +199,17 @@ internal fun glassFieldColors(): TextFieldColors {
         unfocusedLabelColor = colors.onSurfaceVariant,
         focusedLabelColor = colors.primary,
     )
-    val fill = colors.surfaceContainerHigh.copy(alpha = 0.42f)
-    return OutlinedTextFieldDefaults.colors(
-        focusedContainerColor = fill,
-        unfocusedContainerColor = fill,
-        disabledContainerColor = fill.copy(alpha = 0.23f),
-        errorContainerColor = fill,
-        unfocusedBorderColor = colors.outline,
-    )
+}
+
+@Composable
+internal fun SwitchRow(label: String, tag: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp)).testTag(tag)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, Modifier.weight(1f).padding(end = 8.dp), style = MaterialTheme.typography.titleSmall,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else LocalGlass.current.disabledInk)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
 }

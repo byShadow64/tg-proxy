@@ -3,6 +3,7 @@ package io.github.byshadow64.tgproxy.core
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.Socket
@@ -57,16 +58,33 @@ class HttpsUpdateTransport internal constructor(
             if (!Files.isDirectory(parent) || Files.isSymbolicLink(parent) || parent.toRealPath() != parent || Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw UpdateException(UpdateFailureCode.FILE)
             temporary = Files.createTempFile(parent, "tg-update-", ".part").toFile()
             val digest = MessageDigest.getInstance("SHA-256")
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(downloadTimeoutMs.toLong())
             FileOutputStream(temporary).use { output ->
-                get(manifest.apkPath, AndroidUpdateProtocol.MAX_APK_BYTES, manifest.size, downloadTimeoutMs, cancel) { input, length, check ->
-                    var received = 0L
-                    progress(0, length)
-                    copy(input, length, check) { bytes, size ->
-                        output.write(bytes, 0, size); digest.update(bytes, 0, size); received += size
-                        progress(received, length)
+                var received = 0L
+                fun transfer() {
+                    get(manifest.apkPath, AndroidUpdateProtocol.MAX_APK_BYTES, manifest.size, downloadTimeoutMs,
+                        cancel, received, deadline) { input, length, check ->
+                        if (received == 0L) progress(0, manifest.size)
+                        copy(input, length, check) { bytes, size ->
+                            try { output.write(bytes, 0, size) }
+                            catch (_: IOException) { throw UpdateException(UpdateFailureCode.FILE) }
+                            digest.update(bytes, 0, size)
+                            received += size
+                            progress(received, manifest.size)
+                        }
+                        check()
+                        try { output.fd.sync() }
+                        catch (_: IOException) { throw UpdateException(UpdateFailureCode.FILE) }
                     }
-                    check()
-                    output.fd.sync()
+                }
+                try { transfer() }
+                catch (failure: UpdateException) {
+                    // The signed path identifies immutable bytes. Continue once in
+                    // this file only, with the original digest and deadline.
+                    if (received !in 1 until manifest.size || System.nanoTime() >= deadline ||
+                        (failure.code != UpdateFailureCode.NETWORK && failure.code != UpdateFailureCode.TIMEOUT)
+                    ) throw failure
+                    transfer()
                 }
             }
             val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -81,11 +99,14 @@ class HttpsUpdateTransport internal constructor(
         finally { temporary?.delete() }
     }
 
-    private fun get(path: String, maximum: Long, expected: Long?, timeoutMs: Int, cancel: () -> Boolean, consume: (InputStream, Long, () -> Unit) -> Unit) {
+    private fun get(
+        path: String, maximum: Long, expected: Long?, timeoutMs: Int, cancel: () -> Boolean,
+        offset: Long = 0, deadline: Long = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong()),
+        consume: (InputStream, Long, () -> Unit) -> Unit,
+    ) {
         val io = SessionIo()
         val expired = AtomicBoolean(false)
         val cancelled = AtomicBoolean(false)
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
         fun check() {
             if (cancel() || cancelled.get() || Thread.currentThread().isInterrupted) throw UpdateException(UpdateFailureCode.CANCELLED)
             if (expired.get() || System.nanoTime() >= deadline) throw UpdateException(UpdateFailureCode.TIMEOUT)
@@ -111,10 +132,12 @@ class HttpsUpdateTransport internal constructor(
             current.setRequestProperty("Accept-Encoding", "identity")
             current.setRequestProperty("Cache-Control", "no-cache, no-store")
             current.setRequestProperty("Connection", "close")
+            if (offset > 0) current.setRequestProperty("Range", "bytes=$offset-")
             check()
-            if (current.responseCode != 200) throw UpdateException(UpdateFailureCode.HTTP)
+            val status = if (offset > 0) 206 else 200
+            if (current.responseCode != status) throw UpdateException(UpdateFailureCode.HTTP)
             check()
-            val length = headers(current, maximum, expected)
+            val length = headers(current, maximum, expected, offset)
             current.inputStream.use { input ->
                 consume(input, length, ::check)
             }
@@ -135,7 +158,7 @@ class HttpsUpdateTransport internal constructor(
         }
     }
 
-    private fun headers(connection: HttpsURLConnection, maximum: Long, expected: Long?): Long {
+    private fun headers(connection: HttpsURLConnection, maximum: Long, expected: Long?, offset: Long): Long {
         var total = 0
         val headers = mutableMapOf<String, String>()
         for ((rawName, values) in connection.headerFields) {
@@ -154,7 +177,9 @@ class HttpsUpdateTransport internal constructor(
         if ("transfer-encoding" in headers || headers["content-encoding"]?.lowercase(Locale.ROOT) !in setOf(null, "identity")) throw UpdateException(UpdateFailureCode.HTTP)
         val lengthText = headers["content-length"] ?: throw UpdateException(UpdateFailureCode.HTTP)
         val length = lengthText.takeIf { it.matches(Regex("[0-9]{1,10}")) }?.toLongOrNull() ?: throw UpdateException(UpdateFailureCode.HTTP)
-        if (length !in 1..maximum || expected != null && length != expected) throw UpdateException(UpdateFailureCode.SIZE)
+        val range = if (offset > 0 && expected != null) "bytes $offset-${expected - 1}/$expected" else null
+        if (headers["content-range"] != range) throw UpdateException(UpdateFailureCode.HTTP)
+        if (length !in 1..(maximum - offset) || expected != null && length != expected - offset) throw UpdateException(UpdateFailureCode.SIZE)
         return length
     }
 
@@ -185,7 +210,7 @@ class HttpsUpdateTransport internal constructor(
         while (remaining > 0) {
             check()
             val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
-            if (count < 0) throw UpdateException(UpdateFailureCode.SIZE)
+            if (count < 0) throw UpdateException(UpdateFailureCode.NETWORK)
             if (count == 0) continue
             check(); write(buffer, count); remaining -= count
         }

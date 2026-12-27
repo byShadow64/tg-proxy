@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import io.github.byshadow64.tgproxy.core.AndroidUpdateManifest
 import io.github.byshadow64.tgproxy.core.AndroidUpdateChannel
@@ -74,8 +75,12 @@ internal fun UpdateUiState.transferFailed(code: UpdateFailureCode?, cachedPhase:
     return copy(
         phase = phase,
         bytes = if (phase == UpdatePhase.READY) total else 0,
-        errorRes = if (code.isTransientConnectionFailure || code == UpdateFailureCode.HTTP)
-            R.string.update_network_error else R.string.update_verification_error,
+        errorRes = when (code) {
+            UpdateFailureCode.NETWORK, UpdateFailureCode.TIMEOUT, UpdateFailureCode.HTTP -> R.string.update_network_error
+            UpdateFailureCode.TLS -> R.string.update_tls_error
+            UpdateFailureCode.FILE -> R.string.update_file_error
+            else -> R.string.update_verification_error
+        },
     )
 }
 
@@ -281,8 +286,14 @@ object UpdateManager {
                 val previous = manifest
                 if (previous?.sha256 != candidate.sha256) discardApk()
                 val temp = File(directory, "manifest.tmp")
-                temp.writeBytes(candidate.encoded())
-                kotlin.check(temp.renameTo(metadata))
+                try {
+                    temp.writeBytes(candidate.encoded())
+                    if (!temp.renameTo(metadata)) throw UpdateException(UpdateFailureCode.FILE)
+                } catch (_: java.io.IOException) {
+                    throw UpdateException(UpdateFailureCode.FILE)
+                } finally {
+                    temp.delete()
+                }
                 manifest = candidate
                 show(candidate, UpdatePhase.AVAILABLE)
                 keepCachedAction = true
@@ -332,8 +343,15 @@ object UpdateManager {
         }
         kotlin.check(!cancelled())
         mutable.update { it.copy(phase = UpdatePhase.DOWNLOADING, bytes = 0, total = candidate.size, errorRes = 0) }
+        var lastProgress = SystemClock.elapsedRealtime()
         HttpsUpdateTransport(channel).download(candidate, apk, ::cancelled) { received, total ->
-            mutable.update { it.copy(bytes = received, total = total) }
+            // A TLS record can be much smaller than the copy buffer. Keep
+            // cancellation checks per read, but coalesce intermediate UI work.
+            val now = SystemClock.elapsedRealtime()
+            if (received == total || now - lastProgress >= 100) {
+                lastProgress = now
+                mutable.update { it.copy(bytes = received, total = total) }
+            }
         }
         mutable.update { it.copy(phase = UpdatePhase.VERIFYING) }
         try {

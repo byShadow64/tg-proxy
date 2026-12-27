@@ -101,13 +101,18 @@ class UpdatePolicyTest {
     @Test fun verificationAndHttpFailuresKeepTheCachedActionsUnavailable() {
         val checking = UpdateUiState(phase = UpdatePhase.CHECKING, bytes = 1024, total = 1024)
         for (code in listOf(UpdateFailureCode.INVALID_METADATA, UpdateFailureCode.SIGNATURE,
-            UpdateFailureCode.HASH, UpdateFailureCode.SIZE, UpdateFailureCode.TLS, UpdateFailureCode.HTTP)
+            UpdateFailureCode.HASH, UpdateFailureCode.SIZE, UpdateFailureCode.TLS, UpdateFailureCode.HTTP, UpdateFailureCode.FILE)
         ) {
             val failed = checking.transferFailed(code, UpdatePhase.READY)
             assertEquals(code.name, UpdatePhase.ERROR, failed.phase)
             assertEquals(0L, failed.bytes)
             assertEquals(
-                if (code == UpdateFailureCode.HTTP) R.string.update_network_error else R.string.update_verification_error,
+                when (code) {
+                    UpdateFailureCode.HTTP -> R.string.update_network_error
+                    UpdateFailureCode.TLS -> R.string.update_tls_error
+                    UpdateFailureCode.FILE -> R.string.update_file_error
+                    else -> R.string.update_verification_error
+                },
                 failed.errorRes,
             )
         }
