@@ -31,6 +31,14 @@ class Upgrade021InstrumentedTest {
                                 val sha256: String, val nextCode: Long = code + 1)
     private val args get() = InstrumentationRegistry.getArguments()
     private val release get() = when {
+        args.containsKey("stable1114Phase") -> Baseline(
+            "stable1114", 69L, "1.1.13", "1.1.14",
+            "81d1adb71c227ca1a03988d071c53e259e6b9b7ec66ae3b8e1389f677a503088", nextCode = 71,
+        )
+        args.containsKey("devToStable1114Phase") -> Baseline(
+            "devToStable1114", 70L, "0.1.53-dev", "1.1.14",
+            "d73351419b4701998ab520f593dbe6c564f6b16d9966740856e2f1e9acf8167d",
+        )
         args.containsKey("stable1113Phase") -> Baseline(
             "stable1113", 67L, "1.1.12", "1.1.13",
             "76c4474deaac2bc2c81acc6317b9ca4960188b32013e5ca67a2870839613c9db", nextCode = 69,
@@ -256,6 +264,7 @@ class Upgrade021InstrumentedTest {
         "stable1111", "devToStable1111",
         "stable1113", "devToStable1113",
         "stable1112", "devToStable1112",
+        "stable1114", "devToStable1114",
     )
     private val checkSavedHelper get() = testId in setOf(
         "upgrade042", "upgrade043", "upgrade044", "upgrade045", "upgrade046", "stableToDev046",
