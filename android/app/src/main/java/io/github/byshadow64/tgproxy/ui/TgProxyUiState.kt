@@ -127,6 +127,7 @@ data class TgProxyUiState(
     val pendingApply: Boolean = false,
     val rejectedDraft: ProxySettingsUi? = null,
     val helperRecoveryId: Long? = null,
+    val helperUnavailable: Boolean = false,
     val checkingHelper: Boolean = false,
     val connectionCheck: ConnectionCheck? = null,
     val isSaving: Boolean = false,

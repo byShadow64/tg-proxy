@@ -13,7 +13,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($Stable -and -not $Delivery) { throw '-Stable requires -Delivery.' }
-if ($Delivery -and !$Stable) { throw 'Use -Delivery -Stable on main. For Dev check out codex/android-dev-0.1.53 first.' }
+if ($Delivery -and !$Stable) { throw 'Use -Delivery -Stable on main. For Dev check out codex/android-dev-0.1.54 first.' }
 
 if ($DeviceTests -and [string]::IsNullOrWhiteSpace($Serial)) {
     throw '-DeviceTests requires an explicit -Serial emulator-5584.'
@@ -210,10 +210,10 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Delivery APK native libraries are not 16 KiB ZIP aligned.' }
         Confirm-DeliveryNativeLibraries $apk $deliveryJni
         $identity = & (Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/aapt.exe') dump badging $apk
-        if ($LASTEXITCODE -ne 0 -or $identity[0] -notmatch "^package: name='io.github.byshadow64.tgproxy' versionCode='69' versionName='1\.1\.13'") {
+        if ($LASTEXITCODE -ne 0 -or $identity[0] -notmatch "^package: name='io.github.byshadow64.tgproxy' versionCode='71' versionName='1\.1\.14'") {
             throw 'Unexpected package or version for Android Stable.'
         }
-        Copy-Item -LiteralPath $apk -Destination (Join-Path (Split-Path -Parent $apk) 'TGProxyAndroid-1.1.13.apk')
+        Copy-Item -LiteralPath $apk -Destination (Join-Path (Split-Path -Parent $apk) 'TGProxyAndroid-1.1.14.apk')
     }
     if ($DeviceTests) {
         $deviceTasks = @(":app:connected${variant}AndroidTest", '-Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true')

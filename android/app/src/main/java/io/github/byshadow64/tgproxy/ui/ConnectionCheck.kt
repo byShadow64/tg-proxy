@@ -12,6 +12,9 @@ enum class ConnectionCheck(val message: Int) {
     MEDIA_FAILED(R.string.check_media),
     NO_REPLY(R.string.check_no_reply),
     HELPER(R.string.check_helper),
+    HELPER_CONNECT(R.string.check_helper_connect),
+    HELPER_TLS(R.string.check_helper_tls),
+    HELPER_ACCESS(R.string.check_helper_access),
     PASSED(R.string.check_passed);
 
     companion object {
@@ -21,6 +24,12 @@ enum class ConnectionCheck(val message: Int) {
             chat == Result.LOCAL_UNAVAILABLE || media == Result.LOCAL_UNAVAILABLE -> LOCAL
             chat == Result.REPLY -> MEDIA_FAILED
             media == Result.REPLY -> CHAT_FAILED
+            helperOnly && chat == media -> when (chat) {
+                Result.HELPER_CONNECT -> HELPER_CONNECT
+                Result.HELPER_TLS -> HELPER_TLS
+                Result.HELPER_ACCESS -> HELPER_ACCESS
+                else -> HELPER
+            }
             helperOnly -> HELPER
             else -> NO_REPLY
         }

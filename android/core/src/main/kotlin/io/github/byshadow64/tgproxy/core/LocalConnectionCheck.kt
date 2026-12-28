@@ -8,18 +8,30 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /** One anonymous Telegram request through the running listener. No account or file is used. */
 object LocalConnectionCheck {
-    enum class Result { REPLY, LOCAL_UNAVAILABLE, NO_REPLY, CANCELLED }
+    enum class Result { REPLY, LOCAL_UNAVAILABLE, HELPER_CONNECT, HELPER_TLS, HELPER_ACCESS, NO_REPLY, CANCELLED }
+
+    // Match only the two ends of the same loopback socket. Concurrent Telegram
+    // sessions and the other probe cannot supply a failure for this check.
+    private data class Ports(val listener: Int, val client: Int)
+    private class Probe { @Volatile var session: SessionIo? = null }
+    private val pending = ConcurrentHashMap<Ports, Probe>()
+
+    internal fun helperSetup(client: Socket, session: SessionIo) {
+        if (pending.isNotEmpty()) pending.remove(Ports(client.localPort, client.port))?.session = session
+    }
 
     fun check(port: Int, secretHex: String, media: Boolean, cancelled: () -> Boolean): Result =
         check(port, secretHex, media, 10_000, cancelled)
 
     internal fun check(port: Int, secretHex: String, media: Boolean, timeoutMs: Int, cancelled: () -> Boolean): Result {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
-        var connected = false
+        val probe = Probe()
+        var ports: Ports? = null
         fun remaining(): Int {
             val nanos = deadline - System.nanoTime()
             if (nanos <= 0 || cancelled()) throw SocketTimeoutException()
@@ -31,7 +43,9 @@ object LocalConnectionCheck {
                 Socket().use { socket ->
                     val address = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
                     socket.connect(InetSocketAddress(address, port), remaining())
-                    connected = true
+                    // Register before writing the header. The listener claims the
+                    // entry only after validating it, before dialing the Helper.
+                    ports = Ports(port, socket.localPort).also { pending[it] = probe }
                     val init = Obfuscated2.localProbeInit(media, secret)
                     fun cipher(key: ByteArray): StreamCipher {
                         val digest = MessageDigest.getInstance("SHA-256")
@@ -67,9 +81,16 @@ object LocalConnectionCheck {
         } catch (_: Exception) {
             when {
                 cancelled() -> Result.CANCELLED
-                !connected -> Result.LOCAL_UNAVAILABLE
-                else -> Result.NO_REPLY
+                ports == null -> Result.LOCAL_UNAVAILABLE
+                else -> when (probe.session?.failureStage) {
+                    EngineStage.CONNECT, EngineStage.DNS -> Result.HELPER_CONNECT
+                    EngineStage.TLS -> Result.HELPER_TLS
+                    EngineStage.HELPER_LEASE, EngineStage.HELPER_AUTH -> Result.HELPER_ACCESS
+                    else -> Result.NO_REPLY
+                }
             }
+        } finally {
+            ports?.let { pending.remove(it, probe) }
         }
     }
 }

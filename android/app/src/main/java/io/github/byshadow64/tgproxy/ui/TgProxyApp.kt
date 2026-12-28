@@ -40,7 +40,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -139,6 +141,7 @@ fun TgProxyApp(
             }
         }
         val pager = rememberPagerState(pageCount = { 4 })
+        val routeList = rememberLazyListState()
         val pageDragging by pager.interactionSource.collectIsDraggedAsState()
         val focus = LocalFocusManager.current
         val view = LocalView.current
@@ -325,9 +328,15 @@ fun TgProxyApp(
                     CompositionLocalProvider(LocalBringIntoViewSpec provides bringAboveRail) {
                         when (page) {
                             0 -> Overview(state, actions, { selectTab(1) }, pagePadding,
+                                onOpenHelperRoutes = {
+                                    // Skip the heading, registration form and optional SSH card.
+                                    routeList.requestScrollToItem(if (state.showSshCard) 3 else 2)
+                                    selectTab(1)
+                                },
                                 editorUnchanged = draft == state.settings && helperIp == state.settings.helperHost)
                             1 -> Routes(
                                 state = state,
+                                list = routeList,
                                 sshEntrySession = sshEntrySession,
                                 draft = draft,
                                 onDraftChange = { draft = it },
@@ -720,7 +729,7 @@ private fun AppHeader(screenWidth: Int, onAppearance: () -> Unit) {
 
 @Composable
 private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSshSetup: () -> Unit,
-                     contentPadding: PaddingValues, editorUnchanged: Boolean) {
+                     contentPadding: PaddingValues, onOpenHelperRoutes: () -> Unit, editorUnchanged: Boolean) {
     if (state.settingsUnavailable) {
         LazyColumn(Modifier.fillMaxSize().testTag("overview_content"), contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -754,6 +763,7 @@ private fun Overview(state: TgProxyUiState, actions: TgProxyActions, onResumeSsh
         item(key = "proxy_controls") {
             StatusHero(
                 state, actions, busy,
+                onOpenRoutes = onOpenHelperRoutes,
                 canToggle = !busy && !waitingForSsh && (running || !state.checkingHelper),
                 canReconnect = !busy && !waitingForSsh && !checkingHelper,
             )
@@ -848,14 +858,17 @@ private fun StatusHero(
     state: TgProxyUiState,
     actions: TgProxyActions,
     busy: Boolean,
+    onOpenRoutes: () -> Unit,
     canToggle: Boolean,
     canReconnect: Boolean,
 ) {
     val colors = MaterialTheme.colorScheme
     val running = state.status == ProxyStatus.RUNNING
     val offline = state.connection == ConnectionAvailability.OFFLINE
-    val accent = if (state.status == ProxyStatus.ERROR) colors.error else colors.primary
-    val titles = statusTitles(state.status)
+    val helperUnavailable = state.showHelperWarning
+    val accent = if (state.status == ProxyStatus.ERROR || helperUnavailable) colors.error else colors.primary
+    val titles = if (helperUnavailable) R.string.connection_helper_unavailable to R.string.connection_helper_options
+        else statusTitles(state.status)
     val port = if (running) state.runningPort?.toString() else state.settings.localPort
     Column(
         Modifier.fillMaxWidth().testTag("connection_controls")
@@ -901,12 +914,12 @@ private fun StatusHero(
                         stringResource(titles.first),
                         style = if (space >= 318.dp) MaterialTheme.typography.headlineSmall
                             else MaterialTheme.typography.titleLarge,
-                        color = if (state.status == ProxyStatus.ERROR) colors.error else colors.onSurface,
+                        color = if (state.status == ProxyStatus.ERROR || helperUnavailable) colors.error else colors.onSurface,
                         modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite },
                     )
                     BodyText(stringResource(titles.second))
                 }
-                if (space >= 255.dp) {
+                if (space >= 255.dp && !helperUnavailable) {
                     ConnectionMark(accent, running, Modifier.size(if (space >= 318.dp) 78.dp else 56.dp))
                 }
             }
@@ -915,6 +928,14 @@ private fun StatusHero(
             Spacer(Modifier.height(10.dp))
             Text(stringResource(R.string.connection_offline_body), color = colors.error,
                 style = MaterialTheme.typography.bodyMedium)
+        } else if (helperUnavailable) {
+            Spacer(Modifier.height(12.dp))
+            GlassButton(onClick = onOpenRoutes, enabled = !busy, primary = true,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("open_helper_routes")) {
+                Glyph(AppIcon.ROUTES, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.connection_open_routes), textAlign = TextAlign.Center)
+            }
         } else if (running) {
             // Keep the changing elapsed time outside the live region used for service transitions.
             val quality = state.metrics.quality
@@ -946,7 +967,7 @@ private fun StatusHero(
             )
         }
         Spacer(Modifier.height(10.dp))
-        TelegramActions(running, actions)
+        TelegramActions(running, actions, primary = running && !helperUnavailable)
         if (running) {
             TextButton(onClick = actions.onReconnect, enabled = canReconnect,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("reconnect_proxy")) {
@@ -959,14 +980,14 @@ private fun StatusHero(
 }
 
 @Composable
-private fun TelegramActions(running: Boolean, actions: TgProxyActions) {
+private fun TelegramActions(running: Boolean, actions: TgProxyActions, primary: Boolean) {
     val label = stringResource(R.string.ui_copy_telegram_link)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val space = maxWidth / LocalDensity.current.fontScale.coerceAtLeast(1f)
         val stack = space < 250.dp
         val open: @Composable (Modifier) -> Unit = { modifier ->
             GlassButton(
-                onClick = actions.onOpenTelegram, primary = running, enabled = running,
+                onClick = actions.onOpenTelegram, primary = primary, enabled = running,
                 modifier = modifier.heightIn(min = 50.dp).testTag("open_telegram"),
             ) {
                 Glyph(AppIcon.TELEGRAM, Modifier.size(19.dp))
@@ -1024,9 +1045,17 @@ private fun ConnectionMark(accent: Color, running: Boolean, modifier: Modifier) 
     }
 }
 
+private val TgProxyUiState.showSshCard: Boolean
+    get() = !sshSetup.updatingSaved && (registrySetupRequired || sshSetup.phase != SshSetupPhase.INPUT)
+
+private val TgProxyUiState.showHelperWarning: Boolean
+    get() = status == ProxyStatus.RUNNING && connection != ConnectionAvailability.OFFLINE &&
+        helperUnavailable && !pendingApply && settings.helperEnabled && !settings.automaticHelper
+
 @Composable
 private fun Routes(
     state: TgProxyUiState,
+    list: LazyListState,
     sshEntrySession: Int,
     draft: ProxySettingsUi,
     onDraftChange: (ProxySettingsUi) -> Unit,
@@ -1064,6 +1093,7 @@ private fun Routes(
     }
     LazyColumn(
         modifier.fillMaxSize().testTag("routes_content"),
+        state = list,
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -1073,8 +1103,7 @@ private fun Routes(
         item {
             RegistryHelperCard(state, helperIp, onHelperIpChange, actions, onImportLink)
         }
-        if (!state.sshSetup.updatingSaved &&
-            (state.registrySetupRequired || state.sshSetup.phase != SshSetupPhase.INPUT)) {
+        if (state.showSshCard) {
             item {
                 AppCard {
                     CardHeading(AppIcon.LOCK, stringResource(R.string.routes_ssh_title))
@@ -1097,7 +1126,10 @@ private fun Routes(
                     Text(endpoint, modifier = Modifier.testTag("saved_helper_summary"), fontFamily = FontFamily.Monospace)
                     if (state.settings.helperRegistryManaged) {
                         Spacer(Modifier.height(12.dp))
-                        BodyText(stringResource(R.string.routes_ready_status))
+                        if (state.showHelperWarning)
+                            Text(stringResource(R.string.connection_helper_unavailable),
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                        else BodyText(stringResource(R.string.routes_ready_status))
                         val shareable = remember(state.settings.helperHost) {
                             runCatching { ProxyLinkParser.helperLink(state.settings.helperHost) }.getOrNull()
                         }

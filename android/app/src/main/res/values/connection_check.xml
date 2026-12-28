@@ -7,6 +7,9 @@
     <string name="check_chat">Медиа доступны, но сервер чатов не ответил. Переподключите прокси и повторите проверку.</string>
     <string name="check_media">Чаты доступны, но сервер медиа не ответил. Попробуйте другую сеть или проверьте настройки Helper в разделе «Связь».</string>
     <string name="check_no_reply">Локальный прокси доступен, но ответа Telegram нет. Попробуйте другую сеть или подключите Helper в разделе «Связь».</string>
-    <string name="check_helper">Через Helper нет ответа Telegram. Проверьте адрес Helper или включите автовыбор маршрута в разделе «Связь».</string>
+    <string name="check_helper">Через Helper нет ответа Telegram. Проверьте журнал или повторите проверку в другой сети.</string>
+    <string name="check_helper_connect">Не удалось подключиться к Helper. Проверьте адрес сервера и повторите проверку в другой сети.</string>
+    <string name="check_helper_tls">Не удалось установить защищённое соединение с Helper. Проверьте журнал и попробуйте другую сеть.</string>
+    <string name="check_helper_access">Не удалось подтвердить доступ к Helper. Подробности в журнале.</string>
     <string name="check_passed">Серверы чатов и медиа ответили. Если Telegram всё ещё не подключается, нажмите «Открыть в Telegram» в разделе «Обзор».</string>
 </resources>

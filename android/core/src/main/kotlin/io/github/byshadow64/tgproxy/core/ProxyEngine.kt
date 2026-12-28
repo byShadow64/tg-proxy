@@ -302,6 +302,7 @@ class ProxyEngine internal constructor(
                 val handshake = inspected.handshake
                 if (handshake == null) { emit(EventCode.INVALID_HANDSHAKE, stage = EngineStage.CLIENT_HANDSHAKE, handshakeFailure = inspected.failure); return }
                 if (!TelegramRelayPolicy.supportsDc(handshake.dc)) { emit(EventCode.UNSUPPORTED_DC); return }
+                if (config.helper != null && automatic == null) LocalConnectionCheck.helperSetup(client, io)
                 emit(EventCode.CLIENT_READY, handshake)
                 val output = client.getOutputStream()
                 client.soTimeout = 0 // A quiet direction is normal while Telegram transfers on the other one.
@@ -490,7 +491,11 @@ class ProxyEngine internal constructor(
                 is ProtocolException -> EventCode.PROTOCOL_ERROR
                 is SocketTimeoutException -> EventCode.TIMEOUT
                 is RejectedExecutionException -> EventCode.CONNECTION_LIMIT
-                is EOFException -> if (io.failureStage == EngineStage.HELPER_AUTH) EventCode.HELPER_DISCONNECTED else return
+                is EOFException -> when (io.failureStage) {
+                    EngineStage.HELPER_AUTH -> EventCode.HELPER_DISCONNECTED
+                    EngineStage.TLS -> EventCode.UPSTREAM_UNAVAILABLE
+                    else -> return
+                }
                 is java.io.IOException -> if (io.failureStage == EngineStage.HELPER_AUTH)
                     EventCode.HELPER_DISCONNECTED else EventCode.UPSTREAM_UNAVAILABLE
                 else -> EventCode.UPSTREAM_UNAVAILABLE

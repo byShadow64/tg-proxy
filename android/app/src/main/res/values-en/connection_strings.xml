@@ -2,6 +2,9 @@
 <resources>
     <string name="connection_offline_body">No network connection. Turn on Wi-Fi or mobile data. You can leave the proxy running.</string>
     <string name="connection_reconnect">Reconnect</string>
+    <string name="connection_helper_unavailable">No connection through Helper</string>
+    <string name="connection_helper_options">Turn off Helper to allow direct connections to Telegram.</string>
+    <string name="connection_open_routes">Open Routes</string>
     <string name="notification_stop_short">@string/service_stop</string>
     <string name="connection_waiting">Waiting for Telegram</string>
     <string name="connection_awaiting_reply">Waiting for a server reply</string>
