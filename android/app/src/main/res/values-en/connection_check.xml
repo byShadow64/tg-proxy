@@ -7,6 +7,9 @@
     <string name="check_chat">Media is reachable but the chat server did not respond. Reconnect the proxy and check again.</string>
     <string name="check_media">Chat is reachable but the media server did not respond. Try another network or check your Helper settings in Routes.</string>
     <string name="check_no_reply">The local proxy is reachable but Telegram did not respond. Try another network or connect a Helper in Routes.</string>
-    <string name="check_helper">Telegram did not respond through Helper. Check the Helper address or enable automatic routing in Routes.</string>
+    <string name="check_helper">Telegram did not respond through Helper. Check the journal or try another network.</string>
+    <string name="check_helper_connect">Could not reach Helper. Check the server address and try another network.</string>
+    <string name="check_helper_tls">Could not establish a secure connection to Helper. Check the journal and try another network.</string>
+    <string name="check_helper_access">Could not confirm access to Helper. See the journal for details.</string>
     <string name="check_passed">Both chat and media servers responded. If Telegram still cannot connect, tap “Open in Telegram” in Overview.</string>
 </resources>

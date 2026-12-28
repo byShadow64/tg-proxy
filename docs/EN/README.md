@@ -62,6 +62,8 @@ If Telegram keeps disconnecting on a particular network, you can add a route thr
 
 With a TLS Helper configured, you can enable automatic routing for new connections and enter the IP address of a backup Helper. This mode allows direct connections to Telegram and evaluates chat and media routes separately.
 
+On Android, **Overview** shows **No connection through Helper** after repeated failures in Helper-only mode. Select **Open Routes** to review the settings. If direct connections are acceptable, turn off Helper or enable automatic routing and apply the changes. The Telegram proxy entry stays the same.
+
 [Helper guide (RU)](../RU/Helper.md) · [SSH setup (RU)](../SSH_SETUP.md)
 
 ## Troubleshooting

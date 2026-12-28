@@ -16,6 +16,75 @@ class LocalConnectionCheckTest {
     private val secret = "27".repeat(16)
     private val loopback = InetAddress.getByName("127.0.0.1")
 
+    @Test fun helperStagesAreSpecificToTheCheckedSocket() {
+        fun settings(port: Int) = HelperSettings("127.0.0.1", port, TlsFixture.pin, "test-".repeat(8))
+        fun check(port: Int, expected: LocalConnectionCheck.Result) {
+            val config = EngineConfig(freePort(), secret, settings(port))
+            ProxyEngine(config).use { engine ->
+                engine.start()
+                assertEquals(expected, LocalConnectionCheck.check(config.port, secret, false) { false })
+                assertEquals(0L, engine.snapshot().directConnections)
+                assertEquals(0L, engine.snapshot().relayConnections)
+            }
+        }
+        check(freePort(), LocalConnectionCheck.Result.HELPER_CONNECT)
+        LocalServer { peer ->
+            // End the connection as soon as the client starts its TLS handshake.
+            assertTrue(peer.getInputStream().read() >= 0)
+        }.use { server ->
+            check(server.port, LocalConnectionCheck.Result.HELPER_TLS)
+            server.assertSuccess()
+        }
+        TlsFixture.server { peer ->
+            readHelper(peer); readHelper(peer)
+            writeHelper(peer, "NO".toByteArray())
+        }.use { server ->
+            check(server.port, LocalConnectionCheck.Result.HELPER_ACCESS)
+            server.assertSuccess()
+        }
+        TlsFixture.server { peer ->
+            readHelper(peer); readHelper(peer)
+            writeHelper(peer, "OK".toByteArray())
+            readHelper(peer); readHelper(peer)
+        }.use { server ->
+            // The Helper accepted this request, but there was no Telegram reply.
+            check(server.port, LocalConnectionCheck.Result.NO_REPLY)
+            server.assertSuccess()
+        }
+    }
+
+    @Test fun parallelHelperChecksDoNotShareFailureStages() {
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val next = java.util.concurrent.atomic.AtomicInteger()
+        LocalServer { peer ->
+            assertTrue(peer.getInputStream().read() >= 0)
+        }.use { server ->
+            val helper = HelperSettings("127.0.0.1", server.port, TlsFixture.pin, "token".repeat(8))
+            val config = EngineConfig(freePort(), secret, helper)
+            val provider = HelperConnectionProvider {
+                if (next.getAndIncrement() == 0) {
+                    started.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    throw RegistryException(RegistryFailureCode.NETWORK_UNAVAILABLE)
+                }
+                helper
+            }
+            ProxyEngine(config, provider).use { engine ->
+                engine.start()
+                val chat = FutureTask { LocalConnectionCheck.check(config.port, secret, false) { false } }
+                thread(isDaemon = true) { chat.run() }
+                try {
+                    assertTrue(started.await(3, TimeUnit.SECONDS))
+                    assertEquals(LocalConnectionCheck.Result.HELPER_TLS,
+                        LocalConnectionCheck.check(config.port, secret, true) { false })
+                } finally { release.countDown() }
+                assertEquals(LocalConnectionCheck.Result.HELPER_ACCESS, chat.get(3, TimeUnit.SECONDS))
+                server.assertSuccess()
+            }
+        }
+    }
+
     @Test fun stoppedListenerAndCancellationAreDistinct() {
         val port = ServerSocket(0, 1, loopback).use { it.localPort }
         assertEquals(LocalConnectionCheck.Result.LOCAL_UNAVAILABLE, LocalConnectionCheck.check(port, secret, false) { false })

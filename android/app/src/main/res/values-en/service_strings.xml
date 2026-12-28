@@ -1,4 +1,5 @@
 <resources>
+    <string name="event_helper_tls">Could not establish a secure connection to Helper.</string>
     <string name="service_channel">TG Proxy connection</string>
     <string name="service_notification">Proxy is running</string>
     <string name="service_stop">Stop</string>

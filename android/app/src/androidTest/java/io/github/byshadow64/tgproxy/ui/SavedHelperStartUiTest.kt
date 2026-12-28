@@ -40,6 +40,46 @@ class SavedHelperStartUiTest {
 
     private fun text(id: Int) = compose.activity.getString(id)
 
+    @Test fun helperOutageOpensRoutesWithoutChangingTheRunningProfile() {
+        val profile = saved.copy(helperEnabled = true)
+        var state by mutableStateOf(stopped.copy(settings = profile, status = ProxyStatus.RUNNING,
+            runningPort = 1443, connection = ConnectionAvailability.AVAILABLE, helperUnavailable = true))
+        var changes = 0
+        compose.setContent {
+            TgProxyApp(state, TgProxyActions(onStop = { changes++ }, onReconnect = { changes++ },
+                onSaveSettings = { changes++ }, onRestartWithSettings = { changes++ }))
+        }
+        compose.onNodeWithText(text(R.string.connection_helper_unavailable)).assertIsDisplayed()
+        compose.onNodeWithTag("telegram_reply").assertDoesNotExist()
+        compose.onNodeWithTag("proxy_action").assertIsEnabled()
+        compose.onNodeWithTag("open_helper_routes").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("helper_toggle").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithTag("automatic_helper").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(text(R.string.routes_ready_status)).assertDoesNotExist()
+        compose.runOnIdle { assertEquals(0, changes) }
+        compose.onNodeWithTag("nav_0").performClick()
+        compose.runOnIdle { state = state.copy(helperUnavailable = false) }
+        compose.onNodeWithTag("open_helper_routes").assertDoesNotExist()
+        compose.onNodeWithTag("telegram_reply").assertIsDisplayed()
+    }
+
+    @Test fun helperOutageDoesNotOverrideOfflineAutomaticStoppedOrPendingProfiles() {
+        val active = stopped.copy(settings = saved.copy(helperEnabled = true), status = ProxyStatus.RUNNING,
+            runningPort = 1443, connection = ConnectionAvailability.AVAILABLE, helperUnavailable = true)
+        var state by mutableStateOf(active)
+        compose.setContent { TgProxyApp(state, TgProxyActions()) }
+        compose.onNodeWithTag("open_helper_routes").assertIsDisplayed()
+        for (next in listOf(
+            active.copy(connection = ConnectionAvailability.OFFLINE),
+            active.copy(settings = active.settings.copy(automaticHelper = true)),
+            active.copy(settings = saved), active.copy(pendingApply = true),
+            active.copy(status = ProxyStatus.STOPPED, runningPort = null),
+        )) {
+            compose.runOnIdle { state = next }
+            compose.onNodeWithTag("open_helper_routes").assertDoesNotExist()
+        }
+    }
+
     @Test
     fun automaticModeRequiresExplicitSaveAndKeepsTheBackupOptional() {
         val saves = mutableListOf<ProxySettingsUi>()

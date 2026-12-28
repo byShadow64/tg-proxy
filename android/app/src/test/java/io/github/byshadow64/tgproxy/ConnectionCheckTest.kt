@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConnectionCheckTest {
+    @Test fun helperStagesRequireAgreementFromBothProbesAndHelperOnlyMode() {
+        for ((failure, result) in listOf(HELPER_CONNECT to ConnectionCheck.HELPER_CONNECT,
+            HELPER_TLS to ConnectionCheck.HELPER_TLS, HELPER_ACCESS to ConnectionCheck.HELPER_ACCESS)) {
+            assertEquals(result, ConnectionCheck.result(failure, failure, true))
+            assertEquals(ConnectionCheck.HELPER, ConnectionCheck.result(failure, NO_REPLY, true))
+            assertEquals(ConnectionCheck.NO_REPLY, ConnectionCheck.result(failure, failure, false))
+            assertEquals(ConnectionCheck.MEDIA_FAILED, ConnectionCheck.result(REPLY, failure, true))
+            assertEquals(ConnectionCheck.CHAT_FAILED, ConnectionCheck.result(failure, REPLY, true))
+            assertNull(ConnectionCheck.result(failure, CANCELLED, true))
+        }
+        assertEquals(ConnectionCheck.HELPER, ConnectionCheck.result(HELPER_CONNECT, HELPER_TLS, true))
+    }
+
     @Test fun noSuccessForPartialConnectivityOrCancelledChecks() {
         for (helperOnly in listOf(true, false)) {
             fun status(chat: io.github.byshadow64.tgproxy.core.LocalConnectionCheck.Result,

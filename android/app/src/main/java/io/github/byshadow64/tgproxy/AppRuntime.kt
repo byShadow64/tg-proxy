@@ -86,6 +86,7 @@ object AppRuntime {
     private val ids = AtomicLong()
     private val feedbackIds = AtomicLong()
     private val trafficSampler = ProxyTrafficSampler()
+    private var helperRoute: HelperRouteMonitor? = null
     // Permission prompts and service dispatch can outlive the displayed profile.
     private var preparedHelperStart: Pair<Long, AppSettings>? = null
     private lateinit var context: Context
@@ -304,7 +305,8 @@ object AppRuntime {
             synchronized(trafficSampler) {
                 if (connectionJob === owner) {
                     connectionJob = null
-                    mutable.update { it.copy(connectionCheck = result) }
+                    helperRoute?.checked(result)
+                    mutable.update { it.copy(connectionCheck = result, helperUnavailable = helperRoute?.unavailable == true) }
                 }
             }
         }
@@ -351,11 +353,15 @@ object AppRuntime {
     fun setStatus(status: ProxyStatus, message: String? = null) = synchronized(trafficSampler) {
         clearConnectionCheck()
         preparedHelperStart = null
-        if (status != ProxyStatus.RUNNING) trafficSampler.reset()
+        if (status != ProxyStatus.RUNNING) {
+            trafficSampler.reset()
+            helperRoute = null
+        }
         mutable.update {
             it.copy(
                 status = status,
                 statusMessage = message,
+                helperUnavailable = helperRoute?.unavailable == true,
                 pendingApply = status == ProxyStatus.RUNNING && it.pendingApply,
                 helperRecoveryId = null, checkingHelper = false,
                 runningPort = if (status == ProxyStatus.RUNNING) it.runningPort else null,
@@ -375,10 +381,12 @@ object AppRuntime {
         clearConnectionCheck()
         applied = settings
         appliedSession = java.util.UUID.randomUUID().toString()
+        helperRoute = if (settings.helperEnabled && !settings.automaticHelper)
+            HelperRouteMonitor(android.os.SystemClock::elapsedRealtime) else null
         trafficSampler.reset()
         mutable.update {
             it.copy(status = ProxyStatus.RUNNING, statusMessage = null, runningPort = settings.port, metrics = UiMetrics(),
-                pendingApply = settings.ui() != it.settings,
+                pendingApply = settings.ui() != it.settings, helperUnavailable = false,
                 helperRecoveryId = null, checkingHelper = false)
         }
     }
@@ -387,14 +395,20 @@ object AppRuntime {
         preparedHelperStart = null
         applied = null
         appliedSession = null
+        helperRoute = null
         trafficSampler.reset()
         mutable.update {
-            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null, checkingHelper = false, pendingApply = false,
+            it.copy(status = ProxyStatus.STOPPED, statusMessage = null, runningPort = null, helperRecoveryId = null,
+                helperUnavailable = false, checkingHelper = false, pendingApply = false,
                 metrics = it.metrics.copy(activeConnections = 0, trafficHistory = emptyList(), quality = ConnectionQuality()))
         }
     }
     fun metrics(s: EngineStats, quality: ConnectionQuality = ConnectionQuality(), newNetwork: Boolean = false) = synchronized(trafficSampler) {
-        if (newNetwork) trafficSampler.reset()
+        if (newNetwork) {
+            trafficSampler.reset()
+            helperRoute?.reset()
+        }
+        helperRoute?.sample(s.replies?.bytes ?: 0L)
         val history = trafficSampler.sample(s.bytesDown, s.bytesUp)
         mutable.update {
             val recovery = when {
@@ -404,6 +418,7 @@ object AppRuntime {
                 else -> null
             }
             it.copy(helperRecoveryId = recovery, checkingHelper = it.checkingHelper && recovery != null,
+                helperUnavailable = helperRoute?.unavailable == true,
                 metrics = UiMetrics(s.activeConnections, s.bytesDown, s.bytesUp,
                 s.directConnections + s.relayConnections, s.helperConnections, history, quality))
         }
@@ -424,6 +439,13 @@ object AppRuntime {
         mutable.update { it.copy(journal = (it.journal.takeLast(199) + entry)) }
     }
     fun event(e: EngineEvent) {
+        if (e.failedHelperRoute()) synchronized(trafficSampler) {
+            helperRoute?.let { route ->
+                route.failed()
+                if (route.unavailable != mutable.value.helperUnavailable)
+                    mutable.update { it.copy(helperUnavailable = route.unavailable) }
+            }
+        }
         // A failed candidate can still lose to a working route. Only terminal upstream
         // failures qualify, and never a malformed local handshake or an idle listener.
         if (e.failedUpstream()) mutable.update {
@@ -467,7 +489,9 @@ object AppRuntime {
                 EngineStage.WEBSOCKET_HANDSHAKE -> R.string.connection_fallback_wss
                 else -> R.string.event_route_attempt_failed
             }
-            EventCode.UPSTREAM_UNAVAILABLE -> R.string.event_unavailable
+            EventCode.UPSTREAM_UNAVAILABLE -> if (e.stage == EngineStage.TLS &&
+                runningSettings()?.let { it.helperEnabled && !it.automaticHelper } == true)
+                R.string.event_helper_tls else R.string.event_unavailable
             EventCode.HELPER_PIN_MISMATCH -> R.string.event_pin_mismatch
             EventCode.HELPER_REJECTED -> R.string.event_helper_rejected
             EventCode.HELPER_BUSY -> R.string.event_helper_busy

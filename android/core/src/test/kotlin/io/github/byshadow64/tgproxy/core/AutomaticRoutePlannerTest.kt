@@ -359,6 +359,25 @@ class AutomaticRoutePlannerTest {
         }
     }
 
+    @Test fun mobileHelperResetDuringTlsCanFallBackBeforeAnyPayloadIsSent() {
+        network = NetworkClass.CELLULAR
+        assertEquals(Path.DIRECT, sample(chat, 30))
+        val dials = mutableListOf<Path>()
+        SessionIo().use { io ->
+            val flow = planner.connect(chat, io) { path, attempt, budget ->
+                dials += path
+                if (path == Path.PRIMARY) attempt.operation("tls", budget) {
+                    throw java.net.SocketException("reset")
+                }
+                Idle()
+            }
+            assertEquals(listOf(Path.PRIMARY, Path.DIRECT), dials)
+            assertEquals(Path.DIRECT, flow.path)
+            assertNull(io.failureStage)
+            assertFalse(io.closed)
+        }
+    }
+
     @Test fun noRetryAfterSecurityRejectionOrCancellationEvenIfBackupAvailable() {
         for (error in listOf(
             PinMismatchException(), ProtocolException(), SSLHandshakeException("fixture"),

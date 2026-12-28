@@ -2,6 +2,9 @@
 <resources>
     <string name="connection_offline_body">Нет подключения к сети. Включите Wi-Fi или мобильный интернет. Прокси можно оставить запущенным.</string>
     <string name="connection_reconnect">Переподключить</string>
+    <string name="connection_helper_unavailable">Нет связи через Helper</string>
+    <string name="connection_helper_options">Чтобы подключаться к Telegram напрямую, отключите Helper.</string>
+    <string name="connection_open_routes">Открыть «Связь»</string>
     <string name="notification_stop_short">Стоп</string>
     <string name="connection_waiting">Ожидание Telegram</string>
     <string name="connection_awaiting_reply">Ожидание ответа сервера</string>

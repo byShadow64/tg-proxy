@@ -27,6 +27,7 @@
     <string name="event_invalid_handshake">Не удалось прочитать заголовок MTProto.</string>
     <string name="event_unsupported_dc">Этот дата-центр пока не поддерживается.</string>
     <string name="event_unavailable">Маршрут недоступен. Проверьте сеть и параметры маршрута.</string>
+    <string name="event_helper_tls">Не удалось установить защищённое соединение с Helper.</string>
     <string name="event_pin_mismatch">Сертификат Helper не совпал с отпечатком. Токен не передан.</string>
     <string name="event_helper_rejected">Helper отклонил подключение без указания причины.</string>
     <string name="event_helper_busy">У Helper нет свободных подключений. Попробуйте позже.</string>
